@@ -1,0 +1,149 @@
+namespace stack
+
+@derive(std.Json)
+pub struct ActionBody { pub action: str }
+
+@derive(std.Json)
+pub struct StateBody { pub state: str }
+
+pub fn state_url(base: str, actor: str, key: str) -> str { "$base/api/actors/$actor/$key" }
+
+pub fn call_actor<S: std.Json>(url: str, token: str, action: str) -> Option<S> needs { http.Client } {
+    let fetched: Option<S> = try {
+        let request = if action == "" { http.ClientRequest.get(url) } else {
+            http.ClientRequest.post(url).with_json(ActionBody { action: action.clone() })
+        }
+        let authorized = if token == "" { request } else { request.with_header("authorization", "Bearer $token")? }
+        let body = http.Client.execute(authorized)?.filter_status_ok()?.json<StateBody>()?
+        std.json.decode<S>(body.state)?
+    }
+    fetched
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value: Option<str> = try { std.os.env(name)? }
+    value ?? fallback
+}
+
+priv fn drain(mut app: bloodui.App) -> Vec<str> {
+    let actions: Vec<str> = []
+    let _ = try {
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            for action in outbox.actions { actions.push(action.clone()) }
+            outbox.actions.clear()
+        } })?
+    }
+    actions
+}
+
+pub struct Input {
+    pub open: bool,
+    pub active: bool,
+    pub actions: Vec<str>,
+}
+
+priv fn pump(mut native: bloodui.NativeApp, window: bloodui.WindowId, keymap: fn(str) -> Option<str>) -> Input needs { ui.WindowHost } {
+    let input = Input { open: true, active: false, actions: [] }
+    let pumped: Option<()> = try {
+        for event in native.poll_events(window, 16)? {
+            input.active = true
+            if event is .Close { input.open = false }
+            if event is .KeyDown(down) && keymap(down.keystroke.key) is .Some(action) { input.actions.push(action) }
+            let _ = native.dispatch_event(window, event.clone())?
+        }
+        for action in drain(mut native.app) { input.actions.push(action.clone()) }
+    }
+    if pumped is .None { input.open = false }
+    input
+}
+
+priv fn pushed<S: std.Json>(mut live: http.WsConn) -> Option<S> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let update: Option<Option<http.WsEvent>> = try { live.next_event(std.sys.Clock.now() + 1_000_000)? }
+    if update is .Some(.Some(.Message(.Text(text)))) {
+        let next: Option<S> = try { std.json.decode<S>(std.json.decode<StateBody>(text)?.state)? }
+        return next
+    }
+    .None
+}
+
+priv fn fit_text(batches: Vec<bloodui.PrimitiveBatch>) -> Vec<bloodui.PrimitiveBatch> {
+    let fitted: Vec<bloodui.PrimitiveBatch> = []
+    for batch in batches {
+        match batch {
+            .TextRuns(items) => {
+                let runs: Vec<bloodui.TextRun> = []
+                for item in items {
+                    let run = item.clone()
+                    let width = std.num.max(run.bounds.size().width.value, run.text.len().to_f32() * run.font_size.value)
+                    run.bounds = bloodui.Bounds.new(run.bounds.origin(), bloodui.size(bloodui.px(width), run.bounds.size().height))
+                    runs.push(move run)
+                }
+                fitted.push(.TextRuns(move runs))
+            }
+            other => fitted.push(other.clone())
+        }
+    }
+    fitted
+}
+
+priv fn present<S>(mut native: bloodui.NativeApp, window: bloodui.WindowId, state: S, view: fn(S) -> bloodui.Div) -> bool needs { ui.WindowHost } {
+    let drawn: Option<()> = try {
+        native.update_window(window, |mut target| {
+            let frame = target.window.render(view(state))?
+            let _ = target.present(bloodui.compile_frame(fit_text(frame.batches), target.window.scale_factor()))
+        })?
+    }
+    drawn is .Some(_)
+}
+
+priv fn frame_loop<S: std.Json>(
+    mut native: bloodui.NativeApp, window: bloodui.WindowId, mut live: http.WsConn, url: str, token: str,
+    init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<str>,
+) -> bool needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
+    let ready: Option<()> = try { native.app.set_global(Outbox { actions: [] })? }
+    if ready is .None { return false }
+    let state = call_actor<S>(url, token, "") ?? init()
+    let dirty = true
+    loop {
+        let input = pump(mut native, window, keymap)
+        if !input.open { return true }
+        if input.active { dirty = true }
+        for action in input.actions {
+            if call_actor<S>(url, token, action) is .Some(next) {
+                state = move next
+                dirty = true
+            }
+        }
+        if pushed<S>(mut live) is .Some(next) {
+            state = move next
+            dirty = true
+        }
+        if dirty {
+            if !present<S>(mut native, window, state, view) { return false }
+            dirty = false
+        }
+    }
+}
+
+pub fn native_main<S: std.Json>(actor: str, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<str>) needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.os.Libc, http.HostLookup } {
+    let base = env_or("STACK_URL", "http://127.0.0.1:8787")
+    let token = env_or("STACK_TOKEN", "")
+    let url = state_url(base, actor, env_or("STACK_KEY", "main"))
+    let live_url = "ws${url.strip_prefix("http") ?? ""}/live?token=$token"
+    let ran: Option<bool> = try {
+        let live = http.WsConn.connect(live_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+        let native = bloodui.NativeApp.new()
+        let opened: Option<bloodui.WindowId> = try { native.open_window(window_options())? }
+        let ok = if opened is .Some(window) { frame_loop<S>(mut native, window, mut live, url, token, init, view, keymap) } else { false }
+        let _ = bloodui.NativeApp.close(move native)
+        live.abort()
+        ok
+    }
+    if !(ran ?? false) {
+        let _ = try { std.os.eprint("native client failed: is the stack running and DISPLAY set?\n")? }
+    }
+}
+
+pub fn fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}

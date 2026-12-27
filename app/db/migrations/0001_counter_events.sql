@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS counter_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    user TEXT NOT NULL
+)

@@ -1,0 +1,7 @@
+namespace middleware
+
+pub fn authorize(env: env.Env, token: str) -> Option<stack.Auth> {
+    if env.STACK_AUTH_TOKEN == "" { return .Some(stack.Auth { user: "anonymous" }) }
+    if token != env.STACK_AUTH_TOKEN { return .None }
+    .Some(stack.Auth { user: "token" })
+}

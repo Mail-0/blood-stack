@@ -1,0 +1,46 @@
+namespace tests.e2e
+
+priv fn paint(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, state: actors.counter.State) -> bloodui.PaintFrame fails { bloodui.WindowError, bloodui.LayoutError, bloodui.ElementError } {
+    cx.render_window(window, routes.index.view(state))?
+}
+
+priv fn shows(frame: bloodui.PaintFrame, text: str) -> bool {
+    stack.draw_list(frame.commands).texts.any { label => label.text == text }
+}
+
+priv fn click(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, x: f32, y: f32) -> Vec<str> fails { bloodui.WindowError, bloodui.AppError } {
+    cx.app.set_global(stack.Outbox { actions: [] })?
+    let _ = cx.simulate_click(window, bloodui.point(bloodui.px(x), bloodui.px(y)))?
+    let actions: Vec<str> = []
+    cx.app.update_global<stack.Outbox, ()>({ (mut outbox: stack.Outbox, mut _: bloodui.App) -> () => for action in outbox.actions { actions.push(action.clone()) } })?
+    actions
+}
+
+priv fn scenario(mut cx: bloodui.TestAppContext, url: str, token: str) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
+    let passed: Option<bool> = try {
+        let window = cx.open_window(stack.window_options())?
+        let start = stack.call_actor<actors.counter.State>(url, token, "") ?? actors.counter.State { count: -1 }
+        let frame = paint(mut cx, window, start)?
+        let initial = shows(frame, "Count: 0")
+        let increment = frame.hitboxes[0].bounds.origin()
+        let actions = click(mut cx, window, increment.x.value + 1.0, increment.y.value + 1.0)?
+        let clicked = actions.len() == 1 && actions[0] == "increment"
+        for action in actions { let _ = stack.call_actor<actors.counter.State>(url, token, action) }
+        let stored = stack.call_actor<actors.counter.State>(url, token, "") ?? actors.counter.State { count: -1 }
+        let final_frame = paint(mut cx, window, stored)?
+        initial && clicked && shows(final_frame, "Count: 1")
+    }
+    passed ?? false
+}
+
+test "full stack: headless BloodUI click round-trips through the Rivet actor" {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(stack.fetch_config()) } {
+        let base = stack.env_or("STACK_URL", "")
+        assert base != ""
+        let url = stack.state_url(base, routes.index.actor(), "e2e-${std.sys.Clock.now()}")
+        let cx = bloodui.TestAppContext.new()
+        let passed = scenario(mut cx, url, stack.env_or("STACK_TOKEN", ""))
+        cx.close()
+        assert passed
+    }
+}

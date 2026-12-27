@@ -1,0 +1,29 @@
+namespace routes.index
+
+pub fn actor() -> str { "counter" }
+
+pub fn keymap(key: str) -> Option<str> {
+    match key {
+        "up" | "+" | "=" => .Some("increment")
+        "down" | "-" => .Some("decrement")
+        "r" => .Some("reset")
+        _ => .None
+    }
+}
+
+priv fn increment(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { stack.send(mut app, "increment") }
+priv fn decrement(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { stack.send(mut app, "decrement") }
+
+priv fn button(move id: str, move label: str, listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool) -> bloodui.Div {
+    bloodui.div().id(bloodui.ElementId.new(id)).size(.Px(48.0), .Px(32.0)).bg(bloodui.rgb(0x2563eb))
+        .flex().items_center().justify_center()
+        .on_click(listener).child(bloodui.text(label))
+}
+
+pub fn view(state: actors.counter.State) -> bloodui.Div {
+    bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(320.0), .Px(200.0))
+        .bg(bloodui.rgb(0x111827)).text_color(bloodui.rgb(0xf9fafb))
+        .child(bloodui.text("Count: ${state.count}"))
+        .child(button("increment", "+1", increment))
+        .child(button("decrement", "-1", decrement))
+}

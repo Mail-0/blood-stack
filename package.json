@@ -1,0 +1,14 @@
+{
+  "name": "blood-stack",
+  "private": true,
+  "type": "module",
+  "bin": { "stack": "cli/stack.ts" },
+  "scripts": {
+    "dev": "bun cli/stack.ts dev",
+    "build": "bun cli/stack.ts build",
+    "test": "bun cli/stack.ts test"
+  },
+  "dependencies": {
+    "rivetkit": "2.3.2"
+  }
+}

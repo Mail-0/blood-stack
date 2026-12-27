@@ -1,0 +1,28 @@
+namespace routes.index_tests
+
+priv fn render(state: str, click: Vec<f32>, key: str) -> stack.ClientResponse {
+    stack.run_route<actors.counter.State>(stack.ClientRequest { path: "/", state: state.clone(), click: click.clone(), key: key.clone() }, routes.index.actor(), actors.counter.init, routes.index.view, routes.index.keymap)
+}
+
+priv fn labels(response: stack.ClientResponse) -> str {
+    let out = ""
+    for label in response.draw.texts { out = "$out|${label.text}" }
+    out
+}
+
+test "the route renders the initial and stored state" {
+    let first = render("", [], "")
+    assert first.ok && first.actor == "counter" && first.actions.is_empty()
+    assert labels(first).contains("Count: 0")
+    assert labels(render(r#"{"count":7}"#, [], "")).contains("Count: 7")
+}
+
+test "clicking a button and pressing a key emit actions" {
+    let first = render("", [], "")
+    let plus = first.draw.quads.find { quad => quad.w == 48.0 }
+    let .Some(button) = plus else { assert false; return }
+    let clicked = render("", [button.x + 1.0, button.y + 1.0], "")
+    assert clicked.actions.len() == 1 && clicked.actions[0] == "increment"
+    assert render("", [], "down").actions[0] == "decrement"
+    assert render("", [0.0, 0.0], "q").actions.is_empty()
+}

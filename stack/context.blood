@@ -1,0 +1,27 @@
+namespace stack
+
+pub struct Auth {
+    pub user: str
+}
+
+@derive(std.Json)
+pub struct Sql {
+    pub sql: str
+    pub params: Vec<str>
+}
+
+pub struct Db {
+    pub writes: Vec<Sql>
+}
+
+pub fn Db.exec(mut db: Db, move sql: str, move params: Vec<str>) {
+    db.writes.push(Sql { sql, params })
+}
+
+pub struct Context<S> {
+    pub auth: Auth
+    pub env: env.Env
+    pub key: str
+    pub state: S
+    pub db: Db
+}

@@ -1,0 +1,38 @@
+# blood-stack
+
+> Full-stack Bloodlang: BloodUI views (web and native), Rivet actors in wasm, TypeScript host.
+
+Read AGENTS.md for the rules. Blood syntax: `blood guide`.
+
+## Where things go
+
+- New backend logic: `app/actors/<name>.blood` with `State`, `init()`, `handle(mut ctx, action) -> bool`
+- New page: `app/routes/<name>.blood` with `actor()`, `view(state)`, `keymap(key)`
+- Table: `app/db/migrations/NNNN_name.sql`, write with `ctx.db.exec(sql, params)`
+- Auth: `app/middleware.blood`, read `ctx.auth.user`
+- Secret or config: add a `pub NAME: str` field to `app/env.blood`, read `ctx.env.NAME`
+
+## Commands
+
+- `bun run dev`
+- `bun run build`
+- `bun run test`
+
+## HTTP API
+
+- `GET /api/actors/{actor}/{key}` returns `{"state": "<json>"}`
+- `POST` same path with `{"action": "..."}` and `content-type: application/json`
+- `GET .../live?token=` is a WebSocket that pushes `{"state": "<json>"}`
+- `authorization: Bearer <token>` when `STACK_AUTH_TOKEN` is set
+
+## Not there yet
+
+db reads, actor-to-actor calls, action payloads, sessions, file watching, deploy.
+
+## Examples
+
+- app/actors/counter.blood
+- app/routes/index.blood
+- app/actors/counter_tests.blood
+- app/routes/index_tests.blood
+- tests/counter_e2e_tests.blood

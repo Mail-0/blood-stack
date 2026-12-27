@@ -1,0 +1,19 @@
+namespace actors.counter
+
+@derive(std.Json)
+pub struct State {
+    pub count: i64
+}
+
+pub fn init() -> State { State { count: 0 } }
+
+pub fn handle(mut ctx: stack.Context<State>, action: str) -> bool {
+    match action {
+        "increment" => ctx.state.count += 1
+        "decrement" => ctx.state.count -= 1
+        "reset" => ctx.state.count = 0
+        _ => return false
+    }
+    ctx.db.exec("INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)", [action.clone(), "${ctx.state.count}", ctx.auth.user.clone()])
+    true
+}

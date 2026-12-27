@@ -1,0 +1,33 @@
+namespace actors.counter_tests
+
+priv fn run(state: str, action: str, token: str, env: str) -> stack.Response {
+    stack.run<actors.counter.State>(stack.Request { actor: "counter", key: "k", state: state.clone(), action: action.clone(), token: token.clone(), env: env.clone() }, actors.counter.init, actors.counter.handle)
+}
+
+priv fn open_env() -> str { r#"{"STACK_AUTH_TOKEN":""}"# }
+priv fn locked_env() -> str { r#"{"STACK_AUTH_TOKEN":"s3cret"}"# }
+
+test "actions update state and record a db write" {
+    let first = run("", "increment", "", open_env())
+    assert first.ok && first.state == r#"{"count":1}"#
+    assert first.writes.len() == 1 && first.writes[0].params[0] == "increment" && first.writes[0].params[2] == "anonymous"
+    assert run(first.state, "decrement", "", open_env()).state == r#"{"count":0}"#
+    assert run(first.state, "reset", "", open_env()).state == r#"{"count":0}"#
+}
+
+test "reading does not write" {
+    let read = run(r#"{"count":5}"#, "", "", open_env())
+    assert read.ok && read.state == r#"{"count":5}"# && read.writes.is_empty()
+}
+
+test "unknown actions, corrupt state and bad env are refused" {
+    assert run("", "explode", "", open_env()).error == "unknown_action"
+    assert run("nope", "increment", "", open_env()).error == "invalid_state"
+    assert run("", "increment", "", "{}").error == "invalid_env"
+}
+
+test "middleware requires the configured token" {
+    assert run("", "increment", "", locked_env()).error == "unauthorized"
+    assert run("", "increment", "wrong", locked_env()).error == "unauthorized"
+    assert run("", "increment", "s3cret", locked_env()).ok
+}

@@ -1,0 +1,44 @@
+namespace stack
+
+@derive(std.Json)
+pub struct Request {
+    pub actor: str
+    pub key: str
+    pub state: str
+    pub action: str
+    pub token: str
+    pub env: str
+}
+
+@derive(std.Json)
+pub struct Response {
+    pub ok: bool
+    pub error: str
+    pub state: str
+    pub writes: Vec<Sql>
+}
+
+pub fn refuse(move error: str) -> Response {
+    Response { ok: false, error, state: "", writes: [] }
+}
+
+pub fn run<S: std.Json>(req: Request, init: fn() -> S, handle: fn(mut Context<S>, str) -> bool) -> Response {
+    let env_value: Option<env.Env> = try { std.json.decode<env.Env>(req.env)? }
+    let .Some(env_value) = move env_value else { return refuse("invalid_env") }
+    let .Some(auth) = middleware.authorize(env_value, req.token) else { return refuse("unauthorized") }
+    let loaded: Option<S> = if req.state == "" { .Some(init()) } else { try { std.json.decode<S>(req.state)? } }
+    let .Some(state) = move loaded else { return refuse("invalid_state") }
+    let ctx = Context { auth, env: env_value, key: req.key.clone(), state, db: Db { writes: [] } }
+    if req.action != "" && !handle(mut ctx, req.action) { return refuse("unknown_action") }
+    let Context { state, db, .. } = move ctx
+    let Db { writes } = move db
+    Response { ok: true, error: "", state: std.json.encode(state), writes }
+}
+
+pub fn reply(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= out.len() {
+        for i in 0..bytes.len() { out[i] = bytes[i] }
+    }
+    bytes.len().to_u32()
+}
