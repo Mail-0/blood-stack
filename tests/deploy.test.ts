@@ -18,6 +18,7 @@ const ENV_KEYS = [
   'STACK_DEPLOY_POLL_MS',
   'STACK_SMOKE_TIMEOUT_MS',
   'RAILWAY_API_TOKEN',
+  'RAILWAY_PROJECT_TOKEN',
   'RAILWAY_API_URL',
   'RAILWAY_PROJECT_ID',
   'RAILWAY_ENVIRONMENT_ID',
@@ -308,6 +309,12 @@ test('deploy --target rivet-managed provisions namespace, mints token, and upser
         calls.push('get-pool')
         return Response.json({ managedPool: { name: 'default', status: 'ready' } })
       }
+      if (url.pathname === '/datacenters') {
+        return Response.json({ datacenters: [{ name: 'default' }] })
+      }
+      if (url.pathname === '/runner-configs/default' && request.method === 'PUT') {
+        return Response.json({ ok: true })
+      }
       return new Response('not found', { status: 404 })
     },
   })
@@ -316,7 +323,8 @@ test('deploy --target rivet-managed provisions namespace, mints token, and upser
     process.env.RIVET_CLOUD_TOKEN = 'cloud_api_test'
     process.env.RIVET_CLOUD_PROJECT = 'blood-proj'
     process.env.RIVET_CLOUD_API_URL = `http://127.0.0.1:${cloudServer.port}`
-    process.env.RIVET_ACTOR_API_URL = 'https://api.rivet.dev'
+    process.env.RIVET_ACTOR_API_URL = `http://127.0.0.1:${cloudServer.port}`
+    process.env.STACK_RUNNER_URL = 'https://managed.example.com'
     process.env.STACK_AUTH_TOKEN = 'pool-bearer'
     process.env.STACK_DEPLOY_POLL_MS = '10'
 
@@ -329,6 +337,7 @@ test('deploy --target rivet-managed provisions namespace, mints token, and upser
     expect(res.namespace).toBe('blood-proj-blood-stack-ab12')
     expect(poolPayload?.image).toEqual({ repository: 'docker.io/mail0/blood-stack', tag: 'v2' })
     expect(poolPayload?.environment?.STACK_PROD).toBe('1')
+    expect(poolPayload?.environment?.STACK_RUNNER_URL).toBe('https://managed.example.com')
     expect(poolPayload?.environment?.RIVET_ENDPOINT).toContain('sk_minted_test_token')
     expect(calls).toEqual(['list-ns', 'create-ns', 'mint-token', 'put-pool', 'get-pool'])
   } finally {
@@ -346,3 +355,131 @@ test('runSmokeCheck reports structured diagnostics on failed health check', asyn
     expect(res.diagnostic.code).toBe('smoke_health_failed')
   }
 })
+
+test('deploy rejects insecure STACK_SMOKE_URL without --allow-local', async () => {
+  snapshotEnv()
+  process.env.RIVET_ENDPOINT = 'https://prod:sk_test_123456@api.rivet.dev'
+  process.env.STACK_RUNNER_URL = 'https://app.example.com'
+  process.env.STACK_SMOKE_URL = 'http://insecure.example.com'
+  process.env.STACK_AUTH_TOKEN = 'secret-token'
+
+  const res = await runDeploy(['--dry-run'], true)
+  expect(res.ok).toBe(false)
+  expect(res.diagnostics.some((d) => d.code === 'insecure_smoke_url')).toBe(true)
+}, 60_000)
+
+test('deploy to Railway clears retired auth vars, passes environmentId, and supports project tokens', async () => {
+  snapshotEnv()
+  let createServiceInput: any = null
+  let upsertedVars: Record<string, string> = {}
+  let usedProjectHeader = false
+
+  const railwayServer = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      if (request.headers.get('project-access-token') === 'rail_project_tok') {
+        usedProjectHeader = true
+      } else {
+        return Response.json({ errors: [{ message: 'Not Authorized' }] })
+      }
+      const { query, variables } = (await request.json()) as { query: string; variables: any }
+      if (query.includes('ProjectInfo')) {
+        return Response.json({
+          data: {
+            project: {
+              id: 'proj_1',
+              environments: { edges: [{ node: { id: 'env_fork', name: 'fork' } }] },
+              services: { edges: [] },
+            },
+          },
+        })
+      }
+      if (query.includes('CreateService')) {
+        createServiceInput = variables.input
+        return Response.json({ data: { serviceCreate: { id: 'svc_new' } } })
+      }
+      if (query.includes('UpdateService')) {
+        return Response.json({ data: { serviceInstanceUpdate: true } })
+      }
+      if (query.includes('UpsertVars')) {
+        upsertedVars = variables.input.variables
+        return Response.json({ data: { variableCollectionUpsert: true } })
+      }
+      if (query.includes('TriggerDeploy')) {
+        return Response.json({ data: { serviceInstanceDeployV2: 'dep_2' } })
+      }
+      if (query.includes('DeploymentStatus')) {
+        return Response.json({ data: { deployment: { id: 'dep_2', status: 'SUCCESS' } } })
+      }
+      return Response.json({ errors: [{ message: `unexpected query: ${query}` }] })
+    },
+  })
+
+  try {
+    process.env.RIVET_ENDPOINT = 'http://prod:sk_test_123456@127.0.0.1:1'
+    process.env.STACK_RUNNER_URL = 'https://app.example.com'
+    process.env.RAILWAY_API_TOKEN = 'rail_project_tok'
+    process.env.RAILWAY_PROJECT_ID = 'proj_1'
+    process.env.RAILWAY_ENVIRONMENT_ID = 'env_fork'
+    process.env.RAILWAY_API_URL = `http://127.0.0.1:${railwayServer.port}`
+    process.env.STACK_AUTH_SECRET = 'session-secret'
+    process.env.STACK_USERS = JSON.stringify([{ id: 'u1', username: 'admin', password: 'pw', roles: ['admin'] }])
+    process.env.STACK_DEPLOY_POLL_MS = '10'
+
+    const res = await runDeploy(
+      ['--target', 'railway', '--image', 'ghcr.io/mail-0/blood-stack:test', '--no-build-image', '--skip-smoke', '--allow-local'],
+      true,
+    )
+    expect(usedProjectHeader).toBe(true)
+    expect(createServiceInput?.environmentId).toBe('env_fork')
+    expect(upsertedVars.STACK_AUTH_TOKEN).toBe('')
+    expect(upsertedVars.STACK_AUTH_SECRET).toBe('session-secret')
+    expect(res.ok).toBe(false)
+  } finally {
+    railwayServer.stop(true)
+  }
+}, 60_000)
+
+test('deploy to Rivet Cloud managed pool rejects mismatched RIVET_ENDPOINT namespace', async () => {
+  snapshotEnv()
+  const cloudServer = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url)
+      if (request.method === 'GET' && url.pathname === '/projects/blood-proj/namespaces') {
+        return Response.json({
+          namespaces: [
+            { name: 'blood-stack-ab12', displayName: 'blood-stack', access: { engineNamespaceName: 'blood-proj-blood-stack-ab12' } },
+          ],
+        })
+      }
+      if (request.method === 'GET' && url.pathname === '/projects/blood-proj/namespaces/blood-stack-ab12') {
+        return Response.json({
+          namespace: {
+            name: 'blood-stack-ab12',
+            displayName: 'blood-stack',
+            access: { engineNamespaceName: 'blood-proj-blood-stack-ab12' },
+          },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    },
+  })
+
+  try {
+    process.env.RIVET_CLOUD_TOKEN = 'cloud_api_test'
+    process.env.RIVET_CLOUD_PROJECT = 'blood-proj'
+    process.env.RIVET_CLOUD_API_URL = `http://127.0.0.1:${cloudServer.port}`
+    process.env.RIVET_ENDPOINT = 'https://other-ns:sk_other@api.rivet.dev'
+    process.env.STACK_AUTH_TOKEN = 'pool-bearer'
+
+    const res = await runDeploy(
+      ['--target', 'rivet-managed', '--image', 'docker.io/mail0/blood-stack:v2', '--no-build-image', '--skip-smoke'],
+      true,
+    )
+    expect(res.ok).toBe(false)
+    expect(res.diagnostics.some((d) => d.code === 'rivet_namespace_mismatch')).toBe(true)
+  } finally {
+    cloudServer.stop(true)
+  }
+}, 60_000)
