@@ -64,7 +64,7 @@ Click listeners call `stack.send(mut app, "action")`. The web client serves ever
 
 Rules:
 
-- Never import `env` or `middleware` from a route. A test checks that env names don't end up in `gen/client.wasm`.
+- Never reference `env` or `middleware` from a route. A test checks that `STACK_AUTH_TOKEN` doesn't end up in `gen/client.wasm`.
 - Never put a secret in `State`, because state is sent to clients.
 - Migrations run when an actor wakes, so write them to be safe to rerun (`IF NOT EXISTS`).
 - Set `STACK_AUTH_TOKEN` to require auth. Web takes `?token=`, native takes `STACK_TOKEN`.
