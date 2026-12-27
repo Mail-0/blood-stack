@@ -528,7 +528,7 @@ export function schemaToDdl(schema: SchemaDef): string[] {
   return stmts
 }
 
-type LiveColumnInfo = { name: string; type: string; notnull: number; dflt_value: string | null; pk: number }
+type LiveColumnInfo = { name: string; type: string; notnull: number; dflt_value: string | null; pk: number; unique?: boolean }
 type LiveIndexInfo = { name: string; table: string; columns: string[]; unique: boolean }
 
 function normalizeSqliteType(raw: string): string {
@@ -563,9 +563,17 @@ export function inspectMigrationsSchema(migrationsDir: string): {
 
     for (const { name } of tableRows) {
       const cols = db.query(`PRAGMA table_info("${name}")`).all() as LiveColumnInfo[]
+      const uniqueCols = new Set<string>()
+      const idxList = db.query(`PRAGMA index_list("${name}")`).all() as { name: string; unique: number; origin: string }[]
+      for (const idx of idxList) {
+        if (idx.unique === 1 && idx.origin === 'u') {
+          const idxCols = db.query(`PRAGMA index_info("${idx.name}")`).all() as { name: string }[]
+          if (idxCols.length === 1) uniqueCols.add(idxCols[0].name.toLowerCase())
+        }
+      }
       tables.set(
         name.toLowerCase(),
-        new Map(cols.map((c) => [c.name.toLowerCase(), c])),
+        new Map(cols.map((c) => [c.name.toLowerCase(), { ...c, unique: uniqueCols.has(c.name.toLowerCase()) }])),
       )
     }
 
@@ -649,6 +657,37 @@ export function diffSchemaMigrations(
             severity: 'warning',
             code: 'schema_column_type_changed',
             message: `column ${table.name}.${col.name} type changed (${actualType} -> ${expectedType}); manual table rebuild migration required`,
+            file: 'app/db/schema.blood',
+          })
+        }
+        const diffs: string[] = []
+        const expectedPk = col.primaryKey ? 1 : 0
+        const actualPk = existing.pk > 0 ? 1 : 0
+        if (expectedPk !== actualPk) {
+          diffs.push(`primary_key (${actualPk === 1} -> ${expectedPk === 1})`)
+        }
+        if (!col.primaryKey && existing.pk === 0) {
+          const expectedNotNull = col.nullable ? 0 : 1
+          if (expectedNotNull !== existing.notnull) {
+            diffs.push(`nullable (${existing.notnull === 0} -> ${col.nullable})`)
+          }
+        }
+        const expectedUnique = Boolean(col.unique && !col.primaryKey)
+        const actualUnique = Boolean(existing.unique)
+        if (expectedUnique !== actualUnique) {
+          diffs.push(`unique (${actualUnique} -> ${expectedUnique})`)
+        }
+        const expectedDefault = col.defaultSql?.trim() ?? null
+        const actualDefault = existing.dflt_value?.trim() ?? null
+        if (expectedDefault !== actualDefault) {
+          diffs.push(`default (${actualDefault ?? 'none'} -> ${expectedDefault ?? 'none'})`)
+        }
+        if (diffs.length > 0) {
+          diagnostics.push({
+            source: 'db',
+            severity: 'warning',
+            code: 'schema_column_constraint_changed',
+            message: `column ${table.name}.${col.name} constraints changed (${diffs.join(', ')}); manual table rebuild migration required`,
             file: 'app/db/schema.blood',
           })
         }
