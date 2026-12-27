@@ -10,7 +10,7 @@
       body {
         margin: 0;
         padding: 24px;
-        min-height: 100vh;
+        height: 100vh;
         background: #030712;
         color: #9ca3af;
         font: 14px system-ui, sans-serif;
@@ -22,8 +22,9 @@
         position: relative;
         width: 100%;
         max-width: 960px;
-        min-height: 280px;
-        flex: 1 1 auto;
+        min-height: 240px;
+        flex: 1 1 0;
+        overflow: hidden;
       }
       canvas {
         display: block;
@@ -35,7 +36,9 @@
         outline-offset: 2px;
       }
       .sr-only {
-        position: absolute;
+        position: fixed;
+        top: 0;
+        left: 0;
         width: 1px;
         height: 1px;
         padding: 0;

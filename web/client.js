@@ -15,6 +15,7 @@ let viewportHeight = 280
 let dpr = window.devicePixelRatio || 1
 let isComposing = false
 let lastA11ySignature = ''
+let lastA11yPath = ''
 
 function resizeCanvas() {
   const rect = stage ? stage.getBoundingClientRect() : { width: 420, height: 280 }
@@ -118,9 +119,11 @@ function syncA11yTree(quads, texts) {
       frag.appendChild(node)
     }
   }
+  const sameRoute = currentPath === lastA11yPath
+  lastA11yPath = currentPath
   const active = document.activeElement
-  const prevButtons = active && a11yTree.contains(active) ? [...a11yTree.querySelectorAll('button')] : []
-  const focusedIndex = active ? prevButtons.indexOf(active) : -1
+  const prevButtons = sameRoute && active && a11yTree.contains(active) ? [...a11yTree.querySelectorAll('button')] : []
+  const focusedIndex = sameRoute && active ? prevButtons.indexOf(active) : -1
 
   a11yTree.replaceChildren(frag)
 
