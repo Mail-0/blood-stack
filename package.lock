@@ -12,8 +12,8 @@ Lock {
       name: "bloodui"
       url: "https://github.com/Mail-0/BloodUI.git"
       version: "0.1.0"
-      commit: "f0c42118d775c09c0585d185c7684499d0f4fe3c"
-      hash: "blake3:4b141492be15b512f80714cf00aecb03980a9bc2c66c76f0a3da3487c4c50f21"
+      commit: "ede8da636bf82c5753f78fe1341bcc9f73e049ab"
+      hash: "blake3:dc90beecdce7f9531c594076e52536136fde595ffe76c9e64508bfb3514203c1"
       deps: ["image", "svg", "ui", "xml"]
       caps: [.Clock, .Fs, .Process, .Scheduler]
       allow_ffi: true

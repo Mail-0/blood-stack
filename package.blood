@@ -4,7 +4,7 @@ Package {
     entry: "gen.native.main"
     ffi: Ffi { symbols: ["stack_server", "stack_client"] }
     deps: [
-        Dep { name: "bloodui", source: .Git { url: "https://github.com/Mail-0/BloodUI.git", rev: "f0c42118d775c09c0585d185c7684499d0f4fe3c" }, allow_ffi: true, caps: [.Clock, .Fs, .Process, .Scheduler] }
+        Dep { name: "bloodui", source: .Git { url: "https://github.com/Mail-0/BloodUI.git", rev: "ede8da636bf82c5753f78fe1341bcc9f73e049ab" }, allow_ffi: true, caps: [.Clock, .Fs, .Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
