@@ -583,6 +583,15 @@ function normalizeSqliteType(raw: string): string {
   return up
 }
 
+function normalizeDefaultSql(raw: string | null | undefined): string | null {
+  let s = raw?.trim() ?? ''
+  if (!s) return null
+  while (s.startsWith('(') && s.endsWith(')') && findMatchingDelim(s, 0, '(', ')') === s.length - 1) {
+    s = s.slice(1, -1).trim()
+  }
+  return s || null
+}
+
 export function inspectMigrationsSchema(migrationsDir: string): {
   tables: Map<string, Map<string, LiveColumnInfo>>
   indexes: Map<string, LiveIndexInfo>
@@ -724,8 +733,8 @@ export function diffSchemaMigrations(
         if (expectedUnique !== actualUnique) {
           diffs.push(`unique (${actualUnique} -> ${expectedUnique})`)
         }
-        const expectedDefault = col.defaultSql?.trim() || null
-        const actualDefault = existing.dflt_value?.trim() || null
+        const expectedDefault = normalizeDefaultSql(col.defaultSql)
+        const actualDefault = normalizeDefaultSql(existing.dflt_value)
         if (expectedDefault !== actualDefault) {
           diffs.push(`default (${actualDefault ?? 'none'} -> ${expectedDefault ?? 'none'})`)
         }
