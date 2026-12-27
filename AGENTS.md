@@ -95,7 +95,6 @@ Rules:
 
 - Deploy registers the Rivet runner config and emits `gen/deploy/Dockerfile`, but building/pushing the container image to a registry is left to your CI/platform.
 - Text size on web is fixed at 14px and rendering is rectangles/text (no images yet). Native widens text boxes because BloodUI's measurements are narrower than the native font.
-- BloodUI is pinned to `f0c42118`. From `8b7cda0` on, any package depending on it fails native build and test on `.Unsafe` capability errors in `c_abi.blood`.
 
 ## Code rules
 
