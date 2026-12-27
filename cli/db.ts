@@ -667,12 +667,14 @@ export function diffSchemaMigrations(
     }
 
     const declaredCols = new Set<string>()
+    const skippedCols = new Set<string>()
     for (const col of table.columns) {
       const colKey = col.name.toLowerCase()
       declaredCols.add(colKey)
       const existing = liveCols.get(colKey)
       if (!existing) {
         if (col.primaryKey || col.unique) {
+          skippedCols.add(colKey)
           diagnostics.push({
             source: 'db',
             severity: 'error',
@@ -681,6 +683,7 @@ export function diffSchemaMigrations(
             file: 'app/db/schema.blood',
           })
         } else if (!col.nullable && !col.defaultSql) {
+          skippedCols.add(colKey)
           diagnostics.push({
             source: 'db',
             severity: 'error',
@@ -754,6 +757,7 @@ export function diffSchemaMigrations(
       declaredIndexes.add(idxKey)
       const existingIdx = live.indexes.get(idxKey)
       const wantedCols = idx.columns.map((c) => c.toLowerCase())
+      if (wantedCols.some((c) => skippedCols.has(c))) continue
       if (!existingIdx) {
         statements.push(indexToCreateSql(table.name, idx))
       } else if (
@@ -799,7 +803,7 @@ export function generateMigrationFile(
   slug = 'schema_update',
 ): { created: boolean; file?: string; statements: string[]; diagnostics: DbDiagnostic[] } {
   const diff = diffSchemaMigrations(schema, migrationsDir)
-  if (diff.statements.length === 0) {
+  if (diff.statements.length === 0 || diff.diagnostics.some((d) => d.severity === 'error')) {
     return { created: false, statements: [], diagnostics: diff.diagnostics }
   }
   mkdirSync(migrationsDir, { recursive: true })
