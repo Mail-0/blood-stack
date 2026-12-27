@@ -263,10 +263,20 @@ pub fn run(mut ctx: stack.Context<State>, clause: str) {
       { name: 'req_no_default', kind: 'Text', primaryKey: false, autoincrement: false, nullable: false, unique: false },
       { name: 'uniq_col', kind: 'Text', primaryKey: false, autoincrement: false, nullable: true, unique: true },
     )
+    unsafeAdd.tables[0].indexes.push({ name: 'idx_req_no_default', columns: ['req_no_default'], unique: false })
     const diffUnsafe = diffSchemaMigrations(unsafeAdd, dir)
     expect(diffUnsafe.statements).toEqual([])
     expect(diffUnsafe.diagnostics.map((d) => d.code)).toContain('schema_add_notnull_no_default')
     expect(diffUnsafe.diagnostics.map((d) => d.code)).toContain('schema_unsupported_add_column')
+    expect(generateMigrationFile(unsafeAdd, dir, 'should_not_create').created).toBe(false)
+
+    writeFileSync(join(dir, '0002_expr_index.sql'), 'CREATE INDEX IF NOT EXISTS idx_tasks_lower_owner ON tasks (lower(owner));\n')
+    const afterExprIdx = diffSchemaMigrations(parsed.schema, dir)
+    expect(afterExprIdx.inSync).toBe(true)
+
+    const parenSchema = structuredClone(parsed.schema)
+    parenSchema.tables[0].columns[2].defaultSql = "('open')"
+    expect(diffSchemaMigrations(parenSchema, dir).inSync).toBe(true)
 
     const constraintChanged = structuredClone(parsed.schema)
     constraintChanged.tables[0].columns[2].defaultSql = "'closed'"
