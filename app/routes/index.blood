@@ -108,7 +108,7 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
         .Loading => "Audit entries: ..."
     }
 
-    let root = bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(420.0), .Px(280.0))
+    let root = bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(cx.viewport_width), .Px(cx.viewport_height))
         .bg(bloodui.rgb(0x111827)).text_color(bloodui.rgb(0xf9fafb))
         .child(nav)
         .child(bloodui.text(count_label))

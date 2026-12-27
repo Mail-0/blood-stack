@@ -23,6 +23,12 @@ pub struct LocalEntry {
 }
 
 @derive(std.Json)
+pub struct RouteParam {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json)
 pub struct MutationCall {
     pub actor: str
     pub key: str
@@ -38,13 +44,109 @@ pub enum QueryState<T> {
 
 pub struct ViewContext {
     pub key: str
+    pub params: Vec<RouteParam> = []
     pub cache: Vec<QueryEntry>
     pub local: Vec<LocalEntry>
     pub wanted: Vec<QuerySub>
+    pub viewport_width: f32 = 420.0
+    pub viewport_height: f32 = 280.0
 }
 
 pub fn sub_id(actor: str, key: str, query: str, args: str) -> str {
     "$actor/$key/$query/$args"
+}
+
+pub fn ViewContext.param(cx: ViewContext, name: str) -> Option<str> {
+    for entry in cx.params {
+        if entry.key == name { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+pub fn ViewContext.param_or(cx: ViewContext, name: str, move fallback: str) -> str {
+    cx.param(name) ?? fallback
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+pub fn decode_segment(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 37 && i + 2 < bytes.len() {
+            if hex_val(bytes[i + 1]) is .Some(hi) && hex_val(bytes[i + 2]) is .Some(lo) {
+                out.push(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    let decoded: Option<str> = try { std.text.from_utf8(out)? }
+    decoded ?? raw.clone()
+}
+
+priv fn split_path(path: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(path)
+    let end = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == 63 || bytes[i] == 35 {
+            end = i
+            break
+        }
+    }
+    let segments: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..end {
+        if bytes[i] == 47 {
+            if i > start {
+                let slice: Vec<u8> = []
+                for j in start..i { slice.push(bytes[j]) }
+                let seg: Option<str> = try { std.text.from_utf8(slice)? }
+                if seg is .Some(s) { segments.push(s) }
+            }
+            start = i + 1
+        }
+    }
+    if end > start {
+        let slice: Vec<u8> = []
+        for j in start..end { slice.push(bytes[j]) }
+        let seg: Option<str> = try { std.text.from_utf8(slice)? }
+        if seg is .Some(s) { segments.push(s) }
+    }
+    segments
+}
+
+pub fn match_route(pattern: str, path: str) -> Option<Vec<RouteParam>> {
+    let pat_segs = split_path(pattern)
+    let path_segs = split_path(path)
+    if pat_segs.len() != path_segs.len() { return .None }
+    let params: Vec<RouteParam> = []
+    for i in 0..pat_segs.len() {
+        let pat = pat_segs[i].clone()
+        let seg = path_segs[i].clone()
+        let param_name: Option<str> = try { pat.strip_prefix(":")? }
+        if param_name is .Some(name) {
+            params.push(RouteParam { key: name, value: decode_segment(seg) })
+        } else if pat != seg {
+            return .None
+        }
+    }
+    .Some(params)
+}
+
+pub fn param_or_key(params: Vec<RouteParam>, fallback: str) -> str {
+    for entry in params {
+        if entry.key == "id" && entry.value != "" { return entry.value.clone() }
+    }
+    fallback.clone()
 }
 
 pub fn ViewContext.local<T: std.Json>(cx: ViewContext, key: str, move default: T) -> T {
@@ -91,6 +193,30 @@ pub fn route_key(mut app: bloodui.App) -> str {
         app.update_global<RouteKey, str>({ (mut rk: RouteKey, mut _: bloodui.App) -> str => rk.key.clone() })?
     }
     found ?? "main"
+}
+
+pub struct RouteParams {
+    pub entries: Vec<RouteParam>
+}
+
+impl bloodui.Global for RouteParams {
+    fn key() -> str { "stack.route_params" }
+}
+
+pub fn route_param(mut app: bloodui.App, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    let _: Result<(), bloodui.AppError> = try {
+        app.update_global<RouteParams, ()>({ (mut rp: RouteParams, mut _: bloodui.App) -> () => {
+            for entry in rp.entries {
+                if entry.key == name { found = .Some(entry.value.clone()) }
+            }
+        } })?
+    }
+    found
+}
+
+pub fn route_param_or(mut app: bloodui.App, name: str, move fallback: str) -> str {
+    route_param(mut app, name) ?? fallback
 }
 
 pub struct LocalState {
@@ -309,6 +435,8 @@ pub struct ClientRequest {
     pub local: Vec<LocalEntry> = []
     pub click: Vec<f32>
     pub pressed: str
+    pub viewport: Vec<f32> = []
+    pub text_input: str = ""
 }
 
 @derive(std.Json)
@@ -345,11 +473,17 @@ pub fn client_refuse(move error: str) -> ClientResponse {
     }
 }
 
-pub fn window_options() -> bloodui.WindowOptions {
+pub fn window_options_sized(width: f32, height: f32) -> bloodui.WindowOptions {
+    let w = if width < 320.0 { 320.0 } else { width }
+    let h = if height < 240.0 { 240.0 } else { height }
     bloodui.WindowOptions {
-        bounds: .Windowed(bloodui.Bounds.new(bloodui.point(bloodui.px(0.0), bloodui.px(0.0)), bloodui.size(bloodui.px(420.0), bloodui.px(280.0)))),
+        bounds: .Windowed(bloodui.Bounds.new(bloodui.point(bloodui.px(0.0), bloodui.px(0.0)), bloodui.size(bloodui.px(w), bloodui.px(h)))),
         title: "blood-stack",
     }
+}
+
+pub fn window_options() -> bloodui.WindowOptions {
+    window_options_sized(420.0, 280.0)
 }
 
 priv struct PaintResult {
@@ -364,21 +498,29 @@ priv struct PaintResult {
 priv fn paint(
     mut cx: bloodui.TestAppContext,
     req: ClientRequest,
+    params: Vec<RouteParam>,
     view: fn(mut ViewContext) -> bloodui.Div,
     keymap: fn(str, str) -> Option<MutationCall>,
 ) -> Option<PaintResult> {
     let painted: Option<PaintResult> = try {
         let route_key_val = if req.key == "" { "main" } else { req.key.clone() }
+        let effective_key = param_or_key(params, route_key_val)
+        let vp_w = if req.viewport.len() == 2 && req.viewport[0] >= 320.0 { req.viewport[0] } else { 420.0 }
+        let vp_h = if req.viewport.len() == 2 && req.viewport[1] >= 240.0 { req.viewport[1] } else { 280.0 }
         cx.app.set_global(RouteKey { key: route_key_val.clone() })?
+        cx.app.set_global(RouteParams { entries: params.clone() })?
         cx.app.set_global(LocalState { entries: req.local.clone() })?
         cx.app.set_global(QueryCacheGlobal { entries: req.cache.clone() })?
         cx.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false })?
-        let window = cx.open_window(window_options())?
+        let window = cx.open_window(window_options_sized(vp_w, vp_h))?
         let view_cx = ViewContext {
             key: route_key_val.clone(),
+            params: params.clone(),
             cache: req.cache.clone(),
             local: req.local.clone(),
             wanted: [],
+            viewport_width: vp_w,
+            viewport_height: vp_h,
         }
         let frame = cx.render_window(window, view(mut view_cx))?
         if req.click.len() == 2 {
@@ -396,7 +538,10 @@ priv fn paint(
         cx.app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
             for item in state.entries { local_entries.push(item.clone()) }
         } })?
-        if keymap(req.pressed.clone(), route_key_val) is .Some(call) { mutations.push(call) }
+        let key_event = if req.pressed != "" { req.pressed.clone() } else { req.text_input.clone() }
+        if key_event != "" {
+            if keymap(key_event, effective_key) is .Some(call) { mutations.push(call) }
+        }
         let ViewContext { wanted, .. } = move view_cx
         PaintResult {
             wanted,
@@ -410,13 +555,14 @@ priv fn paint(
     painted
 }
 
-pub fn run_route(
+pub fn run_route_with_params(
     req: ClientRequest,
+    params: Vec<RouteParam>,
     view: fn(mut ViewContext) -> bloodui.Div,
     keymap: fn(str, str) -> Option<MutationCall>,
 ) -> ClientResponse {
     let cx = bloodui.TestAppContext.new()
-    let painted = paint(mut cx, req, view, keymap)
+    let painted = paint(mut cx, req, params, view, keymap)
     cx.close()
     let .Some(result) = move painted else { return client_refuse("render_failed") }
     ClientResponse {
@@ -430,4 +576,12 @@ pub fn run_route(
         draw: result.draw,
         diagnostic: .None,
     }
+}
+
+pub fn run_route(
+    req: ClientRequest,
+    view: fn(mut ViewContext) -> bloodui.Div,
+    keymap: fn(str, str) -> Option<MutationCall>,
+) -> ClientResponse {
+    run_route_with_params(req, [], view, keymap)
 }

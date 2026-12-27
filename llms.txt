@@ -6,13 +6,13 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 ## Where things go
 
-- New backend logic: `app/actors/<name>.blood` with `State`, typed `Action` enum, `init()`, `handle(mut ctx, action) -> Result<bool, stack.Yield>`
-- New page: `app/routes/<name>.blood` with `actor()`, `view(state)`, `keymap(key) -> Option<Action>`
-- Table: `app/db/migrations/NNNN_name.sql` (checksum-tracked in `_stack_migrations`), write with `ctx.db.exec(sql, params)`, read typed rows with `ctx.db.query<Row>(sql, params)?`
-- Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?` and `ctx.actors.get<TargetState>(actor, key)?`
-- Navigation: `stack.navigate(mut app, "/path")` on both web and native BloodUI
-- Auth: `app/middleware.blood`, read `ctx.auth.user`
-- Secret or config: add a `pub NAME: str` field to `app/env.blood`, read `ctx.env.NAME`
+- New backend logic: `app/actors/<name>.blood` with `State`, typed `Action` enum, `init()`, `handle(mut ctx, action) -> Result<bool, stack.Yield>`, and reactive `query_<name>(mut ctx: stack.QueryContext<State>[, args]) -> Result<T, stack.Yield>`
+- New page: `app/routes/<name>.blood` or dynamic `app/routes/<dir>/[id].blood` with `view(mut cx: stack.ViewContext) -> bloodui.Div` and `keymap(key, actor_key) -> Option<stack.MutationCall>`
+- Table: `app/db/migrations/NNNN_name.sql` (checksum-tracked in `_stack_migrations`), write with `ctx.db.exec(sql, params)`, read typed rows with `ctx.db.query<Row>(sql, params)?`; actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction
+- Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?`, `ctx.actors.get<TargetState>(actor, key)?`, and `ctx.actors.query<R>(actor, key, query, args)?`
+- Navigation & route params: `stack.navigate(mut app, "/counters/alpha")`, `cx.param("id")` / `cx.param_or("id", fallback)` on both web and native BloodUI
+- Auth: `app/middleware.blood` (`authorize(env, token, session)`), read `ctx.auth.user`, `ctx.auth.user_id`, `ctx.auth.roles`, `ctx.auth.has_role("admin")`
+- Secret or config: add a `pub NAME: str` field to `app/env.blood`, read `ctx.env.NAME` (loaded from env, `STACK_SECRETS_FILE`, or `STACK_SECRETS_DIR`; verified not to leak into `gen/client.wasm`)
 
 ## Commands
 
@@ -20,18 +20,22 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - `bun run build`
 - `bun run check` (add `-- --json` for structured JSON compiler diagnostics)
 - `bun run test`
+- `bun run deploy` (validate prod config, emit `gen/deploy/`, register Rivet Cloud runner; supports `--dry-run`, `--allow-local`, `--allow-anonymous`)
 
 ## HTTP API
 
+- `POST /api/auth/login` with `{"username", "password"}` sets `HttpOnly` `stack_session` cookie and returns `{token, user, user_id, roles}`
+- `POST /api/auth/logout` revokes the active session and clears `stack_session`
+- `GET /api/auth/me` returns the authenticated session/user info
 - `GET /api/actors/{actor}/{key}` returns `{"state": "<json>"}`
 - `POST` same path with `{"action": <typed JSON>}` and `content-type: application/json`
+- `GET /api/query/{actor}/{key}/{query}?args=<json>` evaluates a read-only reactive query
+- `GET /api/sync` is a multiplexed WebSocket (`modify` / `transition`) authenticated via `stack_session` cookie, `Authorization: Bearer`, or `?token=`
 - Errors return `{"error": "<code>", "diagnostic": {"source", "severity", "code", "message", "actor", "key"}}`
-- `GET .../live?token=` is a WebSocket that pushes `{"state": "<json>"}`
-- `authorization: Bearer <token>` when `STACK_AUTH_TOKEN` is set
 
 ## Not there yet
 
-sessions/users/roles, compile-time SQL checking, deploy.
+compile-time SQL checking, row-level SQL invalidation, OAuth/OIDC providers, canvas image rendering.
 
 ## Examples
 
@@ -39,8 +43,10 @@ sessions/users/roles, compile-time SQL checking, deploy.
 - app/actors/audit.blood
 - app/routes/index.blood
 - app/routes/audit.blood
+- app/routes/counters/[id].blood
 - app/actors/counter_tests.blood
 - app/actors/audit_tests.blood
 - app/routes/index_tests.blood
 - app/routes/audit_tests.blood
+- app/routes/counters/counter_detail_tests.blood
 - tests/counter_e2e_tests.blood

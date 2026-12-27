@@ -1,7 +1,29 @@
 namespace middleware
 
-pub fn authorize(env: env.Env, token: str) -> Option<stack.Auth> {
-    if env.STACK_AUTH_TOKEN == "" { return .Some(stack.Auth { user: "anonymous" }) }
-    if token != env.STACK_AUTH_TOKEN { return .None }
-    .Some(stack.Auth { user: "token" })
+pub fn authorize(env: env.Env, token: str, session: Option<stack.SessionClaims>) -> Option<stack.Auth> {
+    if session is .Some(claims) && claims.user != "" {
+        return .Some(stack.Auth {
+            user: claims.user.clone(),
+            user_id: claims.user_id.clone(),
+            roles: claims.roles.clone(),
+            session_id: claims.session_id.clone(),
+        })
+    }
+    if env.STACK_AUTH_TOKEN != "" && token == env.STACK_AUTH_TOKEN {
+        return .Some(stack.Auth {
+            user: "token",
+            user_id: "service:token",
+            roles: ["admin"],
+            session_id: "",
+        })
+    }
+    if env.STACK_AUTH_TOKEN == "" && env.STACK_AUTH_SECRET == "" && env.STACK_USERS == "" {
+        return .Some(stack.Auth {
+            user: "anonymous",
+            user_id: "",
+            roles: ["dev"],
+            session_id: "",
+        })
+    }
+    .None
 }

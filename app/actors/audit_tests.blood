@@ -69,3 +69,48 @@ test "audit actor records and serves typed query_entries" {
         assert false
     }
 }
+
+test "audit Clear enforces admin or dev role" {
+    let clear = std.json.encode(actors.audit.Action.Clear)
+    let member_req = stack.Request {
+        actor: "audit",
+        key: "k",
+        state: "",
+        action: clear.clone(),
+        query_name: "",
+        query_args: "",
+        token: "",
+        env: r#"{"STACK_AUTH_TOKEN":"","STACK_AUTH_SECRET":"sec","STACK_USERS":"[]"}"#,
+        query_results: [],
+        call_results: [],
+        session: .Some(stack.SessionClaims {
+            user: "bob",
+            user_id: "u2",
+            roles: ["member"],
+            session_id: "s1",
+        }),
+    }
+    let member_res = stack.run<actors.audit.State, actors.audit.Action>(member_req, actors.audit.init, actors.audit.handle)
+    assert !member_res.ok && member_res.error == "action_rejected"
+
+    let admin_req = stack.Request {
+        actor: "audit",
+        key: "k",
+        state: "",
+        action: clear,
+        query_name: "",
+        query_args: "",
+        token: "",
+        env: r#"{"STACK_AUTH_TOKEN":"","STACK_AUTH_SECRET":"sec","STACK_USERS":"[]"}"#,
+        query_results: [],
+        call_results: [],
+        session: .Some(stack.SessionClaims {
+            user: "alice",
+            user_id: "u1",
+            roles: ["admin"],
+            session_id: "s2",
+        }),
+    }
+    let admin_res = stack.run<actors.audit.State, actors.audit.Action>(admin_req, actors.audit.init, actors.audit.handle)
+    assert admin_res.ok
+}

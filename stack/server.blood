@@ -12,6 +12,7 @@ pub struct Request {
     pub env: str
     pub query_results: Vec<str>
     pub call_results: Vec<CallResult>
+    pub session: Option<SessionClaims> = .None
 }
 
 @derive(std.Json)
@@ -57,8 +58,8 @@ pub fn run<S: std.Json, A: std.Json>(
     let .Some(env_value) = move env_value else {
         return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
     }
-    let .Some(auth) = middleware.authorize(env_value, req.token) else {
-        return refuse_diag("unauthorized", "missing or invalid bearer token", req.actor.clone(), req.key.clone())
+    let .Some(auth) = middleware.authorize(env_value, req.token, req.session) else {
+        return refuse_diag("unauthorized", "missing or invalid credentials", req.actor.clone(), req.key.clone())
     }
     let loaded: Option<S> = if req.state == "" { .Some(init()) } else { try { std.json.decode<S>(req.state)? } }
     let .Some(state) = move loaded else {
@@ -213,8 +214,8 @@ pub fn run_query_noargs<S: std.Json, R: std.Json>(
     let .Some(env_value) = move env_value else {
         return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
     }
-    let .Some(auth) = middleware.authorize(env_value, req.token) else {
-        return refuse_diag("unauthorized", "missing or invalid bearer token", req.actor.clone(), req.key.clone())
+    let .Some(auth) = middleware.authorize(env_value, req.token, req.session) else {
+        return refuse_diag("unauthorized", "missing or invalid credentials", req.actor.clone(), req.key.clone())
     }
     let loaded: Option<S> = if req.state == "" { .Some(init()) } else { try { std.json.decode<S>(req.state)? } }
     let .Some(state) = move loaded else {
@@ -251,8 +252,8 @@ pub fn run_query<S: std.Json, A: std.Json, R: std.Json>(
     let .Some(env_value) = move env_value else {
         return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
     }
-    let .Some(auth) = middleware.authorize(env_value, req.token) else {
-        return refuse_diag("unauthorized", "missing or invalid bearer token", req.actor.clone(), req.key.clone())
+    let .Some(auth) = middleware.authorize(env_value, req.token, req.session) else {
+        return refuse_diag("unauthorized", "missing or invalid credentials", req.actor.clone(), req.key.clone())
     }
     let loaded: Option<S> = if req.state == "" { .Some(init()) } else { try { std.json.decode<S>(req.state)? } }
     let .Some(state) = move loaded else {

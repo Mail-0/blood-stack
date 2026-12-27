@@ -1,17 +1,39 @@
 import { loadWasm } from '/abi.js'
 
-const WIDTH = 420
-const HEIGHT = 280
+const MIN_WIDTH = 320
+const MIN_HEIGHT = 240
 
+const stage = document.getElementById('stage')
 const canvas = document.getElementById('view')
+const imeInput = document.getElementById('ime-input')
+const a11yTree = document.getElementById('a11y-tree')
 const status = document.getElementById('status')
 const context = canvas.getContext('2d')
-const scale = window.devicePixelRatio || 1
-canvas.width = WIDTH * scale
-canvas.height = HEIGHT * scale
-canvas.style.width = `${WIDTH}px`
-canvas.style.height = `${HEIGHT}px`
-context.scale(scale, scale)
+
+let viewportWidth = 420
+let viewportHeight = 280
+let dpr = window.devicePixelRatio || 1
+let isComposing = false
+let lastA11ySignature = ''
+
+function resizeCanvas() {
+  const rect = stage ? stage.getBoundingClientRect() : { width: 420, height: 280 }
+  const nextWidth = Math.max(MIN_WIDTH, Math.round(rect.width || 420))
+  const nextHeight = Math.max(MIN_HEIGHT, Math.round(rect.height || 280))
+  const nextDpr = window.devicePixelRatio || 1
+  const changed = nextWidth !== viewportWidth || nextHeight !== viewportHeight || nextDpr !== dpr
+  viewportWidth = nextWidth
+  viewportHeight = nextHeight
+  dpr = nextDpr
+  canvas.width = Math.round(viewportWidth * dpr)
+  canvas.height = Math.round(viewportHeight * dpr)
+  canvas.style.width = `${viewportWidth}px`
+  canvas.style.height = `${viewportHeight}px`
+  context.setTransform(dpr, 0, 0, dpr, 0, 0)
+  return changed
+}
+
+resizeCanvas()
 
 const params = new URLSearchParams(location.search)
 const key = params.get('key') ?? 'main'
@@ -44,13 +66,56 @@ function removePending(id) {
   return true
 }
 
-const run = (path, click = [], pressed = '') =>
-  render({ path, key, cache: effectiveCache(), local: localState, click, pressed })
+const run = (path, click = [], pressed = '', textInput = '') =>
+  render({
+    path,
+    key,
+    cache: effectiveCache(),
+    local: localState,
+    click,
+    pressed,
+    viewport: [viewportWidth, viewportHeight],
+    text_input: textInput,
+  })
 
 const rgba = ([r, g, b, a]) => `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a})`
 
+function syncA11yTree(quads, texts) {
+  if (!a11yTree) return
+  const signature = texts.map((t) => `${t.x}:${t.y}:${t.text}`).join('|')
+  if (signature === lastA11ySignature) return
+  lastA11ySignature = signature
+
+  const interactiveQuads = quads.filter(
+    (q) => q.w >= 24 && q.w < viewportWidth * 0.9 && q.h >= 20 && q.h <= 64,
+  )
+  const frag = document.createDocumentFragment()
+  for (const label of texts) {
+    const container = interactiveQuads.find(
+      (q) => label.x >= q.x - 4 && label.x <= q.x + q.w + 4 && label.y >= q.y - 4 && label.y <= q.y + q.h + 4,
+    )
+    if (container) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.textContent = label.text
+      const cx = container.x + container.w / 2
+      const cy = container.y + container.h / 2
+      btn.addEventListener('click', () => {
+        void input([cx, cy], '', '')
+      })
+      frag.appendChild(btn)
+    } else {
+      const node = document.createElement('p')
+      node.textContent = label.text
+      frag.appendChild(node)
+    }
+  }
+  a11yTree.replaceChildren(frag)
+}
+
 function paint({ quads, texts }) {
-  context.clearRect(0, 0, WIDTH, HEIGHT)
+  context.setTransform(dpr, 0, 0, dpr, 0, 0)
+  context.clearRect(0, 0, viewportWidth, viewportHeight)
   for (const quad of quads) {
     context.fillStyle = rgba(quad.color)
     context.fillRect(quad.x, quad.y, quad.w, quad.h)
@@ -62,6 +127,7 @@ function paint({ quads, texts }) {
     context.fillText(label.text, label.x, label.y)
   }
   canvas.dataset.text = texts.map((label) => label.text).join(' | ')
+  syncA11yTree(quads, texts)
 }
 
 function syncSubscriptions(wanted) {
@@ -104,6 +170,7 @@ async function postMutation(call, pending) {
   try {
     const response = await fetch(url, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { ...headers, 'content-type': 'application/json' },
       body: `{"action":${call.action}}`,
     })
@@ -137,9 +204,9 @@ function connectSync(gen = ++syncGen) {
     prev.close()
   }
   activeSubs.clear()
-  const ws = new WebSocket(
-    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/sync?token=${encodeURIComponent(token)}`,
-  )
+  const wsProto = location.protocol === 'https:' ? 'wss' : 'ws'
+  const wsQuery = token ? `?token=${encodeURIComponent(token)}` : ''
+  const ws = new WebSocket(`${wsProto}://${location.host}/api/sync${wsQuery}`)
   ws.onopen = () => {
     if (socket !== ws || gen !== syncGen) return
     activeSubs.clear()
@@ -191,8 +258,8 @@ function navigateTo(path) {
   show()
 }
 
-async function input(click, pressed) {
-  const res = run(currentPath, click, pressed)
+async function input(click, pressed, textInput = '') {
+  const res = run(currentPath, click, pressed, textInput)
   if (!res.ok) return
   if (res.local_changed) {
     localState = res.local ?? []
@@ -224,14 +291,60 @@ async function input(click, pressed) {
 
 canvas.addEventListener('click', (event) => {
   const rect = canvas.getBoundingClientRect()
-  void input([event.clientX - rect.left, event.clientY - rect.top], '')
+  if (imeInput) imeInput.focus({ preventScroll: true })
+  void input([event.clientX - rect.left, event.clientY - rect.top], '', '')
 })
 
 const keys = { ArrowUp: 'up', ArrowDown: 'down' }
 window.addEventListener('keydown', (event) => {
   if (event.ctrlKey || event.metaKey || event.altKey) return
-  void input([], keys[event.key] ?? event.key)
+  if (event.isComposing || isComposing) return
+  if (document.activeElement === imeInput && event.key.length === 1) return
+  void input([], keys[event.key] ?? event.key, '')
 })
+
+if (imeInput) {
+  imeInput.addEventListener('compositionstart', () => {
+    isComposing = true
+  })
+  imeInput.addEventListener('compositionend', (event) => {
+    isComposing = false
+    const committed = event.data ?? imeInput.value
+    imeInput.value = ''
+    if (committed) void input([], '', committed)
+  })
+  imeInput.addEventListener('input', () => {
+    if (isComposing) return
+    const text = imeInput.value
+    imeInput.value = ''
+    if (text) void input([], '', text)
+  })
+}
+
+if (typeof ResizeObserver !== 'undefined' && stage) {
+  const observer = new ResizeObserver(() => {
+    if (resizeCanvas()) show()
+  })
+  observer.observe(stage)
+}
+
+window.addEventListener('resize', () => {
+  if (resizeCanvas()) show()
+})
+
+function watchDpr() {
+  const query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+  query.addEventListener(
+    'change',
+    () => {
+      if (resizeCanvas()) show()
+      watchDpr()
+    },
+    { once: true },
+  )
+}
+if (typeof window.matchMedia === 'function') watchDpr()
+
 window.addEventListener('popstate', () => navigateTo(location.pathname))
 
 show()

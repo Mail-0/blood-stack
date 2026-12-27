@@ -1,17 +1,28 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createClient } from 'rivetkit/client'
-import { runBloodCheck, startEngine, startHost } from '../cli/stack'
+import { runBloodCheck, runDeploy, startEngine, startHost, verifyEnvSeparation } from '../cli/stack'
 import { loadWasm } from '../web/abi.js'
 
 const root = resolve(import.meta.dir, '..')
 const ports = { engine: 6440, runner: 6441, gateway: 8788 }
 const secret = 'e2e-secret'
+const authSecret = 'e2e-session-signing-secret-0123456789'
+const usersJson = JSON.stringify([
+  { id: 'u-admin', username: 'alice', password: 'alice-password', roles: ['admin', 'member'] },
+  { id: 'u-member', username: 'bob', password: 'bob-password', roles: ['member'] },
+])
 const key = `bun-${Date.now()}`
 let host: Awaited<ReturnType<typeof startHost>>
 
-const boot = () => startHost(ports, { STACK_AUTH_TOKEN: secret, STACK_INSPECT: '1' })
+const boot = () =>
+  startHost(ports, {
+    STACK_AUTH_TOKEN: secret,
+    STACK_AUTH_SECRET: authSecret,
+    STACK_USERS: usersJson,
+    STACK_INSPECT: '1',
+  })
 const actorUrl = (actor = 'counter') => `${host.url}/api/actors/${actor}/${key}`
 const authorized = { authorization: `Bearer ${secret}`, 'content-type': 'application/json' }
 const post = (action: unknown, actor = 'counter', headers: Record<string, string> = authorized) =>
@@ -192,7 +203,133 @@ test('typed DB queries, cross-actor reads, and tracked migrations survive a host
     '0001_counter_events.sql',
     '0002_audit_entries.sql',
   ])
+
+  const stateRows = (await client.counter.getOrCreate([key]).inspectRows('_stack_state')) as Array<{ id: number; json: string }>
+  expect(stateRows.length).toBe(1)
+  expect(JSON.parse(stateRows[0].json).count).toBe(7)
 }, 120_000)
+
+test('session auth supports login, HttpOnly cookies, roles, and logout revocation', async () => {
+  const bobLogin = await fetch(`${host.url}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'bob', password: 'bob-password' }),
+  })
+  expect(bobLogin.status).toBe(200)
+  const bobCookie = bobLogin.headers.get('set-cookie')?.split(';')[0] ?? ''
+  expect(bobCookie.startsWith('stack_session=')).toBe(true)
+
+  const meRes = await fetch(`${host.url}/api/auth/me`, { headers: { cookie: bobCookie } })
+  expect(meRes.status).toBe(200)
+  const me = (await meRes.json()) as { authenticated: boolean; user: string; roles: string[] }
+  expect(me.authenticated).toBe(true)
+  expect(me.user).toBe('bob')
+  expect(me.roles).toEqual(['member'])
+
+  const bobAdd = await post({ Add: { by: 2 } }, 'counter', {
+    cookie: bobCookie,
+    'content-type': 'application/json',
+  })
+  expect(bobAdd.status).toBe(200)
+  expect((await parseState(bobAdd)).count).toBe(9)
+
+  const bobClear = await post('Clear', 'audit', {
+    cookie: bobCookie,
+    'content-type': 'application/json',
+  })
+  expect(bobClear.status).toBe(400)
+  expect(((await bobClear.json()) as { error: string }).error).toBe('action_rejected')
+
+  const bobLogout = await fetch(`${host.url}/api/auth/logout`, {
+    method: 'POST',
+    headers: { cookie: bobCookie },
+  })
+  expect(bobLogout.status).toBe(200)
+
+  const afterLogout = await fetch(`${host.url}/api/auth/me`, { headers: { cookie: bobCookie } })
+  expect(afterLogout.status).toBe(401)
+
+  const aliceLogin = await fetch(`${host.url}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'alice', password: 'alice-password' }),
+  })
+  expect(aliceLogin.status).toBe(200)
+  const aliceBody = (await aliceLogin.json()) as { token: string; roles: string[] }
+  expect(aliceBody.roles).toContain('admin')
+
+  const aliceClear = await post('Clear', 'audit', {
+    authorization: `Bearer ${aliceBody.token}`,
+    'content-type': 'application/json',
+  })
+  expect(aliceClear.status).toBe(200)
+}, 30_000)
+
+test('dynamic routes serve HTML on host and render with params, responsive viewport, and text input in client wasm', async () => {
+  const pageRes = await fetch(`${host.url}/counters/alpha`)
+  expect(pageRes.status).toBe(200)
+  expect(pageRes.headers.get('content-type')).toContain('text/html')
+
+  const wasm = readFileSync(join(root, 'gen/client.wasm'))
+  expect(wasm.includes('STACK_AUTH_SECRET')).toBe(false)
+  expect(wasm.includes('STACK_USERS')).toBe(false)
+  expect(verifyEnvSeparation(true)).toEqual([])
+
+  const render = await loadWasm(wasm, 'stack_client')
+  const detailView = render({
+    path: '/counters/alpha',
+    key: 'main',
+    cache: [
+      { id: 'counter/alpha/count/', data: '12', error: '' },
+      { id: 'counter/alpha/summary/', data: JSON.stringify({ count: 12, total_events: 4, audit_total: 4 }), error: '' },
+    ],
+    local: [],
+    click: [],
+    pressed: '',
+    viewport: [800, 500],
+    text_input: '+',
+  })
+  expect(detailView.ok).toBe(true)
+  expect(detailView.draw.texts.map((t: { text: string }) => t.text)).toContain('Counter alpha: 12')
+  expect(detailView.draw.quads[0].w).toBe(800)
+  expect(detailView.draw.quads[0].h).toBe(500)
+  expect(detailView.mutations.length).toBe(1)
+  expect(detailView.mutations[0].key).toBe('alpha')
+})
+
+test('deploy --dry-run validates production config and emits deployment artifacts', async () => {
+  const prevEndpoint = process.env.RIVET_ENDPOINT
+  const prevRunner = process.env.STACK_RUNNER_URL
+  const prevSecret = process.env.STACK_AUTH_SECRET
+  try {
+    delete process.env.RIVET_ENDPOINT
+    delete process.env.STACK_RUNNER_URL
+    delete process.env.STACK_AUTH_SECRET
+    const invalid = await runDeploy(['--dry-run'], true)
+    expect(invalid.ok).toBe(false)
+    expect(invalid.diagnostics.map((d) => d.code)).toContain('missing_rivet_endpoint')
+    expect(invalid.diagnostics.map((d) => d.code)).toContain('missing_runner_url')
+    expect(invalid.diagnostics.map((d) => d.code)).toContain('missing_auth_config')
+
+    process.env.RIVET_ENDPOINT = 'https://prod:prod-token-xyz@api.rivet.gg'
+    process.env.STACK_RUNNER_URL = 'https://app.example.com'
+    process.env.STACK_AUTH_SECRET = 'prod-signing-secret'
+    const valid = await runDeploy(['--dry-run'], true)
+    expect(valid.ok).toBe(true)
+    expect(existsSync(join(root, 'gen/deploy/rivet-runner.json'))).toBe(true)
+    expect(existsSync(join(root, 'gen/deploy/Dockerfile'))).toBe(true)
+    const deployJson = readFileSync(join(root, 'gen/deploy/deploy.json'), 'utf8')
+    expect(deployJson).not.toContain('prod-token-xyz')
+    expect(deployJson).not.toContain('prod-signing-secret')
+  } finally {
+    if (prevEndpoint === undefined) delete process.env.RIVET_ENDPOINT
+    else process.env.RIVET_ENDPOINT = prevEndpoint
+    if (prevRunner === undefined) delete process.env.STACK_RUNNER_URL
+    else process.env.STACK_RUNNER_URL = prevRunner
+    if (prevSecret === undefined) delete process.env.STACK_AUTH_SECRET
+    else process.env.STACK_AUTH_SECRET = prevSecret
+  }
+}, 60_000)
 
 test('the client bundle renders multi-query routes, emits wanted subs and typed mutations, and carries no server env names', async () => {
   const wasm = readFileSync(join(root, 'gen/client.wasm'))
