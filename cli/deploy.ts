@@ -941,6 +941,20 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     )
   }
 
+  const rawSmokeUrl = process.env.STACK_SMOKE_URL ?? ''
+  if (rawSmokeUrl) {
+    try {
+      new URL(rawSmokeUrl)
+    } catch {
+      diagnostics.push(makeDiag('invalid_smoke_url', 'STACK_SMOKE_URL is not a valid URL'))
+    }
+    if (!rawSmokeUrl.startsWith('https://') && !allowLocal) {
+      diagnostics.push(
+        makeDiag('insecure_smoke_url', 'STACK_SMOKE_URL must use https:// in production (pass --allow-local to override)'),
+      )
+    }
+  }
+
   if (target === 'docker' && !image) {
     diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target docker'))
   }
@@ -1149,7 +1163,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
       writeArtifacts()
     }
 
-    if (runnerUrl && token) {
+    if (target !== 'docker' && runnerUrl && token) {
       const regRes = await registerRivetRunner({
         origin,
         namespace,
@@ -1174,7 +1188,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
       }
     }
 
-    const smokeUrl = process.env.STACK_SMOKE_URL || runnerUrl
+    const smokeUrl = rawSmokeUrl || (target === 'docker' ? '' : runnerUrl)
     if (smokeUrl && !skipSmoke) {
       const smokeRes = await runSmokeCheck({
         runnerUrl: smokeUrl,
