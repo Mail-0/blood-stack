@@ -599,13 +599,13 @@ type LiveSocketData = {
 
 type WsData = SyncSocketData | LiveSocketData
 
-function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSocketData, actorId: string) {
-  if (data.closed || data.actorListeners.has(actorId)) return
+function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSocketData, actorId: string): boolean {
+  if (data.closed || data.actorListeners.has(actorId)) return false
   const sep = actorId.indexOf(':')
-  if (sep === -1) return
+  if (sep === -1) return false
   const actorName = actorId.slice(0, sep)
   const actorKey = actorId.slice(sep + 1)
-  if (!manifest.actors.includes(actorName)) return
+  if (!manifest.actors.includes(actorName)) return false
   const connection = client[actorName].getOrCreate([actorKey]).connect()
   connection.on('changed', (event: ChangedEvent) => {
     if (data.closed) return
@@ -629,6 +629,7 @@ function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSock
     if (invalidated) scheduleSyncFlush(socket, data)
   })
   data.actorListeners.set(actorId, connection)
+  return true
 }
 
 function reconcileListeners(data: SyncSocketData) {
@@ -688,8 +689,11 @@ async function flushSync(socket: Bun.ServerWebSocket<WsData>, data: SyncSocketDa
             if (data.closed || !data.subs.has(id)) return
             active.tables = new Set(result.tables)
             active.actors = new Set(result.actors)
-            ensureActorListener(socket, data, `${sub.actor}:${sub.key}`)
-            for (const dep of active.actors) ensureActorListener(socket, data, dep)
+            let newListener = ensureActorListener(socket, data, `${sub.actor}:${sub.key}`)
+            for (const dep of active.actors) {
+              if (ensureActorListener(socket, data, dep)) newListener = true
+            }
+            if (newListener) data.dirty.add(id)
             if (active.lastData !== result.data || active.lastError !== '') {
               active.lastData = result.data
               active.lastError = ''
