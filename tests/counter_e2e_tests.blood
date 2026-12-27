@@ -4,52 +4,85 @@ priv fn shows(frame: bloodui.PaintFrame, text: str) -> bool {
     stack.draw_list(frame.commands).texts.any { label => label.text.contains(text) }
 }
 
-priv fn click(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, x: f32, y: f32) -> (Vec<str>, Option<str>) fails { bloodui.WindowError, bloodui.AppError } {
-    cx.app.set_global(stack.Outbox { actions: [], navigate: .None })?
+priv fn click(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, x: f32, y: f32) -> (Vec<stack.MutationCall>, Option<str>) fails { bloodui.WindowError, bloodui.AppError } {
+    cx.app.set_global(stack.Outbox { mutations: [], navigate: .None })?
     let _ = cx.simulate_click(window, bloodui.point(bloodui.px(x), bloodui.px(y)))?
-    let actions: Vec<str> = []
+    let mutations: Vec<stack.MutationCall> = []
     let nav: Option<str> = .None
     cx.app.update_global<stack.Outbox, ()>({ (mut outbox: stack.Outbox, mut _: bloodui.App) -> () => {
-        for action in outbox.actions { actions.push(action.clone()) }
+        for item in outbox.mutations { mutations.push(item.clone()) }
         if outbox.navigate is .Some(target) { nav = .Some(target.clone()) }
     } })?
-    (actions, nav)
+    (mutations, nav)
+}
+
+@derive(std.Json)
+priv struct QueryBody {
+    pub data: str
+}
+
+priv fn fetch_sub(base: str, token: str, sub: stack.QuerySub) -> Option<str> needs { http.Client } {
+    let url = "$base/api/query/${sub.actor}/${sub.key}/${sub.query}"
+    let fetched: Option<str> = try {
+        let request = if sub.args == "" {
+            http.ClientRequest.get(url)
+        } else {
+            http.ClientRequest.post(url).with_json_body(sub.args)
+        }
+        let authorized = if token == "" { request } else { request.with_header("authorization", "Bearer $token")? }
+        let body = http.Client.execute(authorized)?.filter_status_ok()?.json<QueryBody>()?
+        body.data
+    }
+    fetched
+}
+
+priv fn hydrate(base: str, token: str, wanted: Vec<stack.QuerySub>) -> Vec<stack.QueryEntry> needs { http.Client } {
+    let entries: Vec<stack.QueryEntry> = []
+    for sub in wanted {
+        let fetched = fetch_sub(base, token, sub)
+        if fetched is .Some(data) {
+            entries.push(stack.QueryEntry { id: sub.id.clone(), data, error: "" })
+        }
+    }
+    entries
 }
 
 priv fn scenario(mut cx: bloodui.TestAppContext, base: str, key: str, token: str) -> bool needs { http.Client } {
     let passed: Option<bool> = try {
-        let counter_url = stack.state_url(base, routes.index.actor(), key)
-        let audit_url = stack.state_url(base, routes.audit.actor(), key)
+        cx.app.set_global(stack.RouteKey { key: key.clone() })?
         let window = cx.open_window(stack.window_options())?
 
-        let start = stack.get_actor<actors.counter.State>(counter_url, token) ?? actors.counter.init()
-        let frame = cx.render_window(window, routes.index.view(start))?
-        let initial = shows(frame, "Count: 0")
+        let initial_cx = stack.ViewContext { key: key.clone(), cache: [], wanted: [] }
+        let _ = cx.render_window(window, routes.index.view(mut initial_cx))?
+        let initial_cache = hydrate(base, token, initial_cx.wanted)
+        let hydrated_cx = stack.ViewContext { key: key.clone(), cache: initial_cache, wanted: [] }
+        let frame = cx.render_window(window, routes.index.view(mut hydrated_cx))?
+        let initial = shows(frame, "Count: 0") && shows(frame, "Audit entries: 0")
 
         let add_five_box = frame.hitboxes[2].bounds.origin()
-        let (actions, _) = click(mut cx, window, add_five_box.x.value + 1.0, add_five_box.y.value + 1.0)?
+        let (mutations, _) = click(mut cx, window, add_five_box.x.value + 1.0, add_five_box.y.value + 1.0)?
         let expected_add = std.json.encode(actors.counter.Action.Add { by: 5 })
-        let clicked_add = actions.len() == 1 && actions[0] == expected_add
-        for action in actions {
-            let _ = stack.call_actor_raw<actors.counter.State>(counter_url, token, action)
+        let clicked_add = mutations.len() == 1 && mutations[0].actor == "counter" && mutations[0].action == expected_add
+        for call in mutations {
+            let _ = stack.post_mutation(base, token, call)
         }
 
-        let .Some(after_add) = stack.call_actor_raw<actors.counter.State>(
-            counter_url, token, std.json.encode(actors.counter.Action.LoadHistory { limit: 3 }),
-        ) else { return false }
-        let history_frame = cx.render_window(window, routes.index.view(after_add))?
-        let has_count_and_history = shows(history_frame, "Count: 5")
-            && shows(history_frame, "Audit entries: 1")
-            && shows(history_frame, "add:5 -> 5")
+        let after_cache = hydrate(base, token, hydrated_cx.wanted)
+        let after_cx = stack.ViewContext { key: key.clone(), cache: after_cache, wanted: [] }
+        let after_frame = cx.render_window(window, routes.index.view(mut after_cx))?
+        let has_count_and_history = shows(after_frame, "Count: 5")
+            && shows(after_frame, "Audit entries: 1")
+            && shows(after_frame, "add:5 -> 5")
 
-        let nav_audit = history_frame.hitboxes[0].bounds.origin()
+        let nav_audit = after_frame.hitboxes[0].bounds.origin()
         let (_, nav_target) = click(mut cx, window, nav_audit.x.value + 1.0, nav_audit.y.value + 1.0)?
         let navigated = nav_target is .Some(p) && p == "/audit"
 
-        let .Some(audit_loaded) = stack.call_actor_raw<actors.audit.State>(
-            audit_url, token, std.json.encode(actors.audit.Action.Load { limit: 5 }),
-        ) else { return false }
-        let audit_frame = cx.render_window(window, routes.audit.view(audit_loaded))?
+        let audit_probe = stack.ViewContext { key: key.clone(), cache: [], wanted: [] }
+        let _ = cx.render_window(window, routes.audit.view(mut audit_probe))?
+        let audit_cache = hydrate(base, token, audit_probe.wanted)
+        let audit_cx = stack.ViewContext { key: key.clone(), cache: audit_cache, wanted: [] }
+        let audit_frame = cx.render_window(window, routes.audit.view(mut audit_cx))?
         let has_audit_view = shows(audit_frame, "Audit log: 1") && shows(audit_frame, "counter: add:5 -> 5")
 
         initial && clicked_add && has_count_and_history && navigated && has_audit_view
@@ -57,7 +90,7 @@ priv fn scenario(mut cx: bloodui.TestAppContext, base: str, key: str, token: str
     passed ?? false
 }
 
-test "full stack: headless BloodUI typed actions, DB reads, actor calls, and multi-route navigation" {
+test "full stack: headless BloodUI reactive queries, typed mutations, and multi-route navigation" {
     provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(stack.fetch_config()) } {
         let base = stack.env_or("STACK_URL", "")
         assert base != ""

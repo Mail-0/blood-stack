@@ -6,6 +6,8 @@ pub struct Request {
     pub key: str
     pub state: str
     pub action: str
+    pub query_name: str
+    pub query_args: str
     pub token: str
     pub env: str
     pub query_results: Vec<str>
@@ -146,6 +148,182 @@ pub fn run<S: std.Json, A: std.Json>(
         pending_query: .None,
         pending_call: .None,
         diagnostic: .None,
+    }
+}
+
+priv fn finish_query<S, R: std.Json>(
+    move actor: str,
+    move key: str,
+    move ctx: QueryContext<S>,
+    move outcome: Result<R, Yield>,
+) -> Response {
+    match outcome {
+        .Ok(value) => Response {
+            ok: true,
+            error: "",
+            state: std.json.encode(value),
+            writes: [],
+            pending_query: .None,
+            pending_call: .None,
+            diagnostic: .None,
+        }
+        .Err(.Query) => {
+            let QueryContext { db, .. } = move ctx
+            let ReadDb { pending_query, .. } = move db
+            Response {
+                ok: true,
+                error: "",
+                state: "",
+                writes: [],
+                pending_query,
+                pending_call: .None,
+                diagnostic: .None,
+            }
+        }
+        .Err(.Call) => {
+            let QueryContext { actors, .. } = move ctx
+            let ReadActors { pending_call, .. } = move actors
+            Response {
+                ok: true,
+                error: "",
+                state: "",
+                writes: [],
+                pending_query: .None,
+                pending_call,
+                diagnostic: .None,
+            }
+        }
+        .Err(.DbDecode) => {
+            let msg = ctx.db.last_error.clone()
+            refuse_diag("db_decode_error", msg, actor, key)
+        }
+        .Err(.ActorCall) => {
+            let msg = ctx.actors.last_error.clone()
+            refuse_diag("actor_call_failed", msg, actor, key)
+        }
+    }
+}
+
+pub fn run_query_noargs<S: std.Json, R: std.Json>(
+    req: Request,
+    init: fn() -> S,
+    query_fn: fn(mut QueryContext<S>) -> Result<R, Yield>,
+) -> Response {
+    let env_value: Option<env.Env> = try { std.json.decode<env.Env>(req.env)? }
+    let .Some(env_value) = move env_value else {
+        return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
+    }
+    let .Some(auth) = middleware.authorize(env_value, req.token) else {
+        return refuse_diag("unauthorized", "missing or invalid bearer token", req.actor.clone(), req.key.clone())
+    }
+    let loaded: Option<S> = if req.state == "" { .Some(init()) } else { try { std.json.decode<S>(req.state)? } }
+    let .Some(state) = move loaded else {
+        return refuse_diag("invalid_state", "failed to decode actor state", req.actor.clone(), req.key.clone())
+    }
+    let ctx = QueryContext {
+        auth,
+        env: env_value,
+        key: req.key.clone(),
+        state,
+        db: ReadDb {
+            query_results: req.query_results.clone(),
+            query_index: 0,
+            pending_query: .None,
+            last_error: "",
+        },
+        actors: ReadActors {
+            call_results: req.call_results.clone(),
+            call_index: 0,
+            pending_call: .None,
+            last_error: "",
+        },
+    }
+    let outcome = query_fn(mut ctx)
+    finish_query<S, R>(req.actor.clone(), req.key.clone(), move ctx, move outcome)
+}
+
+pub fn run_query<S: std.Json, A: std.Json, R: std.Json>(
+    req: Request,
+    init: fn() -> S,
+    query_fn: fn(mut QueryContext<S>, A) -> Result<R, Yield>,
+) -> Response {
+    let env_value: Option<env.Env> = try { std.json.decode<env.Env>(req.env)? }
+    let .Some(env_value) = move env_value else {
+        return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
+    }
+    let .Some(auth) = middleware.authorize(env_value, req.token) else {
+        return refuse_diag("unauthorized", "missing or invalid bearer token", req.actor.clone(), req.key.clone())
+    }
+    let loaded: Option<S> = if req.state == "" { .Some(init()) } else { try { std.json.decode<S>(req.state)? } }
+    let .Some(state) = move loaded else {
+        return refuse_diag("invalid_state", "failed to decode actor state", req.actor.clone(), req.key.clone())
+    }
+    let parsed_args: Option<A> = try { std.json.decode<A>(req.query_args)? }
+    let .Some(args) = move parsed_args else {
+        return refuse_diag("invalid_query_args", "failed to decode typed query args", req.actor.clone(), req.key.clone())
+    }
+    let ctx = QueryContext {
+        auth,
+        env: env_value,
+        key: req.key.clone(),
+        state,
+        db: ReadDb {
+            query_results: req.query_results.clone(),
+            query_index: 0,
+            pending_query: .None,
+            last_error: "",
+        },
+        actors: ReadActors {
+            call_results: req.call_results.clone(),
+            call_index: 0,
+            pending_call: .None,
+            last_error: "",
+        },
+    }
+    match query_fn(mut ctx, args) {
+        .Ok(value) => Response {
+            ok: true,
+            error: "",
+            state: std.json.encode(value),
+            writes: [],
+            pending_query: .None,
+            pending_call: .None,
+            diagnostic: .None,
+        }
+        .Err(.Query) => {
+            let QueryContext { db, .. } = move ctx
+            let ReadDb { pending_query, .. } = move db
+            Response {
+                ok: true,
+                error: "",
+                state: "",
+                writes: [],
+                pending_query,
+                pending_call: .None,
+                diagnostic: .None,
+            }
+        }
+        .Err(.Call) => {
+            let QueryContext { actors, .. } = move ctx
+            let ReadActors { pending_call, .. } = move actors
+            Response {
+                ok: true,
+                error: "",
+                state: "",
+                writes: [],
+                pending_query: .None,
+                pending_call,
+                diagnostic: .None,
+            }
+        }
+        .Err(.DbDecode) => {
+            let msg = ctx.db.last_error.clone()
+            refuse_diag("db_decode_error", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.ActorCall) => {
+            let msg = ctx.actors.last_error.clone()
+            refuse_diag("actor_call_failed", msg, req.actor.clone(), req.key.clone())
+        }
     }
 }
 

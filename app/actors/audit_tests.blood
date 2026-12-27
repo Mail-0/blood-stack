@@ -7,6 +7,8 @@ priv fn run_with(state: str, action: str, query_results: Vec<str>) -> stack.Resp
             key: "k",
             state: state.clone(),
             action: action.clone(),
+            query_name: "",
+            query_args: "",
             token: "",
             env: r#"{"STACK_AUTH_TOKEN":""}"#,
             query_results: query_results.clone(),
@@ -17,22 +19,52 @@ priv fn run_with(state: str, action: str, query_results: Vec<str>) -> stack.Resp
     )
 }
 
-test "audit actor records and loads typed rows" {
+test "audit actor records and serves typed query_entries" {
     let record = std.json.encode(actors.audit.Action.Record { source_actor: "counter", source_key: "k", summary: "add:1 -> 1" })
     let recorded = run_with("", record, [])
     assert recorded.ok && recorded.writes.len() == 1
     assert recorded.writes[0].params[0] == "counter" && recorded.writes[0].params[2] == "add:1 -> 1"
 
-    let load = std.json.encode(actors.audit.Action.Load { limit: 3 })
-    let pass1 = run_with(recorded.state, load, [])
+    let args = std.json.encode(actors.audit.ListArgs { limit: 3 })
+    let pass1 = stack.run_query<actors.audit.State, actors.audit.ListArgs, Vec<actors.audit.AuditRow>>(
+        stack.Request {
+            actor: "audit",
+            key: "k",
+            state: recorded.state.clone(),
+            action: "",
+            query_name: "entries",
+            query_args: args.clone(),
+            token: "",
+            env: r#"{"STACK_AUTH_TOKEN":""}"#,
+            query_results: [],
+            call_results: [],
+        },
+        actors.audit.init,
+        actors.audit.query_entries,
+    )
     assert pass1.ok && pass1.pending_query is .Some(_)
 
     let rows = r#"[{"id":1,"source_actor":"counter","source_key":"k","summary":"add:1 -> 1","user":"anonymous"}]"#
-    let pass2 = run_with(recorded.state, load, [rows])
-    assert pass2.ok
-    let decoded: Option<actors.audit.State> = try { std.json.decode<actors.audit.State>(pass2.state)? }
-    if decoded is .Some(s) {
-        assert s.total == 1 && s.entries.len() == 1 && s.entries[0].summary == "add:1 -> 1"
+    let pass2 = stack.run_query<actors.audit.State, actors.audit.ListArgs, Vec<actors.audit.AuditRow>>(
+        stack.Request {
+            actor: "audit",
+            key: "k",
+            state: recorded.state,
+            action: "",
+            query_name: "entries",
+            query_args: args,
+            token: "",
+            env: r#"{"STACK_AUTH_TOKEN":""}"#,
+            query_results: [rows],
+            call_results: [],
+        },
+        actors.audit.init,
+        actors.audit.query_entries,
+    )
+    assert pass2.ok && pass2.writes.is_empty()
+    let decoded: Option<Vec<actors.audit.AuditRow>> = try { std.json.decode<Vec<actors.audit.AuditRow>>(pass2.state)? }
+    if decoded is .Some(entries) {
+        assert entries.len() == 1 && entries[0].summary == "add:1 -> 1"
     } else {
         assert false
     }

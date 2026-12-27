@@ -62,23 +62,85 @@ test('invalid typed actions, rejected payloads, and non-JSON posts return struct
   expect(wrongMime.status).toBe(415)
 })
 
-test('typed actions are pushed to live subscribers and call the audit actor', async () => {
-  const socket = new WebSocket(`${actorUrl().replace('http', 'ws')}/live?token=${secret}`)
-  await new Promise((done) => (socket.onopen = done))
-  const pushed = new Promise<string>((done) => (socket.onmessage = (event) => done(JSON.parse(String(event.data)).state)))
-  await Bun.sleep(1000)
+const queryUrl = (actor: string, query: string, args = '') =>
+  `${host.url}/api/query/${actor}/${key}/${query}${args ? `?args=${encodeURIComponent(args)}` : ''}`
+const parseQuery = async (response: Response) => JSON.parse(((await response.json()) as { data: string }).data)
+
+test('multiplexed /api/sync pushes reactive SQLite and cross-actor transitions and respects unsubscribe', async () => {
+  const ws = new WebSocket(`${host.url.replace('http', 'ws')}/api/sync?token=${secret}`)
+  const messages: Array<{ op: string; version: number; updates: Array<{ id: string; data: string; error: string }> }> = []
+  let wake: (() => void) | null = null
+  ws.onmessage = (event) => {
+    messages.push(JSON.parse(String(event.data)))
+    wake?.()
+    wake = null
+  }
+  const waitFor = async (predicate: () => boolean, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for sync transition')
+      await new Promise<void>((resolve) => {
+        wake = resolve
+        setTimeout(resolve, 100)
+      })
+    }
+  }
+  await new Promise((done) => (ws.onopen = done))
+
+  const latest = new Map<string, string>()
+  const apply = () => {
+    while (messages.length > 0) {
+      const msg = messages.shift()!
+      if (msg.op === 'transition') {
+        for (const u of msg.updates) latest.set(u.id, u.data)
+      }
+    }
+  }
+
+  const recentArgs = JSON.stringify({ limit: 5 })
+  const countSub = { id: `counter/${key}/count/`, actor: 'counter', key, query: 'count', args: '' }
+  const recentSub = { id: `counter/${key}/recent/${recentArgs}`, actor: 'counter', key, query: 'recent', args: recentArgs }
+  const summarySub = { id: `counter/${key}/summary/`, actor: 'counter', key, query: 'summary', args: '' }
+  const auditSub = { id: `audit/${key}/entries/${recentArgs}`, actor: 'audit', key, query: 'entries', args: recentArgs }
+
+  ws.send(JSON.stringify({ op: 'modify', add: [countSub, recentSub, summarySub, auditSub], remove: [] }))
+  await waitFor(() => {
+    apply()
+    return latest.has(countSub.id) && latest.has(recentSub.id) && latest.has(summarySub.id) && latest.has(auditSub.id)
+  })
+  expect(JSON.parse(latest.get(countSub.id)!)).toBe(0)
+  expect(JSON.parse(latest.get(recentSub.id)!)).toEqual([])
+  expect(JSON.parse(latest.get(summarySub.id)!).audit_total).toBe(0)
 
   const state = await parseState(await post({ Add: { by: 3 } }))
   expect(state.count).toBe(3)
-  expect(state.last_audit_count).toBe(1)
-  expect(JSON.parse(await pushed).count).toBe(3)
-  socket.close()
+
+  await waitFor(() => {
+    apply()
+    const recent = JSON.parse(latest.get(recentSub.id) ?? '[]')
+    const audit = JSON.parse(latest.get(auditSub.id) ?? '[]')
+    const summary = JSON.parse(latest.get(summarySub.id) ?? '{}')
+    return JSON.parse(latest.get(countSub.id) ?? '0') === 3 && recent.length === 1 && audit.length === 1 && summary.audit_total === 1
+  })
+
+  expect(JSON.parse(latest.get(recentSub.id)!)[0].action).toBe('add:3')
+  expect(JSON.parse(latest.get(auditSub.id)!)[0].summary).toBe('add:3 -> 3')
+
+  ws.send(JSON.stringify({ op: 'modify', add: [], remove: [auditSub.id] }))
+  const cleared = await parseState(await post('Clear', 'audit'))
+  expect(cleared.total).toBe(0)
+
+  await waitFor(() => {
+    apply()
+    return JSON.parse(latest.get(summarySub.id) ?? '{}').audit_total === 0
+  })
+
+  ws.close()
 }, 30_000)
 
-test('typed DB reads, actor-to-actor state, and tracked migrations survive a host restart', async () => {
+test('typed DB queries, cross-actor reads, and tracked migrations survive a host restart', async () => {
   const second = await parseState(await post({ Add: { by: 4 } }))
   expect(second.count).toBe(7)
-  expect(second.last_audit_count).toBe(2)
 
   host.child.kill()
   await host.child.exited
@@ -87,17 +149,15 @@ test('typed DB reads, actor-to-actor state, and tracked migrations survive a hos
   const persisted = await parseState(await fetch(actorUrl(), { headers: authorized }))
   expect(persisted.count).toBe(7)
 
-  const withHistory = await parseState(await post({ LoadHistory: { limit: 5 } }))
-  expect(withHistory.recent.map((row: { action: string; count: number; user: string }) => [row.action, row.count, row.user])).toEqual([
+  const recentRows = await parseQuery(await fetch(queryUrl('counter', 'recent', JSON.stringify({ limit: 5 })), { headers: authorized }))
+  expect(recentRows.map((row: { action: string; count: number; user: string }) => [row.action, row.count, row.user])).toEqual([
     ['add:4', 7, 'token'],
     ['add:3', 3, 'token'],
   ])
 
-  const auditLoaded = await parseState(await post({ Load: { limit: 5 } }, 'audit'))
-  expect(auditLoaded.total).toBe(2)
-  expect(auditLoaded.entries.map((row: { source_actor: string; summary: string }) => [row.source_actor, row.summary])).toEqual([
+  const auditEntries = await parseQuery(await fetch(queryUrl('audit', 'entries', JSON.stringify({ limit: 5 })), { headers: authorized }))
+  expect(auditEntries.map((row: { source_actor: string; summary: string }) => [row.source_actor, row.summary])).toEqual([
     ['counter', 'add:4 -> 7'],
-    ['counter', 'add:3 -> 3'],
   ])
 
   const client = createClient({ endpoint: `http://127.0.0.1:${ports.engine}`, token: 'admin', namespace: 'default' }) as any
@@ -108,34 +168,50 @@ test('typed DB reads, actor-to-actor state, and tracked migrations survive a hos
   ])
 }, 120_000)
 
-test('the client bundle renders multiple routes, emits typed actions and navigation, and carries no server env names', async () => {
+test('the client bundle renders multi-query routes, emits wanted subs and typed mutations, and carries no server env names', async () => {
   const wasm = readFileSync(join(root, 'gen/client.wasm'))
   expect(wasm.includes('STACK_AUTH_TOKEN')).toBe(false)
   const render = await loadWasm(wasm, 'stack_client')
 
+  const recentArgs = JSON.stringify({ limit: 4 })
   const indexView = render({
     path: '/',
-    state: JSON.stringify({ count: 41, total_events: 1, last_audit_count: 1, recent: [] }),
+    key: 'main',
+    cache: [
+      { id: 'counter/main/count/', data: '41', error: '' },
+      { id: `counter/main/recent/${recentArgs}`, data: '[]', error: '' },
+      { id: 'audit/main/total/', data: '2', error: '' },
+    ],
     click: [],
-    key: 'up',
+    pressed: 'up',
   })
   expect(indexView.ok).toBe(true)
-  expect(indexView.actor).toBe('counter')
-  expect(indexView.actions.map((a: string) => JSON.parse(a))).toEqual([{ Add: { by: 1 } }])
+  expect(indexView.wanted.length).toBe(3)
+  expect(indexView.mutations.map((m: { actor: string; action: string }) => [m.actor, JSON.parse(m.action)])).toEqual([
+    ['counter', { Add: { by: 1 } }],
+  ])
   expect(indexView.draw.texts.map((label: { text: string }) => label.text)).toContain('Count: 41')
+  expect(indexView.draw.texts.map((label: { text: string }) => label.text)).toContain('Audit entries: 2')
 
+  const auditArgs = JSON.stringify({ limit: 5 })
   const auditView = render({
     path: '/audit',
-    state: JSON.stringify({ total: 3, entries: [] }),
+    key: 'main',
+    cache: [
+      { id: 'audit/main/total/', data: '3', error: '' },
+      { id: `audit/main/entries/${auditArgs}`, data: '[]', error: '' },
+    ],
     click: [],
-    key: 'l',
+    pressed: 'c',
   })
   expect(auditView.ok).toBe(true)
-  expect(auditView.actor).toBe('audit')
-  expect(auditView.actions.map((a: string) => JSON.parse(a))).toEqual([{ Load: { limit: 5 } }])
+  expect(auditView.wanted.length).toBe(2)
+  expect(auditView.mutations.map((m: { actor: string; action: string }) => [m.actor, JSON.parse(m.action)])).toEqual([
+    ['audit', 'Clear'],
+  ])
   expect(auditView.draw.texts.map((label: { text: string }) => label.text)).toContain('Audit log: 3')
 
-  const missing = render({ path: '/missing', state: '', click: [], key: '' })
+  const missing = render({ path: '/missing', key: 'main', cache: [], click: [], pressed: '' })
   expect(missing.ok).toBe(false)
   expect(missing.diagnostic.code).toBe('not_found')
 })
