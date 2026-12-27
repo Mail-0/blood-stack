@@ -621,7 +621,25 @@ export function diffSchemaMigrations(
       declaredCols.add(colKey)
       const existing = liveCols.get(colKey)
       if (!existing) {
-        statements.push(`ALTER TABLE ${table.name} ADD COLUMN ${columnToSql(col)};`)
+        if (col.primaryKey || col.unique) {
+          diagnostics.push({
+            source: 'db',
+            severity: 'error',
+            code: 'schema_unsupported_add_column',
+            message: `cannot emit ALTER TABLE ADD COLUMN for ${table.name}.${col.name} with PRIMARY KEY or UNIQUE; add a manual migration or separate UNIQUE index`,
+            file: 'app/db/schema.blood',
+          })
+        } else if (!col.nullable && !col.defaultSql) {
+          diagnostics.push({
+            source: 'db',
+            severity: 'error',
+            code: 'schema_add_notnull_no_default',
+            message: `cannot emit ALTER TABLE ADD COLUMN for NOT NULL column ${table.name}.${col.name} without default_sql; set default_sql, make it nullable, or write a manual migration`,
+            file: 'app/db/schema.blood',
+          })
+        } else {
+          statements.push(`ALTER TABLE ${table.name} ADD COLUMN ${columnToSql(col)};`)
+        }
       } else {
         const expectedType = normalizeSqliteType(columnKindToSql(col.kind))
         const actualType = normalizeSqliteType(existing.type)
