@@ -968,6 +968,7 @@ export function extractSqlCallsFromBlood(src: string): ExtractedSqlCall[] {
 
     const { line, column } = lineColAt(src, argsStart)
     const afterSql = skipWsAndComments(src, str.end)
+    if (src[afterSql] !== ',' && src[afterSql] !== ')') continue
     let paramCount = 0
     let hasLiteralParams = false
 
