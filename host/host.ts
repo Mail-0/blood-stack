@@ -1032,7 +1032,6 @@ Bun.serve<WsData, never>({
         recordFailedLogin(clientIp)
         return errorResponse(401, makeDiag('host', 'unauthorized', 'invalid username or password'))
       }
-      failedLogins.delete(clientIp)
       const { token: sessionToken, claims } = signSession(matched)
       return Response.json(
         { authenticated: true, ...claims, token: sessionToken },
