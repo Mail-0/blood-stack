@@ -812,16 +812,18 @@ function isCopyColumn(col: ColumnDef): boolean {
   return col.kind === 'Int' || col.kind === 'Real' || col.kind === 'Bool'
 }
 
-function paramExprForCol(col: ColumnDef, prefix = 'row'): string {
+function paramExprsForCol(col: ColumnDef, prefix = 'row'): string[] {
   const accessor = `${prefix}.${col.name}`
   if (col.nullable) {
-    if (col.kind === 'Text' || col.kind === 'Blob') {
-      return `if ${accessor} is .Some(v) { v.clone() } else { "" }`
-    }
-    return `if ${accessor} is .Some(v) { "$v" } else { "" }`
+    const present = `if ${accessor} is .Some(_) { "1" } else { "0" }`
+    const value =
+      col.kind === 'Text' || col.kind === 'Blob'
+        ? `if ${accessor} is .Some(v) { v.clone() } else { "" }`
+        : `if ${accessor} is .Some(v) { "$v" } else { "" }`
+    return [present, value]
   }
-  if (col.kind === 'Text' || col.kind === 'Blob') return `${accessor}.clone()`
-  return `"\${${accessor}}"`
+  if (col.kind === 'Text' || col.kind === 'Blob') return [`${accessor}.clone()`]
+  return [`"\${${accessor}}"`]
 }
 
 function singleParamExpr(col: ColumnDef, varName: string): string {
@@ -848,8 +850,10 @@ export function generateDbBlood(schema: SchemaDef): string {
     const colLiterals = colNames.map((n) => `"${n}"`).join(', ')
 
     const insertColSql = insertCols.map((c) => c.name).join(', ')
-    const insertPlaceholders = insertCols.map(() => '?').join(', ')
-    const insertParams = insertCols.map((c) => paramExprForCol(c)).join(', ')
+    const insertPlaceholders = insertCols
+      .map((c) => (c.nullable ? "CASE WHEN ? = '1' THEN ? ELSE NULL END" : '?'))
+      .join(', ')
+    const insertParams = insertCols.flatMap((c) => paramExprsForCol(c)).join(', ')
 
     const pkCols = table.columns.filter((c) => c.primaryKey)
     const pkCol = pkCols.length === 1 ? pkCols[0] : null
