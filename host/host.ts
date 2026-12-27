@@ -1024,18 +1024,15 @@ Bun.serve<WsData, never>({
         return errorResponse(400, makeDiag('host', 'invalid_request', 'username and password are required'))
       }
       const clientIp = server.requestIP(request)?.address ?? 'unknown'
-      const rateKey = `${clientIp}:${body.username}`
-      if (isLoginRateLimited(rateKey)) {
+      if (isLoginRateLimited(clientIp)) {
         return errorResponse(429, makeDiag('host', 'rate_limited', 'too many failed login attempts, try again later'))
       }
       const matched = configuredUsers.find((u) => u.username === body.username && safeEqual(u.password, body.password!))
       if (!matched) {
-        if (configuredUsers.some((u) => u.username === body.username)) {
-          recordFailedLogin(rateKey)
-        }
+        recordFailedLogin(clientIp)
         return errorResponse(401, makeDiag('host', 'unauthorized', 'invalid username or password'))
       }
-      failedLogins.delete(rateKey)
+      failedLogins.delete(clientIp)
       const { token: sessionToken, claims } = signSession(matched)
       return Response.json(
         { authenticated: true, ...claims, token: sessionToken },
