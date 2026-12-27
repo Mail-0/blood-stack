@@ -627,8 +627,10 @@ const stackActor = (name: string) =>
           const reads: ReadAccess[] = []
           const actorsRead = new Set<string>()
           const readsState = manifest.queryMeta?.[name]?.[queryName]?.readsState ?? true
-          const execKey = `${queryName}:${queryArgs}`
-          c.vars.queryExecCounts.set(execKey, (c.vars.queryExecCounts.get(execKey) ?? 0) + 1)
+          if (process.env.STACK_INSPECT === '1') {
+            const execKey = `${queryName}:${queryArgs}`
+            c.vars.queryExecCounts.set(execKey, (c.vars.queryExecCounts.get(execKey) ?? 0) + 1)
+          }
 
           for (let step = 0; step < MAX_EFFECT_STEPS; step++) {
             const res = reduce({
