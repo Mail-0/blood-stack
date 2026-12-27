@@ -954,7 +954,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   }
 
   const rawSmokeUrl = process.env.STACK_SMOKE_URL ?? ''
-  if (rawSmokeUrl) {
+  if (rawSmokeUrl && !skipSmoke) {
     try {
       new URL(rawSmokeUrl)
     } catch {
