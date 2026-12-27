@@ -564,15 +564,31 @@ function compareValues(a: string, b: string): number {
 }
 
 function matchLike(value: string, pattern: string): boolean {
-  let regex = '^'
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]
-    if (ch === '%') regex += '.*'
-    else if (ch === '_') regex += '.'
-    else regex += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const s = value.toLowerCase()
+  const p = pattern.toLowerCase()
+  let si = 0
+  let pi = 0
+  let starIdx = -1
+  let matchIdx = 0
+
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === '_' || p[pi] === s[si])) {
+      si++
+      pi++
+    } else if (pi < p.length && p[pi] === '%') {
+      starIdx = pi
+      matchIdx = si
+      pi++
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1
+      matchIdx++
+      si = matchIdx
+    } else {
+      return false
+    }
   }
-  regex += '$'
-  return new RegExp(regex, 'is').test(value)
+  while (pi < p.length && p[pi] === '%') pi++
+  return pi === p.length
 }
 
 export function valueMatchesPredicate(val: string | null, pred: ColumnPredicate): boolean {
