@@ -20,12 +20,13 @@ const headers = token ? { authorization: `Bearer ${token}` } : {}
 
 let render = await loadWasm(await (await fetch('/client.wasm')).arrayBuffer(), 'stack_client')
 let currentPath = location.pathname
-let base = ''
-let state = ''
 let socket = null
+let syncGen = 0
+const cache = new Map()
+const activeSubs = new Map()
 
-const run = (path, stateJson, click = [], pressed = '') =>
-  render({ path, state: stateJson, click, key: pressed })
+const run = (path, click = [], pressed = '') =>
+  render({ path, key, cache: [...cache.values()], click, pressed })
 
 const rgba = ([r, g, b, a]) => `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a})`
 
@@ -44,68 +45,92 @@ function paint({ quads, texts }) {
   canvas.dataset.text = texts.map((label) => label.text).join(' | ')
 }
 
-function show(next) {
-  state = next
-  const rendered = run(currentPath, state)
+function syncSubscriptions(wanted) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return
+  const wantedById = new Map(wanted.map((sub) => [sub.id, sub]))
+  const add = []
+  const remove = []
+  for (const [id, sub] of wantedById) {
+    if (!activeSubs.has(id)) {
+      add.push(sub)
+      activeSubs.set(id, sub)
+    }
+  }
+  for (const id of [...activeSubs.keys()]) {
+    if (!wantedById.has(id)) {
+      remove.push(id)
+      activeSubs.delete(id)
+    }
+  }
+  if (add.length > 0 || remove.length > 0) {
+    socket.send(JSON.stringify({ op: 'modify', add, remove }))
+  }
+}
+
+function show() {
+  const rendered = run(currentPath)
   if (!rendered.ok) {
     status.textContent = rendered.diagnostic?.message ?? rendered.error
     return
   }
   paint(rendered.draw)
-  status.textContent = `connected (${currentPath})`
-}
-
-async function request(init) {
-  const response = await fetch(base, init)
-  const body = await response.json()
-  if (!response.ok) {
-    status.textContent = body.diagnostic?.message ?? body.error
-    return
+  syncSubscriptions(rendered.wanted ?? [])
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    status.textContent = `connected (${currentPath})`
   }
-  show(body.state)
 }
 
-let navGen = 0
-
-async function navigateTo(path) {
-  const gen = ++navGen
-  await connectRoute(path, gen)
+async function postMutation(call) {
+  const url = `/api/actors/${call.actor}/${encodeURIComponent(call.key)}`
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: `{"action":${call.action}}`,
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` }))
+    status.textContent = body.diagnostic?.message ?? body.error
+  }
 }
 
-async function connectRoute(path, gen = navGen) {
-  currentPath = path
-  state = ''
+function connectSync(gen = ++syncGen) {
   if (socket) {
     const prev = socket
     socket = null
     prev.onclose = null
     prev.close()
   }
-  const first = run(currentPath, '')
-  if (!first.ok) {
-    status.textContent = first.diagnostic?.message ?? first.error
-    return
-  }
-  paint(first.draw)
-  base = `/api/actors/${first.actor}/${encodeURIComponent(key)}`
-  await request({ headers })
-  if (gen !== navGen) return
+  activeSubs.clear()
   const ws = new WebSocket(
-    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${base}/live?token=${encodeURIComponent(token)}`,
+    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/sync?token=${encodeURIComponent(token)}`,
   )
-  ws.onmessage = (event) => show(JSON.parse(event.data).state)
+  ws.onopen = () => {
+    if (socket !== ws || gen !== syncGen) return
+    activeSubs.clear()
+    show()
+  }
+  ws.onmessage = (event) => {
+    if (socket !== ws || gen !== syncGen) return
+    const msg = JSON.parse(event.data)
+    if (msg.op === 'transition' && Array.isArray(msg.updates)) {
+      for (const entry of msg.updates) {
+        cache.set(entry.id, entry)
+      }
+      show()
+    }
+  }
   ws.onclose = () => {
-    if (socket !== ws || gen !== navGen) return
+    if (socket !== ws || gen !== syncGen) return
     status.textContent = 'reconnecting...'
     const retry = async () => {
-      if (gen !== navGen) return
+      if (gen !== syncGen) return
       try {
         const res = await fetch(`/client.wasm?t=${Date.now()}`)
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         render = await loadWasm(await res.arrayBuffer(), 'stack_client')
-        await connectRoute(currentPath, gen)
+        connectSync(gen)
       } catch {
-        if (gen === navGen) setTimeout(retry, 800)
+        if (gen === syncGen) setTimeout(retry, 800)
       }
     }
     setTimeout(retry, 800)
@@ -113,21 +138,22 @@ async function connectRoute(path, gen = navGen) {
   socket = ws
 }
 
+function navigateTo(path) {
+  currentPath = path
+  show()
+}
+
 async function input(click, pressed) {
-  const res = run(currentPath, state, click, pressed)
+  const res = run(currentPath, click, pressed)
   if (!res.ok) return
   if (res.navigate && res.navigate !== currentPath) {
     const nextUrl = `${res.navigate}${location.search}`
     history.pushState(null, '', nextUrl)
-    await navigateTo(res.navigate)
+    navigateTo(res.navigate)
     return
   }
-  for (const actionJson of res.actions) {
-    await request({
-      method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json' },
-      body: `{"action":${actionJson}}`,
-    })
+  for (const call of res.mutations ?? []) {
+    await postMutation(call)
   }
 }
 
@@ -141,6 +167,7 @@ window.addEventListener('keydown', (event) => {
   if (event.ctrlKey || event.metaKey || event.altKey) return
   void input([], keys[event.key] ?? event.key)
 })
-window.addEventListener('popstate', () => void navigateTo(location.pathname))
+window.addEventListener('popstate', () => navigateTo(location.pathname))
 
-await connectRoute(currentPath)
+show()
+connectSync()

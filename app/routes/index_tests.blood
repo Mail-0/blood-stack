@@ -1,10 +1,8 @@
 namespace routes.index_tests
 
-priv fn render(state: str, click: Vec<f32>, key: str) -> stack.ClientResponse {
-    stack.run_route<actors.counter.State, actors.counter.Action>(
-        stack.ClientRequest { path: "/", state: state.clone(), click: click.clone(), key: key.clone() },
-        routes.index.actor(),
-        actors.counter.init,
+priv fn render(cache: Vec<stack.QueryEntry>, click: Vec<f32>, pressed: str) -> stack.ClientResponse {
+    stack.run_route(
+        stack.ClientRequest { path: "/", key: "main", cache: cache.clone(), click: click.clone(), pressed: pressed.clone() },
         routes.index.view,
         routes.index.keymap,
     )
@@ -16,27 +14,39 @@ priv fn labels(response: stack.ClientResponse) -> str {
     out
 }
 
-test "the index route renders initial and stored state" {
-    let first = render("", [], "")
-    assert first.ok && first.actor == "counter" && first.actions.is_empty() && first.navigate == ""
-    assert labels(first).contains("Count: 0")
-    let stored = std.json.encode(actors.counter.State { count: 7, total_events: 2, last_audit_count: 2, recent: [] })
-    let rendered = render(stored, [], "")
-    assert labels(rendered).contains("Count: 7") && labels(rendered).contains("Audit entries: 2")
+test "the index route declares multi-actor reactive queries and renders cached data" {
+    let first = render([], [], "")
+    assert first.ok && first.wanted.len() == 3 && first.mutations.is_empty() && first.navigate == ""
+    assert labels(first).contains("Count: ...")
+
+    let recent_args = std.json.encode(actors.counter.RecentArgs { limit: 4 })
+    let recent_list: Vec<actors.counter.EventRow> = [actors.counter.EventRow { id: 1, action: "add:7", count: 7, user: "anonymous" }]
+    let recent_rows = std.json.encode(recent_list)
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("counter", "main", "count", ""), data: "7", error: "" },
+        stack.QueryEntry { id: stack.sub_id("counter", "main", "recent", recent_args), data: recent_rows, error: "" },
+        stack.QueryEntry { id: stack.sub_id("audit", "main", "total", ""), data: "2", error: "" },
+    ]
+    let rendered = render(cache, [], "")
+    assert labels(rendered).contains("Count: 7")
+    assert labels(rendered).contains("Audit entries: 2")
+    assert labels(rendered).contains("add:7 -> 7")
 }
 
-test "clicking buttons and pressing keys emit typed actions and navigation" {
-    let first = render("", [], "")
+test "clicking buttons and pressing keys emit typed mutations and navigation" {
+    let first = render([], [], "")
     let plus = first.draw.quads.find { quad => quad.w == 48.0 }
     let .Some(button) = plus else { assert false; return }
-    let clicked = render("", [button.x + 1.0, button.y + 1.0], "")
-    assert clicked.actions.len() == 1 && clicked.actions[0] == std.json.encode(actors.counter.Action.Add { by: 1 })
+    let clicked = render([], [button.x + 1.0, button.y + 1.0], "")
+    assert clicked.mutations.len() == 1
+    assert clicked.mutations[0].actor == "counter"
+    assert clicked.mutations[0].action == std.json.encode(actors.counter.Action.Add { by: 1 })
 
-    let down = render("", [], "down")
-    assert down.actions.len() == 1 && down.actions[0] == std.json.encode(actors.counter.Action.Add { by: -1 })
+    let down = render([], [], "down")
+    assert down.mutations.len() == 1 && down.mutations[0].action == std.json.encode(actors.counter.Action.Add { by: -1 })
 
     let nav_btn = first.draw.quads.find { quad => quad.w == 80.0 && quad.h == 32.0 }
     let .Some(audit_nav) = nav_btn else { assert false; return }
-    let navigated = render("", [audit_nav.x + 1.0, audit_nav.y + 1.0], "")
+    let navigated = render([], [audit_nav.x + 1.0, audit_nav.y + 1.0], "")
     assert navigated.navigate == "/audit"
 }

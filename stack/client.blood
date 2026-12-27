@@ -1,7 +1,82 @@
 namespace stack
 
+@derive(std.Json)
+pub struct QuerySub {
+    pub id: str
+    pub actor: str
+    pub key: str
+    pub query: str
+    pub args: str
+}
+
+@derive(std.Json)
+pub struct QueryEntry {
+    pub id: str
+    pub data: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct MutationCall {
+    pub actor: str
+    pub key: str
+    pub action: str
+}
+
+pub enum QueryState<T> {
+    Loading
+    Ready(T)
+    Error(str)
+}
+
+pub struct ViewContext {
+    pub key: str
+    pub cache: Vec<QueryEntry>
+    pub wanted: Vec<QuerySub>
+}
+
+pub fn sub_id(actor: str, key: str, query: str, args: str) -> str {
+    "$actor/$key/$query/$args"
+}
+
+pub fn ViewContext.subscribe<R: std.Json>(
+    mut cx: ViewContext, move actor: str, move key: str, move query: str, move args: str,
+) -> QueryState<R> {
+    let id = sub_id(actor.clone(), key.clone(), query.clone(), args.clone())
+    let exists = cx.wanted.any { item => item.id == id }
+    if !exists {
+        cx.wanted.push(QuerySub { id: id.clone(), actor, key, query, args })
+    }
+    for entry in cx.cache {
+        if entry.id == id {
+            if entry.error != "" {
+                return .Error(entry.error.clone())
+            }
+            let decoded: Option<R> = try { std.json.decode<R>(entry.data.clone())? }
+            if decoded is .Some(value) { return .Ready(value) }
+            return .Error("failed to decode query result")
+        }
+    }
+    .Loading
+}
+
+pub struct RouteKey {
+    pub key: str
+}
+
+impl bloodui.Global for RouteKey {
+    fn key() -> str { "stack.route_key" }
+}
+
+pub fn route_key(mut app: bloodui.App) -> str {
+    let found: Option<str> = try {
+        app.update_global<RouteKey, str>({ (mut rk: RouteKey, mut _: bloodui.App) -> str => rk.key.clone() })?
+    }
+    found ?? "main"
+}
+
 pub struct Outbox {
-    pub actions: Vec<str>
+    pub mutations: Vec<MutationCall>
     pub navigate: Option<str>
 }
 
@@ -9,10 +84,12 @@ impl bloodui.Global for Outbox {
     fn key() -> str { "stack.outbox" }
 }
 
-pub fn send<A: std.Json>(mut app: bloodui.App, action: A) -> bool {
+pub fn mutate<A: std.Json>(mut app: bloodui.App, move actor: str, move key: str, action: A) -> bool {
     let encoded = std.json.encode(action)
     let sent = try {
-        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => outbox.actions.push(encoded.clone()) })?
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.mutations.push(MutationCall { actor: actor.clone(), key: key.clone(), action: encoded.clone() })
+        } })?
     }
     sent is .Ok(_)
 }
@@ -70,17 +147,18 @@ pub fn draw_list(commands: Vec<bloodui.PaintCommand>) -> Draw {
 @derive(std.Json)
 pub struct ClientRequest {
     pub path: str
-    pub state: str
-    pub click: Vec<f32>
     pub key: str
+    pub cache: Vec<QueryEntry>
+    pub click: Vec<f32>
+    pub pressed: str
 }
 
 @derive(std.Json)
 pub struct ClientResponse {
     pub ok: bool
     pub error: str
-    pub actor: str
-    pub actions: Vec<str>
+    pub wanted: Vec<QuerySub>
+    pub mutations: Vec<MutationCall>
     pub navigate: str
     pub draw: Draw
     pub diagnostic: Option<Diagnostic>
@@ -90,8 +168,8 @@ pub fn client_refuse(move error: str) -> ClientResponse {
     ClientResponse {
         ok: false,
         error: error.clone(),
-        actor: "",
-        actions: [],
+        wanted: [],
+        mutations: [],
         navigate: "",
         draw: Draw { quads: [], texts: [] },
         diagnostic: .Some(Diagnostic {
@@ -112,35 +190,43 @@ pub fn window_options() -> bloodui.WindowOptions {
     }
 }
 
-priv fn paint<S: std.Json, A: std.Json>(
-    mut cx: bloodui.TestAppContext, req: ClientRequest, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
-) -> Option<(Vec<str>, str, Draw)> {
-    let painted: Option<(Vec<str>, str, Draw)> = try {
-        let state = if req.state == "" { init() } else { std.json.decode<S>(req.state)? }
-        cx.app.set_global(Outbox { actions: [], navigate: .None })?
+priv fn paint(
+    mut cx: bloodui.TestAppContext,
+    req: ClientRequest,
+    view: fn(mut ViewContext) -> bloodui.Div,
+    keymap: fn(str, str) -> Option<MutationCall>,
+) -> Option<(Vec<QuerySub>, Vec<MutationCall>, str, Draw)> {
+    let painted: Option<(Vec<QuerySub>, Vec<MutationCall>, str, Draw)> = try {
+        let route_key_val = if req.key == "" { "main" } else { req.key.clone() }
+        cx.app.set_global(RouteKey { key: route_key_val.clone() })?
+        cx.app.set_global(Outbox { mutations: [], navigate: .None })?
         let window = cx.open_window(window_options())?
-        let frame = cx.render_window(window, view(state))?
+        let view_cx = ViewContext { key: route_key_val.clone(), cache: req.cache.clone(), wanted: [] }
+        let frame = cx.render_window(window, view(mut view_cx))?
         if req.click.len() == 2 {
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
-        let actions: Vec<str> = []
+        let mutations: Vec<MutationCall> = []
         let nav = ""
         cx.app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
-            for action in outbox.actions { actions.push(action.clone()) }
+            for item in outbox.mutations { mutations.push(item.clone()) }
             if outbox.navigate is .Some(target) { nav = target.clone() }
         } })?
-        if keymap(req.key) is .Some(action) { actions.push(std.json.encode(action)) }
-        (actions, nav, draw_list(frame.commands))
+        if keymap(req.pressed.clone(), route_key_val) is .Some(call) { mutations.push(call) }
+        let ViewContext { wanted, .. } = move view_cx
+        (wanted, mutations, nav, draw_list(frame.commands))
     }
     painted
 }
 
-pub fn run_route<S: std.Json, A: std.Json>(
-    req: ClientRequest, move actor: str, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
+pub fn run_route(
+    req: ClientRequest,
+    view: fn(mut ViewContext) -> bloodui.Div,
+    keymap: fn(str, str) -> Option<MutationCall>,
 ) -> ClientResponse {
     let cx = bloodui.TestAppContext.new()
-    let painted = paint(mut cx, req, init, view, keymap)
+    let painted = paint(mut cx, req, view, keymap)
     cx.close()
-    let .Some((actions, nav, draw)) = move painted else { return client_refuse("render_failed") }
-    ClientResponse { ok: true, error: "", actor, actions, navigate: nav, draw, diagnostic: .None }
+    let .Some((wanted, mutations, nav, draw)) = move painted else { return client_refuse("render_failed") }
+    ClientResponse { ok: true, error: "", wanted, mutations, navigate: nav, draw, diagnostic: .None }
 }

@@ -3,13 +3,50 @@ namespace stack
 @derive(std.Json)
 pub struct StateBody { pub state: str }
 
+@derive(std.Json)
+pub struct SyncModify {
+    pub op: str
+    pub add: Vec<QuerySub>
+    pub remove: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SyncTransition {
+    pub op: str
+    pub version: u64
+    pub updates: Vec<QueryEntry>
+}
+
 pub enum RouteExit {
     Closed
     Navigate(str)
     Failed
 }
 
-pub fn state_url(base: str, actor: str, key: str) -> str { "$base/api/actors/$actor/$key" }
+priv fn encode_segment(raw: str) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let out: Vec<u8> = []
+    for byte in std.bytes.of_str(raw) {
+        let ok = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+            || byte == 45
+            || byte == 46
+            || byte == 95
+            || byte == 126
+        if ok {
+            out.push(byte)
+        } else {
+            out.push(37)
+            out.push(hex[(byte / 16).to_u64()])
+            out.push(hex[(byte % 16).to_u64()])
+        }
+    }
+    let encoded: Option<str> = try { std.text.from_utf8(out)? }
+    encoded ?? raw.clone()
+}
+
+pub fn state_url(base: str, actor: str, key: str) -> str { "$base/api/actors/$actor/${encode_segment(key)}" }
 
 pub fn call_actor_raw<S: std.Json>(url: str, token: str, action_json: str) -> Option<S> needs { http.Client } {
     let fetched: Option<S> = try {
@@ -23,6 +60,16 @@ pub fn call_actor_raw<S: std.Json>(url: str, token: str, action_json: str) -> Op
         std.json.decode<S>(body.state)?
     }
     fetched
+}
+
+pub fn post_mutation(base: str, token: str, call: MutationCall) -> bool needs { http.Client } {
+    let url = state_url(base, call.actor, call.key)
+    let posted: Option<()> = try {
+        let request = http.ClientRequest.post(url).with_json_body("{\"action\":${call.action}}")
+        let authorized = if token == "" { request } else { request.with_header("authorization", "Bearer $token")? }
+        let _ = http.Client.execute(authorized)?.filter_status_ok()?
+    }
+    posted is .Some(_)
 }
 
 pub struct NativeConfig {
@@ -40,55 +87,144 @@ pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     value ?? fallback
 }
 
-priv fn drain(mut app: bloodui.App) -> (Vec<str>, Option<str>) {
-    let actions: Vec<str> = []
+pub struct SyncSession {
+    pub live: http.WsConn
+    pub cache: Vec<QueryEntry>
+    pub active: Vec<QuerySub>
+}
+
+pub fn open_sync(cfg: NativeConfig) -> Option<SyncSession> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(cfg.token)}"
+    let opened: Option<SyncSession> = try {
+        let live = http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+        SyncSession { live, cache: [], active: [] }
+    }
+    opened
+}
+
+priv fn reconnect_sync(mut session: SyncSession, cfg: NativeConfig) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(cfg.token)}"
+    let reopened: Option<http.WsConn> = try {
+        http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+    }
+    let .Some(live) = move reopened else { return false }
+    session.live.abort()
+    session.live = move live
+    session.active.clear()
+    true
+}
+
+pub fn close_sync(move session: SyncSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let SyncSession { live, .. } = move session
+    live.abort()
+}
+
+priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let add: Vec<QuerySub> = []
+    for sub in wanted {
+        let present = session.active.any { cur => cur.id == sub.id }
+        if !present { add.push(sub.clone()) }
+    }
+    let remove: Vec<str> = []
+    for cur in session.active {
+        let kept = wanted.any { sub => sub.id == cur.id }
+        if !kept { remove.push(cur.id.clone()) }
+    }
+    if add.is_empty() && remove.is_empty() { return true }
+    let payload = std.json.encode(SyncModify { op: "modify", add, remove })
+    let sent: Option<()> = try {
+        session.live.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+    }
+    if sent is .None { return false }
+    session.active = wanted.clone()
+    true
+}
+
+priv fn apply_transition(mut session: SyncSession, text: str) -> bool {
+    let parsed: Option<SyncTransition> = try { std.json.decode<SyncTransition>(text)? }
+    let .Some(msg) = move parsed else { return false }
+    if msg.op != "transition" { return false }
+    let changed = false
+    for entry in msg.updates {
+        let found = false
+        for i in 0..session.cache.len() {
+            if session.cache[i].id == entry.id {
+                session.cache[i] = entry.clone()
+                found = true
+                changed = true
+            }
+        }
+        if !found {
+            session.cache.push(entry.clone())
+            changed = true
+        }
+    }
+    changed
+}
+
+priv enum PollOutcome {
+    Idle
+    Updated
+    Closed
+}
+
+priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let update: Result<Option<http.WsEvent>, http.WsConnError> = try { session.live.next_event(std.sys.Clock.now() + 1_000_000)? }
+    match update {
+        .Ok(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }
+        .Ok(.Some(.Closed(_))) => .Closed
+        .Ok(.None) => .Closed
+        .Err(.Transport(.Timeout {})) => .Idle
+        .Err(_) => .Closed
+        _ => .Idle
+    }
+}
+
+priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>) {
+    let mutations: Vec<MutationCall> = []
     let nav: Option<str> = .None
     let _: Result<(), bloodui.AppError> = try {
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
-            for action in outbox.actions { actions.push(action.clone()) }
-            outbox.actions.clear()
+            for item in outbox.mutations { mutations.push(item.clone()) }
+            outbox.mutations.clear()
             if outbox.navigate is .Some(target) {
                 nav = .Some(target.clone())
                 outbox.navigate = .None
             }
         } })?
     }
-    (actions, nav)
+    (mutations, nav)
 }
 
 pub struct Input {
     pub open: bool,
     pub active: bool,
-    pub actions: Vec<str>,
+    pub mutations: Vec<MutationCall>,
     pub navigate: Option<str>,
 }
 
-priv fn pump<A: std.Json>(mut native: bloodui.NativeApp, window: bloodui.WindowId, keymap: fn(str) -> Option<A>) -> Input needs { ui.WindowHost } {
-    let input = Input { open: true, active: false, actions: [], navigate: .None }
+priv fn pump(
+    mut native: bloodui.NativeApp,
+    window: bloodui.WindowId,
+    key: str,
+    keymap: fn(str, str) -> Option<MutationCall>,
+) -> Input needs { ui.WindowHost } {
+    let input = Input { open: true, active: false, mutations: [], navigate: .None }
     let pumped: Option<()> = try {
         for event in native.poll_events(window, 16)? {
             input.active = true
             if event is .Close { input.open = false }
-            if event is .KeyDown(down) && keymap(down.keystroke.key) is .Some(action) {
-                input.actions.push(std.json.encode(action))
+            if event is .KeyDown(down) && keymap(down.keystroke.key, key) is .Some(call) {
+                input.mutations.push(call)
             }
             let _ = native.dispatch_event(window, event.clone())?
         }
-        let (actions, nav) = drain(mut native.app)
-        for action in actions { input.actions.push(action.clone()) }
+        let (mutations, nav) = drain(mut native.app)
+        for item in mutations { input.mutations.push(item.clone()) }
         if nav is .Some(target) { input.navigate = .Some(target) }
     }
     if pumped is .None { input.open = false }
     input
-}
-
-priv fn pushed<S: std.Json>(mut live: http.WsConn) -> Option<S> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let update: Option<Option<http.WsEvent>> = try { live.next_event(std.sys.Clock.now() + 1_000_000)? }
-    if update is .Some(.Some(.Message(.Text(text)))) {
-        let next: Option<S> = try { std.json.decode<S>(std.json.decode<StateBody>(text)?.state)? }
-        return next
-    }
-    .None
 }
 
 priv fn fit_text(batches: Vec<bloodui.PrimitiveBatch>) -> Vec<bloodui.PrimitiveBatch> {
@@ -111,59 +247,82 @@ priv fn fit_text(batches: Vec<bloodui.PrimitiveBatch>) -> Vec<bloodui.PrimitiveB
     fitted
 }
 
-priv fn present<S>(mut native: bloodui.NativeApp, window: bloodui.WindowId, state: S, view: fn(S) -> bloodui.Div) -> bool needs { ui.WindowHost } {
+priv fn present(
+    mut native: bloodui.NativeApp,
+    window: bloodui.WindowId,
+    key: str,
+    cache: Vec<QueryEntry>,
+    view: fn(mut ViewContext) -> bloodui.Div,
+) -> Option<Vec<QuerySub>> needs { ui.WindowHost } {
+    let view_cx = ViewContext { key: key.clone(), cache: cache.clone(), wanted: [] }
     let drawn: Option<()> = try {
         native.update_window(window, |mut target| {
-            let frame = target.window.render(view(state))?
+            let frame = target.window.render(view(mut view_cx))?
             let _ = target.present(bloodui.compile_frame(fit_text(frame.batches), target.window.scale_factor()))
         })?
     }
-    drawn is .Some(_)
+    if drawn is .None { return .None }
+    let ViewContext { wanted, .. } = move view_cx
+    .Some(wanted)
 }
 
-priv fn frame_loop<S: std.Json, A: std.Json>(
-    mut native: bloodui.NativeApp, window: bloodui.WindowId, mut live: http.WsConn, url: str, token: str,
-    init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
-) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let ready: Option<()> = try { native.app.set_global(Outbox { actions: [], navigate: .None })? }
+pub fn run_native_route(
+    mut native: bloodui.NativeApp,
+    window: bloodui.WindowId,
+    mut session: SyncSession,
+    cfg: NativeConfig,
+    view: fn(mut ViewContext) -> bloodui.Div,
+    keymap: fn(str, str) -> Option<MutationCall>,
+) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc } {
+    let ready: Option<()> = try {
+        native.app.set_global(RouteKey { key: cfg.key.clone() })?
+        native.app.set_global(Outbox { mutations: [], navigate: .None })?
+    }
     if ready is .None { return .Failed }
-    let state = get_actor<S>(url, token) ?? init()
     let dirty = true
+    let disconnected = false
+    let next_retry: u64 = 0
     loop {
-        let input = pump<A>(mut native, window, keymap)
+        let input = pump(mut native, window, cfg.key, keymap)
         if !input.open { return .Closed }
         if input.navigate is .Some(target) { return .Navigate(target) }
         if input.active { dirty = true }
-        for action in input.actions {
-            if call_actor_raw<S>(url, token, action) is .Some(next) {
-                state = move next
-                dirty = true
+        for call in input.mutations {
+            let _ = post_mutation(cfg.base, cfg.token, call)
+        }
+        if disconnected {
+            let now = std.sys.Clock.now()
+            if now >= next_retry {
+                if reconnect_sync(mut session, cfg) {
+                    disconnected = false
+                    dirty = true
+                } else {
+                    next_retry = now + 500_000_000
+                }
+            }
+        } else {
+            match poll_sync(mut session) {
+                .Updated => { dirty = true }
+                .Closed => {
+                    disconnected = true
+                    session.active.clear()
+                    next_retry = std.sys.Clock.now() + 250_000_000
+                }
+                .Idle => ()
             }
         }
-        if pushed<S>(mut live) is .Some(next) {
-            state = move next
-            dirty = true
-        }
         if dirty {
-            if !present<S>(mut native, window, state, view) { return .Failed }
+            let .Some(wanted) = present(mut native, window, cfg.key, session.cache, view) else {
+                return .Failed
+            }
+            if !disconnected && !sync_subscriptions(mut session, wanted) {
+                disconnected = true
+                session.active.clear()
+                next_retry = std.sys.Clock.now() + 250_000_000
+            }
             dirty = false
         }
     }
-}
-
-pub fn run_native_route<S: std.Json, A: std.Json>(
-    mut native: bloodui.NativeApp, window: bloodui.WindowId, cfg: NativeConfig, actor: str,
-    init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
-) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
-    let url = state_url(cfg.base, actor, cfg.key)
-    let live_url = "ws${url.strip_prefix("http") ?? ""}/live?token=${cfg.token}"
-    let ran: Option<RouteExit> = try {
-        let live = http.WsConn.connect(live_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
-        let outcome = frame_loop<S, A>(mut native, window, mut live, url, cfg.token, init, view, keymap)
-        live.abort()
-        outcome
-    }
-    ran ?? .Failed
 }
 
 pub fn native_error() needs { std.os.Libc } {

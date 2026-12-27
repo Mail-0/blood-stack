@@ -1,10 +1,8 @@
 namespace routes.audit_tests
 
-priv fn render(state: str, click: Vec<f32>, key: str) -> stack.ClientResponse {
-    stack.run_route<actors.audit.State, actors.audit.Action>(
-        stack.ClientRequest { path: "/audit", state: state.clone(), click: click.clone(), key: key.clone() },
-        routes.audit.actor(),
-        actors.audit.init,
+priv fn render(cache: Vec<stack.QueryEntry>, click: Vec<f32>, pressed: str) -> stack.ClientResponse {
+    stack.run_route(
+        stack.ClientRequest { path: "/audit", key: "main", cache: cache.clone(), click: click.clone(), pressed: pressed.clone() },
         routes.audit.view,
         routes.audit.keymap,
     )
@@ -16,15 +14,25 @@ priv fn labels(response: stack.ClientResponse) -> str {
     out
 }
 
-test "the audit route renders entries and navigates back to index" {
-    let first = render("", [], "")
-    assert first.ok && first.actor == "audit" && labels(first).contains("Audit log: 0")
+test "the audit route declares reactive queries, renders entries, and navigates back to index" {
+    let first = render([], [], "")
+    assert first.ok && first.wanted.len() == 2 && labels(first).contains("Audit log: ...")
 
-    let load_key = render("", [], "l")
-    assert load_key.actions.len() == 1 && load_key.actions[0] == std.json.encode(actors.audit.Action.Load { limit: 5 })
+    let args = std.json.encode(actors.audit.ListArgs { limit: 5 })
+    let row_list: Vec<actors.audit.AuditRow> = [actors.audit.AuditRow { id: 1, source_actor: "counter", source_key: "main", summary: "add:1 -> 1", user: "anonymous" }]
+    let rows = std.json.encode(row_list)
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("audit", "main", "total", ""), data: "1", error: "" },
+        stack.QueryEntry { id: stack.sub_id("audit", "main", "entries", args), data: rows, error: "" },
+    ]
+    let rendered = render(cache, [], "")
+    assert labels(rendered).contains("Audit log: 1") && labels(rendered).contains("counter: add:1 -> 1")
+
+    let clear_key = render([], [], "c")
+    assert clear_key.mutations.len() == 1 && clear_key.mutations[0].actor == "audit"
 
     let nav_btn = first.draw.quads.find { quad => quad.w == 80.0 && quad.h == 32.0 }
     let .Some(home_nav) = nav_btn else { assert false; return }
-    let navigated = render("", [home_nav.x + 1.0, home_nav.y + 1.0], "")
+    let navigated = render([], [home_nav.x + 1.0, home_nav.y + 1.0], "")
     assert navigated.navigate == "/"
 }

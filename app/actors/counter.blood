@@ -9,23 +9,31 @@ pub struct EventRow {
 }
 
 @derive(std.Json)
+pub struct RecentArgs {
+    pub limit: i64
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub count: i64
+    pub total_events: i64
+    pub audit_total: i64
+}
+
+@derive(std.Json)
 pub struct State {
     pub count: i64
     pub total_events: i64
-    pub last_audit_count: i64
-    pub recent: Vec<EventRow>
 }
 
 @derive(std.Json, Copy)
 pub enum Action {
     Add { by: i64 }
     Reset
-    LoadHistory { limit: i64 }
-    SyncAudit
 }
 
 pub fn init() -> State {
-    State { count: 0, total_events: 0, last_audit_count: 0, recent: [] }
+    State { count: 0, total_events: 0 }
 }
 
 pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
@@ -38,7 +46,7 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
                 "INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)",
                 [label.clone(), "${ctx.state.count}", ctx.auth.user.clone()],
             )
-            let audit = ctx.actors.call<actors.audit.Action, actors.audit.State>(
+            let _ = ctx.actors.call<actors.audit.Action, actors.audit.State>(
                 "audit",
                 ctx.key.clone(),
                 actors.audit.Action.Record {
@@ -47,7 +55,6 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
                     summary: "$label -> ${ctx.state.count}",
                 },
             )?
-            ctx.state.last_audit_count = audit.total
             ctx.state.total_events += 1
             .Ok(true)
         }
@@ -57,7 +64,7 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
                 "INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)",
                 ["reset", "0", ctx.auth.user.clone()],
             )
-            let audit = ctx.actors.call<actors.audit.Action, actors.audit.State>(
+            let _ = ctx.actors.call<actors.audit.Action, actors.audit.State>(
                 "audit",
                 ctx.key.clone(),
                 actors.audit.Action.Record {
@@ -66,23 +73,29 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
                     summary: "reset -> 0",
                 },
             )?
-            ctx.state.last_audit_count = audit.total
             ctx.state.total_events += 1
             .Ok(true)
         }
-        .LoadHistory { limit } => {
-            if limit <= 0 { return .Ok(false) }
-            let rows = ctx.db.query<EventRow>(
-                "SELECT id, action, count, user FROM counter_events ORDER BY id DESC LIMIT ?",
-                ["$limit"],
-            )?
-            ctx.state.recent = move rows
-            .Ok(true)
-        }
-        .SyncAudit => {
-            let audit = ctx.actors.get<actors.audit.State>("audit", ctx.key.clone())?
-            ctx.state.last_audit_count = audit.total
-            .Ok(true)
-        }
     }
+}
+
+pub fn query_count(mut ctx: stack.QueryContext<State>) -> Result<i64, stack.Yield> {
+    .Ok(ctx.state.count)
+}
+
+pub fn query_recent(mut ctx: stack.QueryContext<State>, args: RecentArgs) -> Result<Vec<EventRow>, stack.Yield> {
+    let limit = if args.limit <= 0 { 5 } else { args.limit }
+    ctx.db.query<EventRow>(
+        "SELECT id, action, count, user FROM counter_events ORDER BY id DESC LIMIT ?",
+        ["$limit"],
+    )
+}
+
+pub fn query_summary(mut ctx: stack.QueryContext<State>) -> Result<Summary, stack.Yield> {
+    let audit = ctx.actors.get<actors.audit.State>("audit", ctx.key.clone())?
+    .Ok(Summary {
+        count: ctx.state.count,
+        total_events: ctx.state.total_events,
+        audit_total: audit.total,
+    })
 }

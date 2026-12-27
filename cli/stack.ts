@@ -38,6 +38,42 @@ export function validateMigrations(): string[] {
   return files
 }
 
+type QueryDef = {
+  name: string
+  argType: string | null
+  returnType: string
+}
+
+const BUILTIN_TYPES = new Set(['Vec', 'Option', 'Result', 'Map', 'Set'])
+
+function qualifyType(raw: string, actor: string): string {
+  return raw.trim().replace(/\b([A-Z][A-Za-z0-9_]*)\b/g, (match, ident, offset, source) => {
+    if (BUILTIN_TYPES.has(ident)) return match
+    if (offset > 0 && source[offset - 1] === '.') return match
+    return `actors.${actor}.${ident}`
+  })
+}
+
+function parseActorQueries(actor: string): QueryDef[] {
+  const src = readFileSync(join(root, `app/actors/${actor}.blood`), 'utf8')
+  const out: QueryDef[] = []
+  const re = /pub\s+fn\s+query_([a-z][a-z0-9_]*)\s*\(([^)]*)\)\s*->\s*Result<(.+),\s*stack\.Yield>/g
+  for (const match of src.matchAll(re)) {
+    const [, name, rawParams, rawReturn] = match
+    const params = rawParams
+      .split(',')
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0)
+    let argType: string | null = null
+    if (params.length >= 2) {
+      const colon = params[1].indexOf(':')
+      if (colon !== -1) argType = qualifyType(params[1].slice(colon + 1), actor)
+    }
+    out.push({ name, argType, returnType: qualifyType(rawReturn, actor) })
+  }
+  return out
+}
+
 export function generate() {
   const actors = names('app/actors')
   const routes = names('app/routes')
@@ -46,19 +82,72 @@ export function generate() {
   }
   const migrations = validateMigrations()
   const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
-  const routeActors = routes.map((r) => {
-    const actor = readFileSync(join(root, `app/routes/${r}.blood`), 'utf8').match(/fn actor\(\) -> str \{ "(\w+)" \}/)?.[1]
-    if (!actor || !actors.includes(actor)) throw new Error(`app/routes/${r}.blood: actor() must name a file in app/actors`)
-    return { route: r, path: r === 'index' ? '/' : `/${r}`, actor }
-  })
-  if (!routeActors.some((r) => r.route === 'index')) throw new Error('app/routes/index.blood is required')
+  const routeEntries = routes.map((r) => ({ route: r, path: r === 'index' ? '/' : `/${r}` }))
+  if (!routeEntries.some((r) => r.route === 'index')) throw new Error('app/routes/index.blood is required')
+  const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
+  const queriesManifest = Object.fromEntries(actors.map((a) => [a, actorQueries[a].map((q) => q.name)]))
   mkdirSync(join(root, 'gen'), { recursive: true })
-  writeFileSync(join(root, 'gen/manifest.json'), JSON.stringify({ actors, routes, envKeys, migrations }, null, 2))
+  writeFileSync(
+    join(root, 'gen/manifest.json'),
+    JSON.stringify({ actors, routes, envKeys, migrations, queries: queriesManifest }, null, 2),
+  )
+  for (const actor of actors) {
+    const queries = actorQueries[actor]
+    const queryFns = queries
+      .map((q) =>
+        q.argType
+          ? `pub fn ${q.name}(mut cx: stack.ViewContext, key: str, args: ${q.argType}) -> stack.QueryState<${q.returnType}> {
+    cx.subscribe<${q.returnType}>("${actor}", key.clone(), "${q.name}", std.json.encode(args))
+}`
+          : `pub fn ${q.name}(mut cx: stack.ViewContext, key: str) -> stack.QueryState<${q.returnType}> {
+    cx.subscribe<${q.returnType}>("${actor}", key.clone(), "${q.name}", "")
+}`,
+      )
+      .join('\n\n')
+    writeFileSync(
+      join(root, `gen/api_${actor}.blood`),
+      `namespace api.${actor}
+
+${queryFns}${queryFns ? '\n\n' : ''}pub fn mutate(mut app: bloodui.App, key: str, action: actors.${actor}.Action) -> bool {
+    stack.mutate<actors.${actor}.Action>(mut app, "${actor}", key.clone(), action)
+}
+
+pub fn action(key: str, action: actors.${actor}.Action) -> stack.MutationCall {
+    stack.MutationCall { actor: "${actor}", key: key.clone(), action: std.json.encode(action) }
+}
+`,
+    )
+  }
+  const queryDispatchArms = actors
+    .map((a) => {
+      const qs = actorQueries[a]
+      const arms = qs
+        .map((q) =>
+          q.argType
+            ? `            "${q.name}" => stack.run_query<actors.${a}.State, ${q.argType}, ${q.returnType}>(req, actors.${a}.init, actors.${a}.query_${q.name})`
+            : `            "${q.name}" => stack.run_query_noargs<actors.${a}.State, ${q.returnType}>(req, actors.${a}.init, actors.${a}.query_${q.name})`,
+        )
+        .join('\n')
+      return `        "${a}" => match req.query_name {
+${arms}${arms ? '\n' : ''}            _ => stack.refuse_diag("unknown_query", "unknown query: \${req.actor}.\${req.query_name}", req.actor.clone(), req.key.clone())
+        }`
+    })
+    .join('\n')
   writeFileSync(
     join(root, 'gen/server.blood'),
     `namespace gen.server
 
+priv fn dispatch_query(req: stack.Request) -> stack.Response {
+    match req.actor {
+${queryDispatchArms}
+        _ => stack.refuse_diag("unknown_actor", "unknown actor: \${req.actor}", req.actor.clone(), req.key.clone())
+    }
+}
+
 priv fn dispatch(req: stack.Request) -> stack.Response {
+    if req.query_name != "" {
+        return dispatch_query(req)
+    }
     match req.actor {
 ${actors.map((a) => `        "${a}" => stack.run<actors.${a}.State, actors.${a}.Action>(req, actors.${a}.init, actors.${a}.handle)`).join('\n')}
         _ => stack.refuse_diag("unknown_actor", "unknown actor: \${req.actor}", req.actor.clone(), req.key.clone())
@@ -78,13 +167,13 @@ pub fn stack_server(input: [u8], mut out: [u8]) -> u32 {
     `namespace gen.native
 
 priv fn run_route(
-    mut native: bloodui.NativeApp, window: bloodui.WindowId, cfg: stack.NativeConfig, path: str,
-) -> stack.RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
+    mut native: bloodui.NativeApp, window: bloodui.WindowId, mut session: stack.SyncSession, cfg: stack.NativeConfig, path: str,
+) -> stack.RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc } {
     match path {
-${routeActors
+${routeEntries
   .map(
-    ({ route, path, actor }) =>
-      `        "${path}" => stack.run_native_route<actors.${actor}.State, actors.${actor}.Action>(mut native, window, cfg, routes.${route}.actor(), actors.${actor}.init, routes.${route}.view, routes.${route}.keymap)`,
+    ({ route, path }) =>
+      `        "${path}" => stack.run_native_route(mut native, window, mut session, cfg, routes.${route}.view, routes.${route}.keymap)`,
   )
   .join('\n')}
         _ => stack.RouteExit.Failed
@@ -102,19 +191,24 @@ pub fn main() {
         let native = bloodui.NativeApp.new()
         let opened: Option<bloodui.WindowId> = try { native.open_window(stack.window_options())? }
         let ok = if opened is .Some(window) {
-            let running = true
-            let healthy = true
-            while running {
-                match run_route(mut native, window, cfg, path) {
-                    .Closed => running = false
-                    .Navigate(next_path) => path = move next_path
-                    .Failed => {
-                        healthy = false
-                        running = false
+            if stack.open_sync(cfg) is .Some(session) {
+                let running = true
+                let healthy = true
+                while running {
+                    match run_route(mut native, window, mut session, cfg, path) {
+                        .Closed => running = false
+                        .Navigate(next_path) => path = move next_path
+                        .Failed => {
+                            healthy = false
+                            running = false
+                        }
                     }
                 }
+                stack.close_sync(move session)
+                healthy
+            } else {
+                false
             }
-            healthy
         } else {
             false
         }
@@ -130,10 +224,10 @@ pub fn main() {
 
 priv fn route(req: stack.ClientRequest) -> stack.ClientResponse {
     match req.path {
-${routeActors
+${routeEntries
   .map(
-    ({ route, path, actor }) =>
-      `        "${path}" => stack.run_route<actors.${actor}.State, actors.${actor}.Action>(req, routes.${route}.actor(), actors.${actor}.init, routes.${route}.view, routes.${route}.keymap)`,
+    ({ route, path }) =>
+      `        "${path}" => stack.run_route(req, routes.${route}.view, routes.${route}.keymap)`,
   )
   .join('\n')}
         _ => stack.client_refuse("not_found")

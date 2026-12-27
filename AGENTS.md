@@ -50,26 +50,29 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
         }
     }
 }
+pub fn query_recent(mut ctx: stack.QueryContext<State>, args: RecentArgs) -> Result<Vec<EventRow>, stack.Yield> {
+    ctx.db.query<EventRow>("SELECT ... LIMIT ?", ["${args.limit}"])
+}
 ```
 
-Return `.Ok(false)` to reject an action (nothing is saved; host returns HTTP 400 `action_rejected` with a structured diagnostic). Actions are typed `@derive(std.Json)` enums with payloads. The actor compiles to WASM with no imports: `ctx.db.query<Row>` and `ctx.actors.call` / `ctx.actors.get` yield to the host for deterministic replay, and `ctx.db.exec` writes are committed atomically in SQLite after `handle` finishes.
+Return `.Ok(false)` to reject an action (nothing is saved; host returns HTTP 400 `action_rejected` with a structured diagnostic). Actions are typed `@derive(std.Json)` enums with payloads. Read-only reactive queries are exported as `pub fn query_<name>(mut ctx: stack.QueryContext<State>[, args: Args]) -> Result<T, stack.Yield>` (`QueryContext` exposes read-only `ctx.db.query<Row>` and `ctx.actors.get<S>`, with no write or mutation methods). The actor compiles to WASM with no imports: `ctx.db.query<Row>` and `ctx.actors.call` / `ctx.actors.get` yield to the host for deterministic replay, and `ctx.db.exec` writes are committed atomically in SQLite after `handle` finishes.
 
 ## Routes
 
 `namespace routes.<name>`, exporting:
 
-- `actor() -> str`, written on one line as `{ "counter" }` because the CLI reads it
-- `view(state: actors.<actor>.State) -> bloodui.Div`
-- `keymap(key: str) -> Option<actors.<actor>.Action>`, key name to typed action
+- `view(mut cx: stack.ViewContext) -> bloodui.Div`, subscribing to any number of reactive queries via generated `api.<actor>.<query>(mut cx, key[, args]) -> stack.QueryState<T>`
+- `keymap(key: str, actor_key: str) -> Option<stack.MutationCall>`, key name to typed mutation via `api.<actor>.action(actor_key, action)`
 
-Click listeners call `stack.send(mut app, action)` for typed actions and `stack.navigate(mut app, "/path")` for route navigation. Both web and native clients support all routes in `app/routes/` (native defaults to `STACK_ROUTE` or `"/"`).
+Click listeners call `api.<actor>.mutate(mut app, key, action)` for typed mutations and `stack.navigate(mut app, "/path")` for route navigation. Both web and native clients maintain a single multiplexed `/api/sync` WebSocket per client: rendering collects `cx.wanted`, diffs active subscriptions via `modify`, and receives atomic `transition` frames when actor state, read SQLite tables, or cross-actor dependencies change. Both web and native clients support all routes in `app/routes/` (native defaults to `STACK_ROUTE` or `"/"`).
 
 ## Full-stack primitives
 
 | Primitive | Where | Today | Not yet |
 | --- | --- | --- | --- |
-| state | `State` in `app/actors` | durable per actor key, survives restarts, pushed to live clients | |
-| actions | `Action` enum in `app/actors` | typed JSON payloads on server, web, and native | |
+| state | `State` in `app/actors` | durable per actor key, survives restarts | |
+| queries | `query_<name>` + generated `api.<actor>.<query>` | typed read-only reactive queries over `/api/sync` with automatic state, SQLite table, and cross-actor read-set invalidation + atomic transitions on web and native | optimistic updates, row-level SQL invalidation |
+| actions | `Action` enum in `app/actors` | typed JSON payloads via `api.<actor>.mutate` on server, web, and native | |
 | db | `ctx.db.exec`, `ctx.db.query<Row>`, `app/db/migrations` | parameterized writes, typed row reads, checksum-tracked `_stack_migrations` | compile-time SQL checking |
 | auth | `app/middleware.blood` `authorize(env, token)` gives `ctx.auth` | one shared bearer token, anonymous if unset | sessions, users, roles |
 | secrets/env | `app/env.blood` `Env`, read as `ctx.env` | host injects only the declared keys, as strings, server side | non-string types, secret store |

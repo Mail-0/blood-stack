@@ -108,3 +108,56 @@ pub struct Context<S> {
     pub db: Db
     pub actors: Actors
 }
+
+pub struct ReadDb {
+    pub query_results: Vec<str>
+    pub query_index: u64
+    pub pending_query: Option<Sql>
+    pub last_error: str
+}
+
+pub fn ReadDb.query<R: std.Json>(mut db: ReadDb, move sql: str, move params: Vec<str>) -> Result<Vec<R>, Yield> {
+    if db.query_index < db.query_results.len() {
+        let raw = db.query_results[db.query_index].clone()
+        db.query_index += 1
+        let decoded: Option<Vec<R>> = try { std.json.decode<Vec<R>>(raw)? }
+        if decoded is .Some(rows) { return .Ok(rows) }
+        db.last_error = "failed to decode rows for query: $sql"
+        return .Err(Yield.DbDecode)
+    }
+    db.pending_query = .Some(Sql { sql, params })
+    .Err(Yield.Query)
+}
+
+pub struct ReadActors {
+    pub call_results: Vec<CallResult>
+    pub call_index: u64
+    pub pending_call: Option<ActorCall>
+    pub last_error: str
+}
+
+pub fn ReadActors.get<R: std.Json>(mut actors: ReadActors, move actor: str, move key: str) -> Result<R, Yield> {
+    if actors.call_index < actors.call_results.len() {
+        let result = actors.call_results[actors.call_index].clone()
+        actors.call_index += 1
+        if !result.ok {
+            actors.last_error = "actor call to $actor/$key failed: ${result.error}"
+            return .Err(Yield.ActorCall)
+        }
+        let decoded: Option<R> = try { std.json.decode<R>(result.state)? }
+        if decoded is .Some(state) { return .Ok(state) }
+        actors.last_error = "failed to decode state from actor $actor/$key"
+        return .Err(Yield.ActorCall)
+    }
+    actors.pending_call = .Some(ActorCall { actor, key, action: "" })
+    .Err(Yield.Call)
+}
+
+pub struct QueryContext<S> {
+    pub auth: Auth
+    pub env: env.Env
+    pub key: str
+    pub state: S
+    pub db: ReadDb
+    pub actors: ReadActors
+}
