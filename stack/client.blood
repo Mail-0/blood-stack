@@ -306,7 +306,7 @@ pub struct ClientRequest {
     pub path: str
     pub key: str
     pub cache: Vec<QueryEntry>
-    pub local: Vec<LocalEntry>
+    pub local: Vec<LocalEntry> = []
     pub click: Vec<f32>
     pub pressed: str
 }

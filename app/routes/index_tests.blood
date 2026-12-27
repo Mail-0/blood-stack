@@ -86,4 +86,9 @@ test "clicking buttons emits optimistic mutations, updates local state query arg
     let .Some(audit_nav) = nav_btn else { assert false; return }
     let navigated = render([], [audit_nav.x + 1.0, audit_nav.y + 1.0], "")
     assert navigated.navigate == "/audit"
+
+    let legacy_req: Option<stack.ClientRequest> = try {
+        std.json.decode<stack.ClientRequest>("{\"path\":\"/\",\"key\":\"main\",\"cache\":[],\"click\":[],\"pressed\":\"\"}")?
+    }
+    assert legacy_req is .Some(_)
 }
