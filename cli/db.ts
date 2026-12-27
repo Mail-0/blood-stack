@@ -614,7 +614,9 @@ export function inspectMigrationsSchema(migrationsDir: string): {
       .all() as { name: string }[]
 
     for (const { name } of tableRows) {
-      const cols = db.query(`PRAGMA table_info("${name}")`).all() as LiveColumnInfo[]
+      const cols = (
+        db.query(`PRAGMA table_xinfo("${name}")`).all() as (LiveColumnInfo & { hidden?: number })[]
+      ).filter((c) => c.hidden !== 1)
       const uniqueCols = new Set<string>()
       const idxList = db.query(`PRAGMA index_list("${name}")`).all() as { name: string; unique: number; origin: string }[]
       for (const idx of idxList) {
