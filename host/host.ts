@@ -88,6 +88,29 @@ const sessionSecret =
   resolvedEnv.STACK_AUTH_SECRET || (configuredUsers.length > 0 && !isProd ? randomBytes(32).toString('hex') : '')
 const SESSION_TTL_MS = Number(process.env.STACK_SESSION_TTL_MS ?? 24 * 60 * 60 * 1000)
 const revokedSessions = new Map<string, number>()
+const LOGIN_MAX_ATTEMPTS = Number(process.env.STACK_LOGIN_MAX_ATTEMPTS ?? 5)
+const LOGIN_WINDOW_MS = Number(process.env.STACK_LOGIN_WINDOW_MS ?? 60_000)
+const failedLogins = new Map<string, { count: number; resetAt: number }>()
+
+function isLoginRateLimited(username: string): boolean {
+  const entry = failedLogins.get(username)
+  if (!entry) return false
+  if (Date.now() >= entry.resetAt) {
+    failedLogins.delete(username)
+    return false
+  }
+  return entry.count >= LOGIN_MAX_ATTEMPTS
+}
+
+function recordFailedLogin(username: string) {
+  const now = Date.now()
+  const entry = failedLogins.get(username)
+  if (!entry || now >= entry.resetAt) {
+    failedLogins.set(username, { count: 1, resetAt: now + LOGIN_WINDOW_MS })
+  } else {
+    entry.count += 1
+  }
+}
 
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a)
@@ -988,10 +1011,15 @@ Bun.serve<WsData, never>({
       if (!body?.username || !body?.password) {
         return errorResponse(400, makeDiag('host', 'invalid_request', 'username and password are required'))
       }
+      if (isLoginRateLimited(body.username)) {
+        return errorResponse(429, makeDiag('host', 'rate_limited', 'too many failed login attempts, try again later'))
+      }
       const matched = configuredUsers.find((u) => u.username === body.username && safeEqual(u.password, body.password!))
       if (!matched) {
+        recordFailedLogin(body.username)
         return errorResponse(401, makeDiag('host', 'unauthorized', 'invalid username or password'))
       }
+      failedLogins.delete(body.username)
       const { token: sessionToken, claims } = signSession(matched)
       return Response.json(
         { authenticated: true, ...claims, token: sessionToken },
