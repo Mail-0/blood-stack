@@ -1,0 +1,1213 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import type { Diagnostic } from './stack'
+
+const root = resolve(import.meta.dir, '..')
+
+export type DeployTarget = 'rivet' | 'docker' | 'railway' | 'rivet-managed'
+
+export type SmokeResult = {
+  url: string
+  healthOk: boolean
+  assetsOk: boolean
+  syncOk: boolean
+  latencyMs: number
+}
+
+export type DeployResult = {
+  ok: boolean
+  stage: 'deploy'
+  dryRun: boolean
+  target?: DeployTarget
+  endpoint?: string
+  namespace?: string
+  runnerUrl?: string
+  image?: string
+  artifacts?: string[]
+  smoke?: SmokeResult
+  diagnostics: Diagnostic[]
+}
+
+export type DeployDeps = {
+  runBloodCheck: (jsonMode: boolean, quiet?: boolean) => Promise<{ ok: boolean; diagnostics: Diagnostic[] }>
+  buildWasm: (jsonMode?: boolean, emitSuccess?: boolean, quiet?: boolean) => Promise<{ ok: boolean; diagnostics: Diagnostic[] }>
+  verifyEnvSeparation: (checkWasm?: boolean) => Diagnostic[]
+}
+
+type Manifest = {
+  actors: string[]
+  routes: string[]
+  routePatterns: string[]
+  envKeys: string[]
+  migrations: string[]
+  queries?: Record<string, string[]>
+}
+
+type ConfiguredUser = {
+  id?: string
+  username: string
+  password: string
+  roles?: string[]
+}
+
+function flagValue(args: string[], name: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === name && i + 1 < args.length && !args[i + 1].startsWith('-')) {
+      return args[i + 1]
+    }
+    if (arg.startsWith(`${name}=`)) {
+      return arg.slice(name.length + 1)
+    }
+  }
+  return undefined
+}
+
+function makeDiag(code: string, message: string): Diagnostic {
+  return { source: 'cli', severity: 'error', code, message }
+}
+
+function loadDeploySecrets(): Record<string, string> {
+  const deploySecrets: Record<string, string> = {}
+  const secretsDir = process.env.STACK_SECRETS_DIR
+  if (secretsDir && existsSync(secretsDir)) {
+    for (const entry of readdirSync(secretsDir)) {
+      if (!/^[A-Z0-9_]+$/.test(entry)) continue
+      const full = join(secretsDir, entry)
+      if (!statSync(full).isFile()) continue
+      deploySecrets[entry] = readFileSync(full, 'utf8').trim()
+    }
+  }
+  const secretsFile = process.env.STACK_SECRETS_FILE
+  if (secretsFile && existsSync(secretsFile)) {
+    const raw = readFileSync(secretsFile, 'utf8').trim()
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string') deploySecrets[k] = v
+        }
+      } catch {}
+    } else {
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) continue
+        const eq = trimmed.indexOf('=')
+        if (eq === -1) continue
+        const k = trimmed.slice(0, eq).trim()
+        const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '')
+        if (k) deploySecrets[k] = v
+      }
+    }
+  }
+  return deploySecrets
+}
+
+function parseUsers(raw: string): ConfiguredUser[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (u): u is ConfiguredUser =>
+        Boolean(u) &&
+        typeof u === 'object' &&
+        typeof (u as ConfiguredUser).username === 'string' &&
+        Boolean((u as ConfiguredUser).username) &&
+        typeof (u as ConfiguredUser).password === 'string' &&
+        Boolean((u as ConfiguredUser).password),
+    )
+  } catch {
+    return []
+  }
+}
+
+export function resolveDeployTarget(args: string[]): { target: DeployTarget | null; error?: Diagnostic } {
+  const raw = flagValue(args, '--target') ?? process.env.STACK_DEPLOY_TARGET
+  if (raw) {
+    if (raw === 'rivet' || raw === 'docker' || raw === 'railway' || raw === 'rivet-managed') {
+      return { target: raw }
+    }
+    return {
+      target: null,
+      error: makeDiag('invalid_deploy_target', `unsupported deploy target "${raw}" (expected rivet, docker, railway, or rivet-managed)`),
+    }
+  }
+  const image = flagValue(args, '--image') ?? process.env.STACK_IMAGE ?? ''
+  if (process.env.RAILWAY_API_TOKEN && (process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PROJECT_ID)) {
+    return { target: 'railway' }
+  }
+  if (process.env.RIVET_CLOUD_TOKEN && process.env.RIVET_CLOUD_PROJECT && image) {
+    return { target: 'rivet-managed' }
+  }
+  if (image) {
+    return { target: 'docker' }
+  }
+  return { target: 'rivet' }
+}
+
+export function parseImageRef(image: string): { repository: string; tag: string } {
+  const lastSlash = image.lastIndexOf('/')
+  const lastColon = image.lastIndexOf(':')
+  if (lastColon > lastSlash) {
+    return { repository: image.slice(0, lastColon), tag: image.slice(lastColon + 1) }
+  }
+  return { repository: image, tag: 'latest' }
+}
+
+export function generateDockerfile(): string {
+  return `FROM oven/bun:1-slim
+WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production --ignore-scripts
+COPY host ./host
+COPY web ./web
+COPY app/db/migrations ./app/db/migrations
+COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
+ENV STACK_PROD=1
+ENV STACK_HOST=0.0.0.0
+ENV STACK_PORT=8787
+ENV STACK_RUNNER_PORT=6421
+EXPOSE 8787 6421
+CMD ["sh", "-c", "export STACK_PORT=\${PORT:-\${STACK_PORT:-8787}}; exec bun host/host.ts"]
+`
+}
+
+async function runCommand(
+  cmd: string[],
+  opts: { quiet: boolean; stdinText?: string } = { quiet: false },
+): Promise<{ ok: boolean; stdout: string; stderr: string; code: number }> {
+  const proc = Bun.spawn(cmd, {
+    cwd: root,
+    env: process.env as Record<string, string>,
+    stdin: opts.stdinText !== undefined ? new Response(opts.stdinText) : 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  if (!opts.quiet) {
+    if (stdout) process.stdout.write(stdout)
+    if (stderr) process.stderr.write(stderr)
+  }
+  return { ok: code === 0, stdout, stderr, code }
+}
+
+async function buildAndPushDockerImage(
+  image: string,
+  opts: { push: boolean; quiet: boolean },
+): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
+  const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
+    quiet: opts.quiet,
+  })
+  if (!buildRes.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('docker_build_failed', `docker build failed: ${(buildRes.stderr || buildRes.stdout).trim().slice(-500)}`),
+    }
+  }
+  if (!opts.push) return { ok: true }
+
+  const registryUser = process.env.STACK_REGISTRY_USERNAME ?? process.env.DOCKERHUB_USERNAME ?? ''
+  const registryPass = process.env.STACK_REGISTRY_PASSWORD ?? process.env.DOCKERHUB_TOKEN ?? ''
+  const registryHost = process.env.STACK_REGISTRY_HOST ?? ''
+  if (registryUser && registryPass) {
+    const loginCmd = ['docker', 'login', ...(registryHost ? [registryHost] : []), '-u', registryUser, '--password-stdin']
+    const loginRes = await runCommand(loginCmd, { quiet: true, stdinText: `${registryPass}\n` })
+    if (!loginRes.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('docker_login_failed', `docker login failed: ${(loginRes.stderr || loginRes.stdout).trim().slice(0, 300)}`),
+      }
+    }
+  }
+
+  const pushRes = await runCommand(['docker', 'push', image], { quiet: opts.quiet })
+  if (!pushRes.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('docker_push_failed', `docker push failed: ${(pushRes.stderr || pushRes.stdout).trim().slice(-500)}`),
+    }
+  }
+  return { ok: true }
+}
+
+async function railwayGraphql<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown> = {},
+): Promise<{ ok: true; data: T } | { ok: false; diagnostic: Diagnostic }> {
+  const apiUrl = process.env.RAILWAY_API_URL ?? 'https://backboard.railway.com/graphql/v2'
+  let res: Response
+  try {
+    res = await fetch(apiUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ query, variables }),
+    })
+  } catch (err) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('railway_api_failed', `failed to reach Railway API: ${err instanceof Error ? err.message : String(err)}`),
+    }
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('railway_api_failed', `Railway API returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`),
+    }
+  }
+  const body = (await res.json()) as { data?: T; errors?: Array<{ message?: string }> }
+  if (body.errors && body.errors.length > 0) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('railway_api_failed', `Railway API error: ${body.errors.map((e) => e.message).join('; ')}`),
+    }
+  }
+  if (!body.data) {
+    return { ok: false, diagnostic: makeDiag('railway_api_failed', 'Railway API returned empty data') }
+  }
+  return { ok: true, data: body.data }
+}
+
+async function deployToRailway(opts: {
+  token: string
+  projectId: string
+  environmentId: string
+  serviceId: string
+  serviceName: string
+  image: string
+  repo: string
+  runnerUrl: string
+  runtimeEnv: Record<string, string>
+}): Promise<{ ok: true; runnerUrl: string; serviceId: string; deploymentId: string } | { ok: false; diagnostic: Diagnostic }> {
+  let { projectId, environmentId, serviceId } = opts
+
+  if (!environmentId || !serviceId) {
+    const projectRes = await railwayGraphql<{
+      project?: {
+        id: string
+        environments?: { edges?: Array<{ node: { id: string; name: string } }> }
+        services?: { edges?: Array<{ node: { id: string; name: string } }> }
+      }
+    }>(
+      opts.token,
+      `query ProjectInfo($id: String!) {
+        project(id: $id) {
+          id
+          environments { edges { node { id name } } }
+          services { edges { node { id name } } }
+        }
+      }`,
+      { id: projectId },
+    )
+    if (!projectRes.ok) return projectRes
+    const project = projectRes.data.project
+    if (!project) {
+      return { ok: false, diagnostic: makeDiag('railway_project_not_found', `Railway project not found: ${projectId}`) }
+    }
+    if (!environmentId) {
+      const envs = project.environments?.edges?.map((e) => e.node) ?? []
+      const prod = envs.find((e) => e.name.toLowerCase() === 'production') ?? envs[0]
+      if (!prod) {
+        return { ok: false, diagnostic: makeDiag('railway_env_not_found', `no environments found in Railway project ${projectId}`) }
+      }
+      environmentId = prod.id
+    }
+    if (!serviceId) {
+      const services = project.services?.edges?.map((e) => e.node) ?? []
+      const existing = services.find((s) => s.name === opts.serviceName)
+      if (existing) {
+        serviceId = existing.id
+      } else {
+        const created = await railwayGraphql<{ serviceCreate?: { id: string } }>(
+          opts.token,
+          `mutation CreateService($input: ServiceCreateInput!) {
+            serviceCreate(input: $input) { id }
+          }`,
+          {
+            input: {
+              projectId,
+              name: opts.serviceName,
+              ...(opts.image ? { source: { image: opts.image } } : opts.repo ? { source: { repo: opts.repo } } : {}),
+            },
+          },
+        )
+        if (!created.ok) return created
+        if (!created.data.serviceCreate?.id) {
+          return { ok: false, diagnostic: makeDiag('railway_service_create_failed', 'Railway serviceCreate returned no service id') }
+        }
+        serviceId = created.data.serviceCreate.id
+      }
+    }
+  }
+
+  if (opts.image) {
+    const updateRes = await railwayGraphql<{ serviceInstanceUpdate?: boolean }>(
+      opts.token,
+      `mutation UpdateService($serviceId: String!, $environmentId: String!, $input: ServiceInstanceUpdateInput!) {
+        serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input)
+      }`,
+      {
+        serviceId,
+        environmentId,
+        input: { source: { image: opts.image } },
+      },
+    )
+    if (!updateRes.ok) return updateRes
+  }
+
+  let effectiveRunnerUrl = opts.runnerUrl
+  if (!effectiveRunnerUrl) {
+    const domainsRes = await railwayGraphql<{
+      domains?: {
+        serviceDomains?: Array<{ domain: string }>
+        customDomains?: Array<{ domain: string }>
+      }
+    }>(
+      opts.token,
+      `query ServiceDomains($projectId: String!, $environmentId: String!, $serviceId: String!) {
+        domains(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) {
+          serviceDomains { domain }
+          customDomains { domain }
+        }
+      }`,
+      { projectId, environmentId, serviceId },
+    )
+    if (!domainsRes.ok) return domainsRes
+    const existingDomain =
+      domainsRes.data.domains?.customDomains?.[0]?.domain ??
+      domainsRes.data.domains?.serviceDomains?.[0]?.domain
+    if (existingDomain) {
+      effectiveRunnerUrl = `https://${existingDomain}`
+    } else {
+      const createdDomain = await railwayGraphql<{ serviceDomainCreate?: { domain: string } }>(
+        opts.token,
+        `mutation CreateDomain($input: ServiceDomainCreateInput!) {
+          serviceDomainCreate(input: $input) { domain }
+        }`,
+        { input: { environmentId, serviceId } },
+      )
+      if (!createdDomain.ok) return createdDomain
+      const domain = createdDomain.data.serviceDomainCreate?.domain
+      if (!domain) {
+        return { ok: false, diagnostic: makeDiag('railway_domain_failed', 'failed to provision Railway public domain') }
+      }
+      effectiveRunnerUrl = `https://${domain}`
+    }
+  }
+
+  const variables = {
+    ...opts.runtimeEnv,
+    STACK_PROD: '1',
+    STACK_HOST: '0.0.0.0',
+    STACK_RUNNER_URL: effectiveRunnerUrl,
+  }
+  const varsRes = await railwayGraphql<{ variableCollectionUpsert?: boolean }>(
+    opts.token,
+    `mutation UpsertVars($input: VariableCollectionUpsertInput!) {
+      variableCollectionUpsert(input: $input)
+    }`,
+    {
+      input: {
+        projectId,
+        environmentId,
+        serviceId,
+        variables,
+        skipDeploys: true,
+      },
+    },
+  )
+  if (!varsRes.ok) return varsRes
+
+  const deployRes = await railwayGraphql<{ serviceInstanceDeployV2?: string }>(
+    opts.token,
+    `mutation TriggerDeploy($serviceId: String!, $environmentId: String!) {
+      serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId)
+    }`,
+    { serviceId, environmentId },
+  )
+  if (!deployRes.ok) return deployRes
+  const deploymentId = deployRes.data.serviceInstanceDeployV2 ?? ''
+  if (!deploymentId) {
+    return { ok: false, diagnostic: makeDiag('railway_deploy_failed', 'Railway deploy returned no deployment id') }
+  }
+
+  const timeoutMs = Number(process.env.STACK_DEPLOY_TIMEOUT_MS ?? 300_000)
+  const pollMs = Number(process.env.STACK_DEPLOY_POLL_MS ?? 3_000)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const statusRes = await railwayGraphql<{ deployment?: { id: string; status: string } }>(
+      opts.token,
+      `query DeploymentStatus($id: String!) {
+        deployment(id: $id) { id status }
+      }`,
+      { id: deploymentId },
+    )
+    if (!statusRes.ok) return statusRes
+    const status = statusRes.data.deployment?.status ?? ''
+    if (status === 'SUCCESS') {
+      return { ok: true, runnerUrl: effectiveRunnerUrl, serviceId, deploymentId }
+    }
+    if (status === 'FAILED' || status === 'CRASHED' || status === 'REMOVED' || status === 'CANCELLED') {
+      return {
+        ok: false,
+        diagnostic: makeDiag('railway_deploy_failed', `Railway deployment ${deploymentId} ended with status ${status}`),
+      }
+    }
+    await Bun.sleep(pollMs)
+  }
+  return {
+    ok: false,
+    diagnostic: makeDiag('railway_deploy_timeout', `timed out waiting for Railway deployment ${deploymentId}`),
+  }
+}
+
+async function rivetCloudFetch<T>(
+  token: string,
+  project: string,
+  org: string | null,
+  method: 'GET' | 'POST' | 'PUT',
+  path: string,
+  body?: unknown,
+): Promise<{ ok: true; data: T } | { ok: false; status: number; message: string }> {
+  const cloudApi = process.env.RIVET_CLOUD_API_URL ?? 'https://cloud-api.rivet.dev'
+  const url = new URL(`${cloudApi}/projects/${encodeURIComponent(project)}${path}`)
+  if (org) url.searchParams.set('org', org)
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+  } catch (err) {
+    return { ok: false, status: 0, message: err instanceof Error ? err.message : String(err) }
+  }
+  const text = await res.text()
+  if (!res.ok) {
+    return { ok: false, status: res.status, message: text.slice(0, 400) }
+  }
+  return { ok: true, data: (text ? JSON.parse(text) : {}) as T }
+}
+
+async function deployToRivetManaged(opts: {
+  cloudToken: string
+  project: string
+  org: string | null
+  displayName: string
+  image: string
+  existingEndpoint: string
+  runtimeEnv: Record<string, string>
+}): Promise<{ ok: true; endpoint: string; namespace: string; origin: string; token: string } | { ok: false; diagnostic: Diagnostic }> {
+  const actorApi = process.env.RIVET_ACTOR_API_URL ?? 'https://api.rivet.dev'
+  const listRes = await rivetCloudFetch<{
+    namespaces?: Array<{ name?: string; displayName?: string; access?: { engineNamespaceName?: string } }>
+  }>(opts.cloudToken, opts.project, opts.org, 'GET', '/namespaces?limit=100')
+  if (!listRes.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('rivet_cloud_failed', `failed to list Rivet Cloud namespaces (HTTP ${listRes.status}): ${listRes.message}`),
+    }
+  }
+  let nsRecord = (listRes.data.namespaces ?? []).find((n) => n.displayName === opts.displayName)
+  if (nsRecord?.name) {
+    const single = await rivetCloudFetch<{
+      namespace?: { name: string; displayName: string; access?: { engineNamespaceName?: string } }
+      name?: string
+      access?: { engineNamespaceName?: string }
+    }>(opts.cloudToken, opts.project, opts.org, 'GET', `/namespaces/${encodeURIComponent(nsRecord.name)}`)
+    if (single.ok) {
+      nsRecord = single.data.namespace ?? (single.data.name ? single.data : nsRecord)
+    }
+  } else {
+    const created = await rivetCloudFetch<{
+      namespace?: { name: string; displayName: string; access?: { engineNamespaceName?: string } }
+      name?: string
+      access?: { engineNamespaceName?: string }
+    }>(opts.cloudToken, opts.project, opts.org, 'POST', '/namespaces', { displayName: opts.displayName })
+    if (!created.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('rivet_cloud_failed', `failed to create Rivet Cloud namespace (HTTP ${created.status}): ${created.message}`),
+      }
+    }
+    nsRecord = created.data.namespace ?? created.data
+  }
+
+  const nsName = nsRecord?.name
+  if (!nsName) {
+    return { ok: false, diagnostic: makeDiag('rivet_cloud_failed', 'Rivet Cloud did not return a namespace name') }
+  }
+  const engineNamespace = nsRecord?.access?.engineNamespaceName ?? `${opts.project}-${nsName}`
+
+  let endpoint = opts.existingEndpoint
+  let runnerToken = ''
+  let origin = actorApi
+  if (endpoint) {
+    const parsed = new URL(endpoint)
+    origin = parsed.origin
+    runnerToken = decodeURIComponent(parsed.password)
+  } else {
+    const minted = await rivetCloudFetch<{ token?: string; value?: string; secret?: { token?: string } }>(
+      opts.cloudToken,
+      opts.project,
+      opts.org,
+      'POST',
+      `/namespaces/${encodeURIComponent(nsName)}/tokens/secret`,
+      {},
+    )
+    if (!minted.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('rivet_cloud_failed', `failed to mint Rivet Cloud secret token (HTTP ${minted.status}): ${minted.message}`),
+      }
+    }
+    runnerToken = minted.data.token ?? minted.data.value ?? minted.data.secret?.token ?? ''
+    if (!runnerToken) {
+      return { ok: false, diagnostic: makeDiag('rivet_cloud_failed', 'Rivet Cloud token response missing token') }
+    }
+    const parsedApi = new URL(actorApi)
+    parsedApi.username = engineNamespace
+    parsedApi.password = runnerToken
+    endpoint = parsedApi.toString().replace(/\/$/, '')
+    origin = parsedApi.origin
+  }
+
+  const imageRef = parseImageRef(opts.image)
+  const poolEnv = {
+    ...opts.runtimeEnv,
+    STACK_PROD: '1',
+    STACK_HOST: '0.0.0.0',
+    RIVET_ENDPOINT: endpoint,
+  }
+  const putPool = await rivetCloudFetch(
+    opts.cloudToken,
+    opts.project,
+    opts.org,
+    'PUT',
+    `/namespaces/${encodeURIComponent(nsName)}/managed-pools/default`,
+    {
+      displayName: 'Default',
+      image: imageRef,
+      environment: poolEnv,
+      resources: {
+        memory: process.env.RIVET_POOL_MEMORY ?? '512Mi',
+        minScale: Number(process.env.STACK_MIN_RUNNERS ?? 0),
+        maxScale: Number(process.env.STACK_MAX_RUNNERS ?? 1),
+      },
+    },
+  )
+  if (!putPool.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('rivet_pool_failed', `failed to upsert Rivet Cloud managed pool (HTTP ${putPool.status}): ${putPool.message}`),
+    }
+  }
+
+  const timeoutMs = Number(process.env.STACK_DEPLOY_TIMEOUT_MS ?? 180_000)
+  const pollMs = Number(process.env.STACK_DEPLOY_POLL_MS ?? 2_000)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const poolRes = await rivetCloudFetch<{ managedPool?: { status?: string; error?: unknown }; status?: string; error?: unknown }>(
+      opts.cloudToken,
+      opts.project,
+      opts.org,
+      'GET',
+      `/namespaces/${encodeURIComponent(nsName)}/managed-pools/default`,
+    )
+    if (poolRes.ok) {
+      const pool = poolRes.data.managedPool ?? poolRes.data
+      const status = (pool.status ?? '').toLowerCase()
+      if (status === 'ready' || status === 'running' || status === 'active' || status === 'deployed') {
+        return { ok: true, endpoint, namespace: engineNamespace, origin, token: runnerToken }
+      }
+      if (status === 'failed' || status === 'error') {
+        return {
+          ok: false,
+          diagnostic: makeDiag('rivet_pool_failed', `Rivet Cloud managed pool failed: ${JSON.stringify(pool.error ?? status)}`),
+        }
+      }
+    }
+    await Bun.sleep(pollMs)
+  }
+  return {
+    ok: false,
+    diagnostic: makeDiag('rivet_pool_timeout', `timed out waiting for Rivet Cloud managed pool in namespace ${nsName}`),
+  }
+}
+
+async function registerRivetRunner(opts: {
+  origin: string
+  namespace: string
+  token: string
+  serverless: Record<string, unknown>
+}): Promise<{ ok: true } | { ok: false; diagnostic: Diagnostic }> {
+  const headers = { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' }
+  let dcRes: Response
+  try {
+    dcRes = await fetch(`${opts.origin}/datacenters?namespace=${encodeURIComponent(opts.namespace)}`, { headers })
+  } catch (err) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('rivet_connect_failed', `failed to reach Rivet endpoint ${opts.origin}: ${err instanceof Error ? err.message : String(err)}`),
+    }
+  }
+  if (!dcRes.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('rivet_connect_failed', `failed to reach Rivet endpoint ${opts.origin}: HTTP ${dcRes.status}`),
+    }
+  }
+  const listed = (await dcRes.json()) as { datacenters?: { name: string }[] }
+  const dcNames = listed.datacenters?.map((dc) => dc.name) ?? ['default']
+  const putRes = await fetch(`${opts.origin}/runner-configs/default?namespace=${encodeURIComponent(opts.namespace)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ datacenters: Object.fromEntries(dcNames.map((dc) => [dc, { serverless: opts.serverless }])) }),
+  })
+  if (!putRes.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('runner_registration_failed', `runner registration failed: HTTP ${putRes.status} ${await putRes.text()}`),
+    }
+  }
+  return { ok: true }
+}
+
+export async function runSmokeCheck(opts: {
+  runnerUrl: string
+  authToken?: string
+  users?: ConfiguredUser[]
+  hasSessionAuth?: boolean
+  manifest?: Manifest
+  timeoutMs?: number
+}): Promise<{ ok: true; smoke: SmokeResult } | { ok: false; diagnostic: Diagnostic }> {
+  const started = Date.now()
+  const baseUrl = opts.runnerUrl.replace(/\/$/, '')
+  const timeoutMs = opts.timeoutMs ?? Number(process.env.STACK_SMOKE_TIMEOUT_MS ?? 30_000)
+  const deadline = started + timeoutMs
+
+  let healthOk = false
+  let lastHealthErr = 'no response'
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${baseUrl}/health`)
+      if (res.ok) {
+        healthOk = true
+        break
+      }
+      lastHealthErr = `HTTP ${res.status}`
+    } catch (err) {
+      lastHealthErr = err instanceof Error ? err.message : String(err)
+    }
+    await Bun.sleep(500)
+  }
+  if (!healthOk) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('smoke_health_failed', `live health check failed for ${baseUrl}/health: ${lastHealthErr}`),
+    }
+  }
+
+  let assetsOk = false
+  try {
+    const [pageRes, wasmRes] = await Promise.all([fetch(`${baseUrl}/`), fetch(`${baseUrl}/client.wasm`)])
+    const pageType = pageRes.headers.get('content-type') ?? ''
+    const wasmType = wasmRes.headers.get('content-type') ?? ''
+    assetsOk = pageRes.ok && pageType.includes('text/html') && wasmRes.ok && wasmType.includes('application/wasm')
+    if (!assetsOk) {
+      return {
+        ok: false,
+        diagnostic: makeDiag(
+          'smoke_assets_failed',
+          `live asset check failed (/ status=${pageRes.status} type=${pageType}, /client.wasm status=${wasmRes.status} type=${wasmType})`,
+        ),
+      }
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('smoke_assets_failed', `live asset check failed: ${err instanceof Error ? err.message : String(err)}`),
+    }
+  }
+
+  let wsToken = opts.authToken ?? ''
+  if (!wsToken && opts.hasSessionAuth && opts.users && opts.users.length > 0) {
+    const firstUser = opts.users[0]
+    try {
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: firstUser.username, password: firstUser.password }),
+      })
+      if (!loginRes.ok) {
+        return {
+          ok: false,
+          diagnostic: makeDiag('smoke_auth_failed', `smoke login failed on ${baseUrl}/api/auth/login: HTTP ${loginRes.status}`),
+        }
+      }
+      const loginBody = (await loginRes.json()) as { token?: string }
+      wsToken = loginBody.token ?? ''
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('smoke_auth_failed', `smoke login failed: ${err instanceof Error ? err.message : String(err)}`),
+      }
+    }
+  }
+
+  const wsBase = baseUrl.replace(/^http:\/\//, 'ws://').replace(/^https:\/\//, 'wss://')
+  const wsUrl = `${wsBase}/api/sync${wsToken ? `?token=${encodeURIComponent(wsToken)}` : ''}`
+
+  let smokeSub: { id: string; actor: string; key: string; query: string; args: string } | null = null
+  const firstActor = opts.manifest?.actors[0]
+  const firstQueries = firstActor ? opts.manifest?.queries?.[firstActor] ?? [] : []
+  if (firstActor && firstQueries.length > 0) {
+    const qName = firstQueries.includes('count') ? 'count' : firstQueries.includes('total') ? 'total' : firstQueries[0]
+    const smokeKey = `__deploy_smoke_${Date.now()}`
+    smokeSub = { id: `${firstActor}/${smokeKey}/${qName}/`, actor: firstActor, key: smokeKey, query: qName, args: '' }
+  }
+
+  const remainingMs = Math.max(5_000, deadline - Date.now())
+  const syncResult = await new Promise<{ ok: true } | { ok: false; reason: string }>((resolvePromise) => {
+    let settled = false
+    const finish = (result: { ok: true } | { ok: false; reason: string }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        ws.close()
+      } catch {}
+      resolvePromise(result)
+    }
+    const timer = setTimeout(() => finish({ ok: false, reason: 'timed out waiting for /api/sync transition' }), remainingMs)
+    const ws = new WebSocket(wsUrl)
+    ws.onopen = () => {
+      if (!smokeSub) {
+        finish({ ok: true })
+        return
+      }
+      ws.send(JSON.stringify({ op: 'modify', add: [smokeSub], remove: [] }))
+    }
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          op?: string
+          updates?: Array<{ id?: string; data?: string; error?: string }>
+        }
+        if (msg.op === 'transition' && Array.isArray(msg.updates) && msg.updates.length > 0) {
+          const matched = smokeSub ? msg.updates.find((u) => u.id === smokeSub.id) : msg.updates[0]
+          if (matched) {
+            if (matched.error && matched.error !== 'invalid_query_args') {
+              finish({ ok: false, reason: `query returned error: ${matched.error}` })
+            } else {
+              finish({ ok: true })
+            }
+          }
+        }
+      } catch {}
+    }
+    ws.onerror = () => finish({ ok: false, reason: 'websocket connection error' })
+    ws.onclose = (ev) => {
+      if (!settled) finish({ ok: false, reason: `websocket closed before transition (code=${ev.code})` })
+    }
+  })
+
+  if (!syncResult.ok) {
+    return {
+      ok: false,
+      diagnostic: makeDiag('smoke_sync_failed', `live /api/sync check failed for ${baseUrl}/api/sync: ${syncResult.reason}`),
+    }
+  }
+
+  return {
+    ok: true,
+    smoke: {
+      url: baseUrl,
+      healthOk,
+      assetsOk,
+      syncOk: true,
+      latencyMs: Date.now() - started,
+    },
+  }
+}
+
+function emitResult(result: DeployResult, jsonMode: boolean) {
+  if (jsonMode) {
+    console.log(JSON.stringify(result))
+    return
+  }
+  if (!result.ok) {
+    for (const d of result.diagnostics) {
+      console.error(`[${d.source}:${d.code}] ${d.message}`)
+    }
+    return
+  }
+  const parts = [
+    `${result.dryRun ? 'dry-run deploy ready' : 'deployed'} (target=${result.target}, endpoint=${result.endpoint ?? 'auto'}, namespace=${result.namespace ?? 'auto'})`,
+  ]
+  if (result.runnerUrl) parts.push(`url:       ${result.runnerUrl}`)
+  if (result.image) parts.push(`image:     ${result.image}`)
+  if (result.smoke) {
+    parts.push(`smoke:     health=${result.smoke.healthOk} assets=${result.smoke.assetsOk} sync=${result.smoke.syncOk} (${result.smoke.latencyMs}ms)`)
+  }
+  if (result.artifacts) parts.push(`artifacts: ${result.artifacts.join(', ')}`)
+  console.log(parts.join('\n'))
+}
+
+export async function runDeployPipeline(args: string[], jsonMode: boolean, deps: DeployDeps): Promise<DeployResult> {
+  const dryRun = args.includes('--dry-run')
+  const allowLocal = args.includes('--allow-local')
+  const allowAnonymous = args.includes('--allow-anonymous')
+  const noPush = args.includes('--no-push')
+  const noBuildImage = args.includes('--no-build-image')
+  const skipSmoke = args.includes('--skip-smoke')
+  const image = flagValue(args, '--image') ?? process.env.STACK_IMAGE ?? ''
+  const diagnostics: Diagnostic[] = []
+
+  const targetRes = resolveDeployTarget(args)
+  if (!targetRes.target) {
+    const result: DeployResult = { ok: false, stage: 'deploy', dryRun, diagnostics: [targetRes.error!] }
+    emitResult(result, jsonMode)
+    return result
+  }
+  const target = targetRes.target
+
+  const checked = await deps.runBloodCheck(false, jsonMode)
+  if (!checked.ok) {
+    diagnostics.push(...checked.diagnostics)
+  }
+
+  const built = await deps.buildWasm(false, false, jsonMode)
+  if (!built.ok) {
+    diagnostics.push(...built.diagnostics)
+  }
+
+  diagnostics.push(...deps.verifyEnvSeparation(true))
+
+  const rawEndpoint = process.env.RIVET_ENDPOINT ?? ''
+  const hasRivetCloudProvision = target === 'rivet-managed' && Boolean(process.env.RIVET_CLOUD_TOKEN && process.env.RIVET_CLOUD_PROJECT)
+  let parsedEndpoint: URL | null = null
+  if (!rawEndpoint) {
+    if (!hasRivetCloudProvision) {
+      diagnostics.push(
+        makeDiag('missing_rivet_endpoint', 'RIVET_ENDPOINT must be set for deploy (e.g. https://<namespace>:<token>@api.rivet.dev)'),
+      )
+    }
+  } else {
+    try {
+      parsedEndpoint = new URL(rawEndpoint)
+      const isLocal = parsedEndpoint.hostname === '127.0.0.1' || parsedEndpoint.hostname === 'localhost'
+      if (isLocal && !allowLocal) {
+        diagnostics.push(makeDiag('local_rivet_endpoint', 'RIVET_ENDPOINT points to localhost; pass --allow-local to override'))
+      }
+      if (decodeURIComponent(parsedEndpoint.password) === 'admin' && !allowLocal) {
+        diagnostics.push(
+          makeDiag('default_rivet_token', 'RIVET_ENDPOINT uses the default dev token; configure a production Rivet Cloud token'),
+        )
+      }
+    } catch {
+      diagnostics.push(makeDiag('invalid_rivet_endpoint', 'RIVET_ENDPOINT is not a valid URL'))
+    }
+  }
+
+  let runnerUrl = process.env.STACK_RUNNER_URL ?? ''
+  const runnerUrlOptional = target === 'railway' || target === 'rivet-managed'
+  if (!runnerUrl) {
+    if (!runnerUrlOptional) {
+      diagnostics.push(
+        makeDiag('missing_runner_url', 'STACK_RUNNER_URL must be set to the public URL of your host (e.g. https://app.example.com)'),
+      )
+    }
+  } else if (!runnerUrl.startsWith('https://') && !allowLocal) {
+    diagnostics.push(
+      makeDiag('insecure_runner_url', 'STACK_RUNNER_URL must use https:// in production (pass --allow-local to override)'),
+    )
+  }
+
+  if (target === 'docker' && !image) {
+    diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target docker'))
+  }
+
+  if (target === 'railway') {
+    if (!process.env.RAILWAY_API_TOKEN) {
+      diagnostics.push(makeDiag('missing_railway_token', 'RAILWAY_API_TOKEN is required for --target railway'))
+    }
+    if (!process.env.RAILWAY_PROJECT_ID) {
+      diagnostics.push(makeDiag('missing_railway_project', 'RAILWAY_PROJECT_ID is required for --target railway'))
+    }
+    if (!image && !process.env.RAILWAY_REPO && !process.env.RAILWAY_SERVICE_ID) {
+      diagnostics.push(
+        makeDiag('missing_railway_source', 'set STACK_IMAGE/--image, RAILWAY_REPO, or an existing RAILWAY_SERVICE_ID for --target railway'),
+      )
+    }
+  }
+
+  if (target === 'rivet-managed') {
+    if (!process.env.RIVET_CLOUD_TOKEN) {
+      diagnostics.push(makeDiag('missing_rivet_cloud_token', 'RIVET_CLOUD_TOKEN is required for --target rivet-managed'))
+    }
+    if (!process.env.RIVET_CLOUD_PROJECT) {
+      diagnostics.push(makeDiag('missing_rivet_cloud_project', 'RIVET_CLOUD_PROJECT is required for --target rivet-managed'))
+    }
+    if (!image) {
+      diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target rivet-managed'))
+    }
+  }
+
+  const deploySecrets = loadDeploySecrets()
+  const effectiveEnv = (key: string) => process.env[key] || deploySecrets[key] || ''
+  const effectiveToken = effectiveEnv('STACK_AUTH_TOKEN')
+  const effectiveSecret = effectiveEnv('STACK_AUTH_SECRET')
+  const effectiveUsersRaw = effectiveEnv('STACK_USERS')
+  const configuredUsers = parseUsers(effectiveUsersRaw)
+  const hasSessionAuth = Boolean(effectiveSecret) && configuredUsers.length > 0
+  const hasAuth = Boolean(effectiveToken) || hasSessionAuth
+  if (!hasAuth && !allowAnonymous) {
+    diagnostics.push(
+      makeDiag(
+        'missing_auth_config',
+        'configure STACK_AUTH_TOKEN or both STACK_AUTH_SECRET and non-empty STACK_USERS (via env or secret store) before deploying, or pass --allow-anonymous',
+      ),
+    )
+  }
+
+  if (diagnostics.length > 0) {
+    const result: DeployResult = { ok: false, stage: 'deploy', dryRun, target, diagnostics }
+    emitResult(result, jsonMode)
+    return result
+  }
+
+  const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as Manifest
+  let namespace = parsedEndpoint ? decodeURIComponent(parsedEndpoint.username) || 'default' : process.env.RIVET_CLOUD_NAMESPACE ?? 'blood-stack'
+  let token = parsedEndpoint ? decodeURIComponent(parsedEndpoint.password) : ''
+  let origin = parsedEndpoint ? parsedEndpoint.origin : process.env.RIVET_ACTOR_API_URL ?? 'https://api.rivet.dev'
+  const maxConcurrent = Number(process.env.STACK_MAX_CONCURRENT_ACTORS ?? 100)
+  const minRunners = Number(process.env.STACK_MIN_RUNNERS ?? 1)
+  const maxRunners = Number(process.env.STACK_MAX_RUNNERS ?? 10)
+  const runnerHeaders = process.env.STACK_RUNNER_HEADERS
+    ? (JSON.parse(process.env.STACK_RUNNER_HEADERS) as Record<string, string>)
+    : {}
+
+  const makeServerless = (url: string) => ({
+    url: url ? `${url.replace(/\/$/, '')}/api/rivet` : '',
+    headers: runnerHeaders,
+    request_lifespan: 900,
+    drain_grace_period: 60,
+    max_concurrent_actors: maxConcurrent,
+    slots_per_runner: maxConcurrent,
+    min_runners: minRunners,
+    max_runners: maxRunners,
+    runners_margin: 0,
+  })
+
+  const deployDir = join(root, 'gen/deploy')
+  mkdirSync(deployDir, { recursive: true })
+  const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/server.wasm'))).digest('hex')
+  const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/client.wasm'))).digest('hex')
+
+  const writeArtifacts = () => {
+    const serverless = makeServerless(runnerUrl)
+    const runnerConfig = {
+      namespace,
+      endpoint: origin,
+      actors: manifest.actors,
+      serverless,
+    }
+    writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
+    writeFileSync(join(deployDir, 'Dockerfile'), generateDockerfile())
+    const deployManifest = {
+      target,
+      ...(image ? { image } : {}),
+      endpoint: origin,
+      namespace,
+      runnerUrl: serverless.url,
+      actors: manifest.actors,
+      routePatterns: manifest.routePatterns,
+      migrations: manifest.migrations,
+      checksums: {
+        'gen/server.wasm': serverHash,
+        'gen/client.wasm': clientHash,
+      },
+    }
+    writeFileSync(join(deployDir, 'deploy.json'), JSON.stringify(deployManifest, null, 2))
+  }
+
+  writeArtifacts()
+  const artifacts = ['gen/deploy/rivet-runner.json', 'gen/deploy/Dockerfile', 'gen/deploy/deploy.json']
+
+  const runtimeEnv: Record<string, string> = {}
+  for (const key of manifest.envKeys ?? []) {
+    const val = effectiveEnv(key)
+    if (val) runtimeEnv[key] = val
+  }
+  if (rawEndpoint) runtimeEnv.RIVET_ENDPOINT = rawEndpoint
+  if (effectiveToken) runtimeEnv.STACK_AUTH_TOKEN = effectiveToken
+  if (effectiveSecret) runtimeEnv.STACK_AUTH_SECRET = effectiveSecret
+  if (effectiveUsersRaw) runtimeEnv.STACK_USERS = effectiveUsersRaw
+
+  let smoke: SmokeResult | undefined
+
+  if (!dryRun) {
+    const shouldBuildDocker = Boolean(image) && !noBuildImage && (target === 'docker' || target === 'railway' || target === 'rivet-managed')
+    if (shouldBuildDocker) {
+      const dockerRes = await buildAndPushDockerImage(image, { push: !noPush, quiet: jsonMode })
+      if (!dockerRes.ok) {
+        const result: DeployResult = {
+          ok: false,
+          stage: 'deploy',
+          dryRun,
+          target,
+          endpoint: origin,
+          namespace,
+          image,
+          artifacts,
+          diagnostics: [dockerRes.diagnostic!],
+        }
+        emitResult(result, jsonMode)
+        return result
+      }
+    }
+
+    if (target === 'railway') {
+      const railRes = await deployToRailway({
+        token: process.env.RAILWAY_API_TOKEN!,
+        projectId: process.env.RAILWAY_PROJECT_ID ?? '',
+        environmentId: process.env.RAILWAY_ENVIRONMENT_ID ?? '',
+        serviceId: process.env.RAILWAY_SERVICE_ID ?? '',
+        serviceName: process.env.RAILWAY_SERVICE_NAME ?? 'blood-stack',
+        image,
+        repo: process.env.RAILWAY_REPO ?? '',
+        runnerUrl,
+        runtimeEnv,
+      })
+      if (!railRes.ok) {
+        const result: DeployResult = {
+          ok: false,
+          stage: 'deploy',
+          dryRun,
+          target,
+          endpoint: origin,
+          namespace,
+          ...(image ? { image } : {}),
+          artifacts,
+          diagnostics: [railRes.diagnostic],
+        }
+        emitResult(result, jsonMode)
+        return result
+      }
+      runnerUrl = railRes.runnerUrl
+      writeArtifacts()
+    }
+
+    if (target === 'rivet-managed') {
+      const managedRes = await deployToRivetManaged({
+        cloudToken: process.env.RIVET_CLOUD_TOKEN!,
+        project: process.env.RIVET_CLOUD_PROJECT!,
+        org: process.env.RIVET_CLOUD_ORG ?? null,
+        displayName: process.env.RIVET_CLOUD_NAMESPACE ?? 'blood-stack',
+        image,
+        existingEndpoint: rawEndpoint,
+        runtimeEnv,
+      })
+      if (!managedRes.ok) {
+        const result: DeployResult = {
+          ok: false,
+          stage: 'deploy',
+          dryRun,
+          target,
+          endpoint: origin,
+          namespace,
+          image,
+          artifacts,
+          diagnostics: [managedRes.diagnostic],
+        }
+        emitResult(result, jsonMode)
+        return result
+      }
+      origin = managedRes.origin
+      namespace = managedRes.namespace
+      token = managedRes.token
+      writeArtifacts()
+    }
+
+    if (runnerUrl && token) {
+      const regRes = await registerRivetRunner({
+        origin,
+        namespace,
+        token,
+        serverless: makeServerless(runnerUrl),
+      })
+      if (!regRes.ok) {
+        const result: DeployResult = {
+          ok: false,
+          stage: 'deploy',
+          dryRun,
+          target,
+          endpoint: origin,
+          namespace,
+          runnerUrl,
+          ...(image ? { image } : {}),
+          artifacts,
+          diagnostics: [regRes.diagnostic],
+        }
+        emitResult(result, jsonMode)
+        return result
+      }
+    }
+
+    const smokeUrl = process.env.STACK_SMOKE_URL || runnerUrl
+    if (smokeUrl && !skipSmoke) {
+      const smokeRes = await runSmokeCheck({
+        runnerUrl: smokeUrl,
+        authToken: effectiveToken,
+        users: configuredUsers,
+        hasSessionAuth,
+        manifest,
+      })
+      if (!smokeRes.ok) {
+        const result: DeployResult = {
+          ok: false,
+          stage: 'deploy',
+          dryRun,
+          target,
+          endpoint: origin,
+          namespace,
+          runnerUrl,
+          ...(image ? { image } : {}),
+          artifacts,
+          diagnostics: [smokeRes.diagnostic],
+        }
+        emitResult(result, jsonMode)
+        return result
+      }
+      smoke = smokeRes.smoke
+    }
+  }
+
+  const result: DeployResult = {
+    ok: true,
+    stage: 'deploy',
+    dryRun,
+    target,
+    endpoint: origin,
+    namespace,
+    ...(runnerUrl ? { runnerUrl } : {}),
+    ...(image ? { image } : {}),
+    artifacts,
+    ...(smoke ? { smoke } : {}),
+    diagnostics: [],
+  }
+  emitResult(result, jsonMode)
+  return result
+}
