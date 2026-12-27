@@ -513,6 +513,7 @@ async function deployToRivetManaged(opts: {
   displayName: string
   image: string
   existingEndpoint: string
+  runnerUrl: string
   runtimeEnv: Record<string, string>
 }): Promise<{ ok: true; endpoint: string; namespace: string; origin: string; token: string } | { ok: false; diagnostic: Diagnostic }> {
   const actorApi = process.env.RIVET_ACTOR_API_URL ?? 'https://api.rivet.dev'
@@ -561,6 +562,16 @@ async function deployToRivetManaged(opts: {
   let origin = actorApi
   if (endpoint) {
     const parsed = new URL(endpoint)
+    const endpointNamespace = decodeURIComponent(parsed.username)
+    if (endpointNamespace && endpointNamespace !== engineNamespace && endpointNamespace !== nsName) {
+      return {
+        ok: false,
+        diagnostic: makeDiag(
+          'rivet_namespace_mismatch',
+          `RIVET_ENDPOINT namespace "${endpointNamespace}" does not match managed pool namespace "${engineNamespace}"`,
+        ),
+      }
+    }
     origin = parsed.origin
     runnerToken = decodeURIComponent(parsed.password)
   } else {
@@ -595,6 +606,7 @@ async function deployToRivetManaged(opts: {
     STACK_PROD: '1',
     STACK_HOST: '0.0.0.0',
     RIVET_ENDPOINT: endpoint,
+    ...(opts.runnerUrl ? { STACK_RUNNER_URL: opts.runnerUrl } : {}),
   }
   const putPool = await rivetCloudFetch(
     opts.cloudToken,
@@ -1140,6 +1152,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
         displayName: process.env.RIVET_CLOUD_NAMESPACE ?? 'blood-stack',
         image,
         existingEndpoint: rawEndpoint,
+        runnerUrl,
         runtimeEnv,
       })
       if (!managedRes.ok) {
