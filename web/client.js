@@ -89,15 +89,18 @@ async function connectRoute(path) {
   ws.onclose = () => {
     if (socket !== ws) return
     status.textContent = 'reconnecting...'
-    setTimeout(async () => {
+    const retry = async () => {
       if (socket !== ws) return
       try {
-        render = await loadWasm(await (await fetch(`/client.wasm?t=${Date.now()}`)).arrayBuffer(), 'stack_client')
+        const res = await fetch(`/client.wasm?t=${Date.now()}`)
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        render = await loadWasm(await res.arrayBuffer(), 'stack_client')
         await connectRoute(currentPath)
       } catch {
-        status.textContent = 'disconnected'
+        if (socket === ws) setTimeout(retry, 800)
       }
-    }, 800)
+    }
+    setTimeout(retry, 800)
   }
   socket = ws
 }

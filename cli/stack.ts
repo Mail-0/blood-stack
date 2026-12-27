@@ -274,36 +274,54 @@ export async function sh(cmd: string[], env = bloodEnv()) {
   if ((await child.exited) !== 0) throw new Error(`failed: ${cmd.join(' ')}`)
 }
 
-async function buildWasm(jsonMode = false): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
-  for (const side of ['server', 'client']) {
-    const proc = Bun.spawn(
-      ['blood', 'build', `gen.${side}`, '--target', 'wasm32', '--emit', 'cdylib', '-o', `gen/${side}.wasm`, ...(jsonMode ? ['--json'] : [])],
-      { cwd: root, env: bloodEnv(), stdout: 'pipe', stderr: 'pipe' },
-    )
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
-    if (code !== 0) {
-      const diagnostics = normalizeBloodDiagnostics(stdout, stderr)
-      if (jsonMode) {
-        console.log(JSON.stringify({ ok: false, stage: `build:${side}`, diagnostics }))
-      } else {
-        if (stderr) process.stderr.write(stderr)
-        if (stdout) process.stdout.write(stdout)
-      }
-      return { ok: false, diagnostics }
-    }
-    if (!jsonMode) {
-      if (stdout) process.stdout.write(stdout)
+async function runBloodBuildTarget(
+  stage: string,
+  args: string[],
+  jsonMode = false,
+): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+  const proc = Bun.spawn(
+    ['blood', 'build', ...args, ...(jsonMode ? ['--json'] : [])],
+    { cwd: root, env: bloodEnv(), stdout: 'pipe', stderr: 'pipe' },
+  )
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  if (code !== 0) {
+    const diagnostics = normalizeBloodDiagnostics(stdout, stderr)
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: false, stage, diagnostics }))
+    } else {
       if (stderr) process.stderr.write(stderr)
+      if (stdout) process.stdout.write(stdout)
     }
+    return { ok: false, diagnostics }
   }
-  if (jsonMode) {
+  if (!jsonMode) {
+    if (stdout) process.stdout.write(stdout)
+    if (stderr) process.stderr.write(stderr)
+  }
+  return { ok: true, diagnostics: [] }
+}
+
+async function buildWasm(jsonMode = false, emitSuccess = true): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+  for (const side of ['server', 'client']) {
+    const result = await runBloodBuildTarget(
+      `build:${side}`,
+      [`gen.${side}`, '--target', 'wasm32', '--emit', 'cdylib', '-o', `gen/${side}.wasm`],
+      jsonMode,
+    )
+    if (!result.ok) return result
+  }
+  if (jsonMode && emitSuccess) {
     console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
   }
   return { ok: true, diagnostics: [] }
+}
+
+async function buildNative(jsonMode = false): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+  return runBloodBuildTarget('build:native', ['gen.native.main', '-o', 'gen/native'], jsonMode)
 }
 
 export async function startEngine(name: string, port: number) {
@@ -339,6 +357,7 @@ export type Ports = { engine: number; runner: number; gateway: number }
 export async function startHost(ports: Ports, extra: Record<string, string> = {}) {
   const url = `http://127.0.0.1:${ports.gateway}`
   if (await fetch(`${url}/health`).then(() => true, () => false)) throw new Error(`port ${ports.gateway} is already in use`)
+  const jsonHost = extra.STACK_JSON === '1' || process.env.STACK_JSON === '1'
   const child = Bun.spawn(['bun', join(root, 'host/host.ts')], {
     cwd: root,
     env: {
@@ -348,7 +367,7 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
       STACK_RUNNER_PORT: String(ports.runner),
       RIVET_ENDPOINT: `http://default:admin@127.0.0.1:${ports.engine}`,
     },
-    stdio: ['ignore', 'inherit', 'inherit'],
+    stdio: ['ignore', jsonHost ? 'ignore' : 'inherit', 'inherit'],
   })
   for (let i = 0; i < 120; i++) {
     if (child.exitCode !== null) throw new Error('host exited during startup')
@@ -364,8 +383,11 @@ async function runDev(jsonMode: boolean) {
   const initial = await buildWasm(jsonMode)
   if (!initial.ok) throw new Error('initial wasm build failed')
   await startEngine('blood-stack-dev', ports.engine)
-  let current = await startHost(ports, { STACK_DEV: '1' })
-  if (!jsonMode) {
+  const hostExtra: Record<string, string> = jsonMode ? { STACK_DEV: '1', STACK_JSON: '1' } : { STACK_DEV: '1' }
+  let current = await startHost(ports, hostExtra)
+  if (jsonMode) {
+    console.log(JSON.stringify({ ok: true, stage: 'ready', url: current.url }))
+  } else {
     console.log(`web:    ${current.url}\nnative: bun run build && STACK_URL=${current.url} ./gen/native\nwatching app/, stack/, host/, web/ for changes...`)
   }
   let rebuilding = false
@@ -388,7 +410,7 @@ async function runDev(jsonMode: boolean) {
       }
       current.child.kill()
       await current.child.exited
-      current = await startHost(ports, { STACK_DEV: '1' })
+      current = await startHost(ports, hostExtra)
       if (jsonMode) {
         console.log(JSON.stringify({ ok: true, stage: 'reload', url: current.url }))
       } else {
@@ -454,9 +476,13 @@ async function main(args: string[]) {
     const result = await runBloodCheck(jsonMode)
     if (!result.ok) process.exit(1)
   } else if (command === 'build') {
-    const built = await buildWasm(jsonMode)
+    const built = await buildWasm(jsonMode, false)
     if (!built.ok) process.exit(1)
-    await sh(['blood', 'build', 'gen.native.main', '-o', 'gen/native'])
+    const nativeBuilt = await buildNative(jsonMode)
+    if (!nativeBuilt.ok) process.exit(1)
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
+    }
   } else if (command === 'dev') {
     await runDev(jsonMode)
   } else if (command === 'test') {
