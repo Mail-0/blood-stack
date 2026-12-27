@@ -23,7 +23,30 @@ pub enum RouteExit {
     Failed
 }
 
-pub fn state_url(base: str, actor: str, key: str) -> str { "$base/api/actors/$actor/$key" }
+priv fn encode_segment(raw: str) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let out: Vec<u8> = []
+    for byte in std.bytes.of_str(raw) {
+        let ok = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+            || byte == 45
+            || byte == 46
+            || byte == 95
+            || byte == 126
+        if ok {
+            out.push(byte)
+        } else {
+            out.push(37)
+            out.push(hex[(byte / 16).to_u64()])
+            out.push(hex[(byte % 16).to_u64()])
+        }
+    }
+    let encoded: Option<str> = try { std.text.from_utf8(out)? }
+    encoded ?? raw.clone()
+}
+
+pub fn state_url(base: str, actor: str, key: str) -> str { "$base/api/actors/$actor/${encode_segment(key)}" }
 
 pub fn call_actor_raw<S: std.Json>(url: str, token: str, action_json: str) -> Option<S> needs { http.Client } {
     let fetched: Option<S> = try {
