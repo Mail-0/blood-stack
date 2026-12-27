@@ -169,12 +169,13 @@ priv enum PollOutcome {
 }
 
 priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let update: Option<Option<http.WsEvent>> = try { session.live.next_event(std.sys.Clock.now() + 1_000_000)? }
+    let update: Result<Option<http.WsEvent>, http.WsConnError> = try { session.live.next_event(std.sys.Clock.now() + 1_000_000)? }
     match update {
-        .None => .Closed
-        .Some(.None) => .Idle
-        .Some(.Some(.Closed(_))) => .Closed
-        .Some(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }
+        .Ok(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }
+        .Ok(.Some(.Closed(_))) => .Closed
+        .Ok(.None) => .Closed
+        .Err(.Transport(.Timeout {})) => .Idle
+        .Err(_) => .Closed
         _ => .Idle
     }
 }
