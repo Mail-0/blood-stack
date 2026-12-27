@@ -128,6 +128,11 @@ function verifySession(credential: string): SessionClaims | null {
     if (!parsed.sid || !parsed.sub || !parsed.user || !Array.isArray(parsed.roles)) return null
     if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null
     if (revokedSessions.has(parsed.sid)) return null
+    if (configuredUsers.length > 0) {
+      const current = configuredUsers.find((u) => u.id === parsed.sub && u.username === parsed.user)
+      if (!current) return null
+      return { user: current.username, user_id: current.id, roles: [...current.roles], session_id: parsed.sid }
+    }
     return { user: parsed.user, user_id: parsed.sub, roles: parsed.roles, session_id: parsed.sid }
   } catch {
     return null
