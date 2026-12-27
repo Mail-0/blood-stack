@@ -168,7 +168,7 @@ pub fn stack_server(input: [u8], mut out: [u8]) -> u32 {
 
 priv fn run_route(
     mut native: bloodui.NativeApp, window: bloodui.WindowId, mut session: stack.SyncSession, cfg: stack.NativeConfig, path: str,
-) -> stack.RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+) -> stack.RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc } {
     match path {
 ${routeEntries
   .map(

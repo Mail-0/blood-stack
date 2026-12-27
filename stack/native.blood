@@ -94,12 +94,24 @@ pub struct SyncSession {
 }
 
 pub fn open_sync(cfg: NativeConfig) -> Option<SyncSession> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${cfg.token}"
+    let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(cfg.token)}"
     let opened: Option<SyncSession> = try {
         let live = http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
         SyncSession { live, cache: [], active: [] }
     }
     opened
+}
+
+priv fn reconnect_sync(mut session: SyncSession, cfg: NativeConfig) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(cfg.token)}"
+    let reopened: Option<http.WsConn> = try {
+        http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+    }
+    let .Some(live) = move reopened else { return false }
+    session.live.abort()
+    session.live = move live
+    session.active.clear()
+    true
 }
 
 pub fn close_sync(move session: SyncSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -150,12 +162,21 @@ priv fn apply_transition(mut session: SyncSession, text: str) -> bool {
     changed
 }
 
-priv fn poll_sync(mut session: SyncSession) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv enum PollOutcome {
+    Idle
+    Updated
+    Closed
+}
+
+priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let update: Option<Option<http.WsEvent>> = try { session.live.next_event(std.sys.Clock.now() + 1_000_000)? }
-    if update is .Some(.Some(.Message(.Text(text)))) {
-        return apply_transition(mut session, text)
+    match update {
+        .None => .Closed
+        .Some(.None) => .Idle
+        .Some(.Some(.Closed(_))) => .Closed
+        .Some(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }
+        _ => .Idle
     }
-    false
 }
 
 priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>) {
@@ -251,13 +272,15 @@ pub fn run_native_route(
     cfg: NativeConfig,
     view: fn(mut ViewContext) -> bloodui.Div,
     keymap: fn(str, str) -> Option<MutationCall>,
-) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc } {
     let ready: Option<()> = try {
         native.app.set_global(RouteKey { key: cfg.key.clone() })?
         native.app.set_global(Outbox { mutations: [], navigate: .None })?
     }
     if ready is .None { return .Failed }
     let dirty = true
+    let disconnected = false
+    let next_retry: u64 = 0
     loop {
         let input = pump(mut native, window, cfg.key, keymap)
         if !input.open { return .Closed }
@@ -266,14 +289,36 @@ pub fn run_native_route(
         for call in input.mutations {
             let _ = post_mutation(cfg.base, cfg.token, call)
         }
-        if poll_sync(mut session) {
-            dirty = true
+        if disconnected {
+            let now = std.sys.Clock.now()
+            if now >= next_retry {
+                if reconnect_sync(mut session, cfg) {
+                    disconnected = false
+                    dirty = true
+                } else {
+                    next_retry = now + 500_000_000
+                }
+            }
+        } else {
+            match poll_sync(mut session) {
+                .Updated => { dirty = true }
+                .Closed => {
+                    disconnected = true
+                    session.active.clear()
+                    next_retry = std.sys.Clock.now() + 250_000_000
+                }
+                .Idle => ()
+            }
         }
         if dirty {
             let .Some(wanted) = present(mut native, window, cfg.key, session.cache, view) else {
                 return .Failed
             }
-            if !sync_subscriptions(mut session, wanted) { return .Failed }
+            if !disconnected && !sync_subscriptions(mut session, wanted) {
+                disconnected = true
+                session.active.clear()
+                next_retry = std.sys.Clock.now() + 250_000_000
+            }
             dirty = false
         }
     }
