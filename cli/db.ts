@@ -1092,8 +1092,8 @@ export function checkProjectSql(root: string): DbDiagnostic[] {
   const { schema, diagnostics } = loadSchemaFile(root)
   if (!schema || diagnostics.length > 0) return diagnostics
 
-  const driftDiags: DbDiagnostic[] = []
   const diff = diffSchemaMigrations(schema, join(root, 'app/db/migrations'))
+  const driftDiags: DbDiagnostic[] = diff.diagnostics.filter((d) => d.severity === 'error')
   if (diff.statements.length > 0) {
     driftDiags.push({
       source: 'db',

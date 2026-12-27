@@ -1155,15 +1155,19 @@ async function main(args: string[]) {
     } else if (sub === 'generate') {
       const slug = args.filter((a) => !a.startsWith('-'))[2] ?? 'schema_update'
       const result = generateMigrationFile(loaded.schema, migrationsDir, slug)
+      const hasErrors = result.diagnostics.some((d) => d.severity === 'error')
       if (result.created) generate()
       if (jsonMode) {
-        console.log(JSON.stringify({ ok: true, stage: 'db:generate', ...result }))
+        console.log(JSON.stringify({ ok: !hasErrors, stage: 'db:generate', ...result }))
+      } else if (hasErrors) {
+        for (const d of result.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
       } else if (result.created) {
         console.log(`generated app/db/migrations/${result.file}`)
       } else {
         console.log('schema and migrations are already in sync')
         for (const d of result.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
       }
+      if (hasErrors) process.exit(1)
     } else {
       console.error('usage: stack db <diff|generate [name]> [--json]')
       process.exit(2)
