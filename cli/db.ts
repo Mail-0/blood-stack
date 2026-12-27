@@ -971,8 +971,20 @@ export function checkProjectSql(root: string): DbDiagnostic[] {
   const { schema, diagnostics } = loadSchemaFile(root)
   if (!schema || diagnostics.length > 0) return diagnostics
 
+  const driftDiags: DbDiagnostic[] = []
+  const diff = diffSchemaMigrations(schema, join(root, 'app/db/migrations'))
+  if (diff.statements.length > 0) {
+    driftDiags.push({
+      source: 'db',
+      severity: 'error',
+      code: 'schema_migration_drift',
+      message: `app/db/schema.blood has ${diff.statements.length} unmigrated change(s) missing from app/db/migrations; run \`bun run db:generate\``,
+      file: 'app/db/schema.blood',
+    })
+  }
+
   const actorsDir = join(root, 'app/actors')
-  if (!existsSync(actorsDir)) return []
+  if (!existsSync(actorsDir)) return driftDiags
   const actorFiles = readdirSync(actorsDir)
     .filter((f) => f.endsWith('.blood') && !f.endsWith('_tests.blood'))
     .sort()
@@ -982,5 +994,5 @@ export function checkProjectSql(root: string): DbDiagnostic[] {
       src: readFileSync(join(actorsDir, f), 'utf8'),
     }))
 
-  return checkActorSql(schema, actorFiles)
+  return [...driftDiags, ...checkActorSql(schema, actorFiles)]
 }
