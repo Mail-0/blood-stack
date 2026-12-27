@@ -21,16 +21,24 @@ function resizeCanvas() {
   const nextWidth = Math.max(MIN_WIDTH, Math.round(rect.width || 420))
   const nextHeight = Math.max(MIN_HEIGHT, Math.round(rect.height || 280))
   const nextDpr = window.devicePixelRatio || 1
-  const changed = nextWidth !== viewportWidth || nextHeight !== viewportHeight || nextDpr !== dpr
+  const targetWidth = Math.round(nextWidth * nextDpr)
+  const targetHeight = Math.round(nextHeight * nextDpr)
+  const changed =
+    nextWidth !== viewportWidth ||
+    nextHeight !== viewportHeight ||
+    nextDpr !== dpr ||
+    canvas.width !== targetWidth ||
+    canvas.height !== targetHeight
+  if (!changed) return false
   viewportWidth = nextWidth
   viewportHeight = nextHeight
   dpr = nextDpr
-  canvas.width = Math.round(viewportWidth * dpr)
-  canvas.height = Math.round(viewportHeight * dpr)
+  canvas.width = targetWidth
+  canvas.height = targetHeight
   canvas.style.width = `${viewportWidth}px`
   canvas.style.height = `${viewportHeight}px`
   context.setTransform(dpr, 0, 0, dpr, 0, 0)
-  return changed
+  return true
 }
 
 resizeCanvas()
@@ -110,7 +118,17 @@ function syncA11yTree(quads, texts) {
       frag.appendChild(node)
     }
   }
+  const active = document.activeElement
+  const prevButtons = active && a11yTree.contains(active) ? [...a11yTree.querySelectorAll('button')] : []
+  const focusedIndex = active ? prevButtons.indexOf(active) : -1
+
   a11yTree.replaceChildren(frag)
+
+  if (focusedIndex !== -1) {
+    const nextButtons = a11yTree.querySelectorAll('button')
+    const target = nextButtons[Math.min(focusedIndex, nextButtons.length - 1)]
+    if (target) target.focus({ preventScroll: true })
+  }
 }
 
 function paint({ quads, texts }) {
