@@ -786,18 +786,66 @@ export async function runDeploy(args: string[], jsonMode: boolean): Promise<{ ok
     })
   }
 
-  const hasAuth = Boolean(
-    process.env.STACK_AUTH_SECRET ||
-      process.env.STACK_AUTH_TOKEN ||
-      process.env.STACK_SECRETS_FILE ||
-      process.env.STACK_SECRETS_DIR,
-  )
+  const deploySecrets: Record<string, string> = {}
+  const secretsDir = process.env.STACK_SECRETS_DIR
+  if (secretsDir && existsSync(secretsDir)) {
+    for (const entry of readdirSync(secretsDir)) {
+      if (!/^[A-Z0-9_]+$/.test(entry)) continue
+      const full = join(secretsDir, entry)
+      if (!statSync(full).isFile()) continue
+      deploySecrets[entry] = readFileSync(full, 'utf8').trim()
+    }
+  }
+  const secretsFile = process.env.STACK_SECRETS_FILE
+  if (secretsFile && existsSync(secretsFile)) {
+    const raw = readFileSync(secretsFile, 'utf8').trim()
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string') deploySecrets[k] = v
+        }
+      } catch {}
+    } else {
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) continue
+        const eq = trimmed.indexOf('=')
+        if (eq === -1) continue
+        const k = trimmed.slice(0, eq).trim()
+        const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '')
+        if (k) deploySecrets[k] = v
+      }
+    }
+  }
+  const effectiveToken = process.env.STACK_AUTH_TOKEN || deploySecrets.STACK_AUTH_TOKEN || ''
+  const effectiveSecret = process.env.STACK_AUTH_SECRET || deploySecrets.STACK_AUTH_SECRET || ''
+  const effectiveUsersRaw = process.env.STACK_USERS || deploySecrets.STACK_USERS || ''
+  let hasValidUsers = false
+  if (effectiveUsersRaw) {
+    try {
+      const parsedUsers = JSON.parse(effectiveUsersRaw)
+      hasValidUsers =
+        Array.isArray(parsedUsers) &&
+        parsedUsers.some(
+          (u) =>
+            u &&
+            typeof u === 'object' &&
+            typeof (u as { username?: unknown }).username === 'string' &&
+            Boolean((u as { username: string }).username) &&
+            typeof (u as { password?: unknown }).password === 'string' &&
+            Boolean((u as { password: string }).password),
+        )
+    } catch {}
+  }
+  const hasAuth = Boolean(effectiveToken) || (Boolean(effectiveSecret) && hasValidUsers)
   if (!hasAuth && !allowAnonymous) {
     diagnostics.push({
       source: 'cli',
       severity: 'error',
       code: 'missing_auth_config',
-      message: 'configure STACK_AUTH_SECRET, STACK_AUTH_TOKEN, or a secret store before deploying (or pass --allow-anonymous)',
+      message:
+        'configure STACK_AUTH_TOKEN or both STACK_AUTH_SECRET and non-empty STACK_USERS (via env or secret store) before deploying, or pass --allow-anonymous',
     })
   }
 

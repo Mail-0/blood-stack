@@ -301,10 +301,12 @@ test('deploy --dry-run validates production config and emits deployment artifact
   const prevEndpoint = process.env.RIVET_ENDPOINT
   const prevRunner = process.env.STACK_RUNNER_URL
   const prevSecret = process.env.STACK_AUTH_SECRET
+  const prevUsers = process.env.STACK_USERS
   try {
     delete process.env.RIVET_ENDPOINT
     delete process.env.STACK_RUNNER_URL
     delete process.env.STACK_AUTH_SECRET
+    delete process.env.STACK_USERS
     const invalid = await runDeploy(['--dry-run'], true)
     expect(invalid.ok).toBe(false)
     expect(invalid.diagnostics.map((d) => d.code)).toContain('missing_rivet_endpoint')
@@ -314,6 +316,11 @@ test('deploy --dry-run validates production config and emits deployment artifact
     process.env.RIVET_ENDPOINT = 'https://prod:prod-token-xyz@api.rivet.gg'
     process.env.STACK_RUNNER_URL = 'https://app.example.com'
     process.env.STACK_AUTH_SECRET = 'prod-signing-secret'
+    const secretOnly = await runDeploy(['--dry-run'], true)
+    expect(secretOnly.ok).toBe(false)
+    expect(secretOnly.diagnostics.map((d) => d.code)).toContain('missing_auth_config')
+
+    process.env.STACK_USERS = usersJson
     const valid = await runDeploy(['--dry-run'], true)
     expect(valid.ok).toBe(true)
     expect(existsSync(join(root, 'gen/deploy/rivet-runner.json'))).toBe(true)
@@ -328,6 +335,8 @@ test('deploy --dry-run validates production config and emits deployment artifact
     else process.env.STACK_RUNNER_URL = prevRunner
     if (prevSecret === undefined) delete process.env.STACK_AUTH_SECRET
     else process.env.STACK_AUTH_SECRET = prevSecret
+    if (prevUsers === undefined) delete process.env.STACK_USERS
+    else process.env.STACK_USERS = prevUsers
   }
 }, 60_000)
 
