@@ -720,8 +720,8 @@ export function diffSchemaMigrations(
         if (expectedUnique !== actualUnique) {
           diffs.push(`unique (${actualUnique} -> ${expectedUnique})`)
         }
-        const expectedDefault = col.defaultSql?.trim() ?? null
-        const actualDefault = existing.dflt_value?.trim() ?? null
+        const expectedDefault = col.defaultSql?.trim() || null
+        const actualDefault = existing.dflt_value?.trim() || null
         if (expectedDefault !== actualDefault) {
           diffs.push(`default (${actualDefault ?? 'none'} -> ${expectedDefault ?? 'none'})`)
         }

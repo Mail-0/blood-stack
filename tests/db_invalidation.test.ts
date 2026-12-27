@@ -217,4 +217,64 @@ test('row-level and key-predicate invalidation skips provably disjoint writes an
     { sql: 'INSERT INTO audit_entries (source_actor, source_key, summary, user) VALUES (?, ?, ?, ?)', params: ['counter', 'k', 's', 'u'] },
   ])
   expect(isQueryAffectedByWrites(readAll, writeOtherTable)).toBe(false)
+
+  const readAdversarialLike = extractReadAccess(
+    'SELECT id FROM counter_events WHERE action LIKE ?',
+    ['a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%b'],
+  )
+  const insertLong = extractWriteEffects([
+    { sql: 'INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)', params: ['a'.repeat(40), '1', 'u'] },
+  ])
+  const start = performance.now()
+  expect(isQueryAffectedByWrites(readAdversarialLike, insertLong)).toBe(false)
+  expect(performance.now() - start).toBeLessThan(50)
+})
+
+test('review regressions: non-literal lists, nullable SQL NULL, concatenated SQL, and unsafe ALTER TABLE', () => {
+  const computedIdx = parseSchemaSource(`namespace db
+pub fn schema() -> stack.Schema {
+    stack.Schema {
+        tables: [
+            stack.Table {
+                name: "items",
+                columns: [stack.Column { name: "id", kind: .Int, primary_key: true }],
+                indexes: custom_indexes,
+            },
+        ],
+    }
+}`)
+  expect(computedIdx.diagnostics.some((d) => d.code === 'schema_non_literal_list')).toBe(true)
+
+  const parsed = parseSchemaSource(sampleSchemaSrc)
+  const generated = generateDbBlood(parsed.schema)
+  expect(generated).toContain("CASE WHEN ? = '1' THEN ? ELSE NULL END")
+
+  const concatActor = `namespace actors.tasks
+pub fn run(mut ctx: stack.Context<State>, clause: str) {
+    ctx.db.query<Row>("SELECT id FROM tasks " + clause, [])
+}`
+  expect(checkActorSql(parsed.schema, [{ file: 'app/actors/tasks.blood', actor: 'tasks', src: concatActor }])).toEqual([])
+
+  const dir = mkdtempSync(join(tmpdir(), 'blood-stack-mig-reg-'))
+  try {
+    generateMigrationFile(parsed.schema, dir, 'init')
+    const unsafeAdd = structuredClone(parsed.schema)
+    unsafeAdd.tables[0].columns.push(
+      { name: 'req_no_default', kind: 'Text', primaryKey: false, autoincrement: false, nullable: false, unique: false },
+      { name: 'uniq_col', kind: 'Text', primaryKey: false, autoincrement: false, nullable: true, unique: true },
+    )
+    const diffUnsafe = diffSchemaMigrations(unsafeAdd, dir)
+    expect(diffUnsafe.statements).toEqual([])
+    expect(diffUnsafe.diagnostics.map((d) => d.code)).toContain('schema_add_notnull_no_default')
+    expect(diffUnsafe.diagnostics.map((d) => d.code)).toContain('schema_unsupported_add_column')
+
+    const constraintChanged = structuredClone(parsed.schema)
+    constraintChanged.tables[0].columns[2].defaultSql = "'closed'"
+    constraintChanged.tables[0].columns[4].nullable = false
+    const diffChanged = diffSchemaMigrations(constraintChanged, dir)
+    expect(diffChanged.inSync).toBe(false)
+    expect(diffChanged.diagnostics.filter((d) => d.code === 'schema_column_constraint_changed').length).toBe(2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
