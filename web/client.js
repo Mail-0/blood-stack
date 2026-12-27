@@ -65,7 +65,14 @@ async function request(init) {
   show(body.state)
 }
 
-async function connectRoute(path) {
+let navGen = 0
+
+async function navigateTo(path) {
+  const gen = ++navGen
+  await connectRoute(path, gen)
+}
+
+async function connectRoute(path, gen = navGen) {
   currentPath = path
   state = ''
   if (socket) {
@@ -82,22 +89,26 @@ async function connectRoute(path) {
   paint(first.draw)
   base = `/api/actors/${first.actor}/${encodeURIComponent(key)}`
   await request({ headers })
+  if (gen !== navGen) return
   const ws = new WebSocket(
     `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${base}/live?token=${encodeURIComponent(token)}`,
   )
   ws.onmessage = (event) => show(JSON.parse(event.data).state)
   ws.onclose = () => {
-    if (socket !== ws) return
+    if (socket !== ws || gen !== navGen) return
     status.textContent = 'reconnecting...'
-    setTimeout(async () => {
-      if (socket !== ws) return
+    const retry = async () => {
+      if (gen !== navGen) return
       try {
-        render = await loadWasm(await (await fetch(`/client.wasm?t=${Date.now()}`)).arrayBuffer(), 'stack_client')
-        await connectRoute(currentPath)
+        const res = await fetch(`/client.wasm?t=${Date.now()}`)
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        render = await loadWasm(await res.arrayBuffer(), 'stack_client')
+        await connectRoute(currentPath, gen)
       } catch {
-        status.textContent = 'disconnected'
+        if (gen === navGen) setTimeout(retry, 800)
       }
-    }, 800)
+    }
+    setTimeout(retry, 800)
   }
   socket = ws
 }
@@ -108,7 +119,7 @@ async function input(click, pressed) {
   if (res.navigate && res.navigate !== currentPath) {
     const nextUrl = `${res.navigate}${location.search}`
     history.pushState(null, '', nextUrl)
-    await connectRoute(res.navigate)
+    await navigateTo(res.navigate)
     return
   }
   for (const actionJson of res.actions) {
@@ -126,7 +137,10 @@ canvas.addEventListener('click', (event) => {
 })
 
 const keys = { ArrowUp: 'up', ArrowDown: 'down' }
-window.addEventListener('keydown', (event) => void input([], keys[event.key] ?? event.key))
-window.addEventListener('popstate', () => void connectRoute(location.pathname))
+window.addEventListener('keydown', (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey) return
+  void input([], keys[event.key] ?? event.key)
+})
+window.addEventListener('popstate', () => void navigateTo(location.pathname))
 
 await connectRoute(currentPath)

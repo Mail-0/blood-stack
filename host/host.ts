@@ -41,15 +41,118 @@ function logDiagnostic(diagnostic: Diagnostic) {
   }
 }
 
-function splitSqlStatements(sql: string): string[] {
-  const cleaned = sql
-    .split('\n')
-    .filter((line) => !line.trim().startsWith('--'))
-    .join('\n')
-  return cleaned
-    .split(';')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = []
+  let current = ''
+  let inSingle = false
+  let inDouble = false
+  let inLineComment = false
+  let inBlockComment = false
+  let beginDepth = 0
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    const next = sql[i + 1]
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false
+        current += ch
+      }
+      continue
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false
+        current += ' '
+        i++
+      }
+      continue
+    }
+
+    if (inSingle) {
+      current += ch
+      if (ch === "'") {
+        if (next === "'") {
+          current += next
+          i++
+        } else {
+          inSingle = false
+        }
+      }
+      continue
+    }
+
+    if (inDouble) {
+      current += ch
+      if (ch === '"') {
+        if (next === '"') {
+          current += next
+          i++
+        } else {
+          inDouble = false
+        }
+      }
+      continue
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true
+      i++
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      i++
+      continue
+    }
+
+    if (ch === "'") {
+      inSingle = true
+      current += ch
+      continue
+    }
+
+    if (ch === '"') {
+      inDouble = true
+      current += ch
+      continue
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1
+      while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end])) end++
+      const word = sql.slice(i, end)
+      const upper = word.toUpperCase()
+      let prev = i - 1
+      while (prev >= 0 && /\s/.test(sql[prev])) prev--
+      let after = end
+      while (after < sql.length && /\s/.test(sql[after])) after++
+      const isIdentifier = (prev >= 0 && sql[prev] === '.') || (after < sql.length && sql[after] === '=')
+      if (!isIdentifier) {
+        if (upper === 'BEGIN' || upper === 'CASE') beginDepth++
+        else if (upper === 'END' && beginDepth > 0) beginDepth--
+      }
+      current += word
+      i = end - 1
+      continue
+    }
+
+    if (ch === ';' && beginDepth === 0) {
+      const trimmed = current.trim()
+      if (trimmed.length > 0) statements.push(trimmed)
+      current = ''
+      continue
+    }
+
+    current += ch
+  }
+
+  const tail = current.trim()
+  if (tail.length > 0) statements.push(tail)
+  return statements
 }
 
 function loadMigrations() {
@@ -385,4 +488,8 @@ Bun.serve<Live, never>({
   },
 })
 
-console.log(`blood-stack listening on http://127.0.0.1:${port}`)
+if (process.env.STACK_JSON === '1') {
+  console.error(JSON.stringify({ ok: true, stage: 'ready', url: `http://127.0.0.1:${port}` }))
+} else {
+  console.log(`blood-stack listening on http://127.0.0.1:${port}`)
+}
