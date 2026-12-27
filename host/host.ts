@@ -959,6 +959,14 @@ Bun.serve<WsData, never>({
   async fetch(request, server) {
     const url = new URL(request.url)
     if (url.pathname === '/health') return new Response('ok')
+    if (url.pathname === '/api/rivet' || url.pathname.startsWith('/api/rivet/')) {
+      const upstream = new URL(`${url.pathname}${url.search}`, `http://127.0.0.1:${runnerPort}`)
+      const init: RequestInit = { method: request.method, headers: request.headers }
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        init.body = request.body
+      }
+      return fetch(upstream, init)
+    }
     const page = isPageRoute(url.pathname)
     const asset = assets[page ? '/' : url.pathname]
     if (asset) return new Response(Bun.file(join(root, asset[0])), { headers: { 'content-type': asset[1] } })
