@@ -9,24 +9,58 @@ pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
     }
 }
 
+priv fn patch_add_one(mut store: stack.OptimisticStore, key: str) {
+    if api.counter.read_count(store, key) is .Some(n) {
+        api.counter.write_count(mut store, key, n + 1)
+    }
+}
+
+priv fn patch_add_five(mut store: stack.OptimisticStore, key: str) {
+    if api.counter.read_count(store, key) is .Some(n) {
+        api.counter.write_count(mut store, key, n + 5)
+    }
+}
+
+priv fn patch_sub_one(mut store: stack.OptimisticStore, key: str) {
+    if api.counter.read_count(store, key) is .Some(n) {
+        api.counter.write_count(mut store, key, n - 1)
+    }
+}
+
+priv fn patch_reset(mut store: stack.OptimisticStore, key: str) {
+    api.counter.write_count(mut store, key, 0)
+}
+
 priv fn add_one(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let key = stack.route_key(mut app)
-    api.counter.mutate(mut app, key, actors.counter.Action.Add { by: 1 })
+    api.counter.mutate_with(mut app, key, actors.counter.Action.Add { by: 1 }, patch_add_one)
 }
 
 priv fn add_five(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let key = stack.route_key(mut app)
-    api.counter.mutate(mut app, key, actors.counter.Action.Add { by: 5 })
+    api.counter.mutate_with(mut app, key, actors.counter.Action.Add { by: 5 }, patch_add_five)
 }
 
 priv fn sub_one(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let key = stack.route_key(mut app)
-    api.counter.mutate(mut app, key, actors.counter.Action.Add { by: -1 })
+    api.counter.mutate_with(mut app, key, actors.counter.Action.Add { by: -1 }, patch_sub_one)
 }
 
 priv fn reset_counter(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let key = stack.route_key(mut app)
-    api.counter.mutate(mut app, key, actors.counter.Action.Reset)
+    api.counter.mutate_with(mut app, key, actors.counter.Action.Reset, patch_reset)
+}
+
+priv fn toggle_filter(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let cur = stack.get_local<str>(mut app, "filter", "all")
+    let next = if cur == "all" { "add" } else { "all" }
+    stack.set_local<str>(mut app, "filter", next)
+}
+
+priv fn more_rows(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let limit = stack.get_local<i64>(mut app, "recent_limit", 4)
+    let next = if limit >= 8 { 4 } else { limit + 4 }
+    stack.set_local<i64>(mut app, "recent_limit", next)
 }
 
 priv fn go_audit(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
@@ -44,13 +78,17 @@ priv fn button(
 
 pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
     let key = cx.key.clone()
+    let limit = cx.local<i64>("recent_limit", 4)
+    let filter = cx.local<str>("filter", "all")
     let count = api.counter.count(mut cx, key)
-    let recent = api.counter.recent(mut cx, key, actors.counter.RecentArgs { limit: 4 })
+    let recent = api.counter.recent(mut cx, key, actors.counter.RecentArgs { limit, filter: filter.clone() })
     let audit = api.audit.total(mut cx, key)
 
     let nav = bloodui.div().flex().flex_row().gap(8.0)
         .child(bloodui.div().size(.Px(80.0), .Px(28.0)).bg(bloodui.rgb(0x1d4ed8)).flex().items_center().justify_center().child(bloodui.text("Counter")))
         .child(button("nav-audit", "Audit", 80.0, 0x374151, go_audit))
+        .child(button("filter-btn", "Filter: $filter", 92.0, 0x374151, toggle_filter))
+        .child(button("limit-btn", "Limit: $limit", 84.0, 0x374151, more_rows))
 
     let actions = bloodui.div().flex().flex_row().gap(8.0)
         .child(button("increment", "+1", 48.0, 0x2563eb, add_one))

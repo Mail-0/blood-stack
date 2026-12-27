@@ -87,17 +87,32 @@ pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     value ?? fallback
 }
 
+pub struct PendingOptimistic {
+    pub patches: Vec<QueryEntry>
+}
+
 pub struct SyncSession {
     pub live: http.WsConn
     pub cache: Vec<QueryEntry>
+    pub pending: Vec<PendingOptimistic>
+    pub local: Vec<LocalEntry>
     pub active: Vec<QuerySub>
+}
+
+pub fn effective_cache(session: SyncSession) -> Vec<QueryEntry> {
+    let merged: Vec<QueryEntry> = []
+    for entry in session.cache { merged.push(entry.clone()) }
+    for item in session.pending {
+        for patch in item.patches { upsert_cache_entry(mut merged, patch) }
+    }
+    merged
 }
 
 pub fn open_sync(cfg: NativeConfig) -> Option<SyncSession> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(cfg.token)}"
     let opened: Option<SyncSession> = try {
         let live = http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
-        SyncSession { live, cache: [], active: [] }
+        SyncSession { live, cache: [], pending: [], local: [], active: [] }
     }
     opened
 }
@@ -159,6 +174,23 @@ priv fn apply_transition(mut session: SyncSession, text: str) -> bool {
             changed = true
         }
     }
+    if !session.pending.is_empty() {
+        let remaining: Vec<PendingOptimistic> = []
+        for item in session.pending {
+            let touched = false
+            for patch in item.patches {
+                for entry in msg.updates {
+                    if entry.id == patch.id { touched = true }
+                }
+            }
+            if touched {
+                changed = true
+            } else {
+                remaining.push(PendingOptimistic { patches: item.patches.clone() })
+            }
+        }
+        session.pending = remaining
+    }
     changed
 }
 
@@ -180,9 +212,10 @@ priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, 
     }
 }
 
-priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>) {
+priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool) {
     let mutations: Vec<MutationCall> = []
     let nav: Option<str> = .None
+    let local_changed = false
     let _: Result<(), bloodui.AppError> = try {
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for item in outbox.mutations { mutations.push(item.clone()) }
@@ -191,14 +224,17 @@ priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>) {
                 nav = .Some(target.clone())
                 outbox.navigate = .None
             }
+            local_changed = outbox.local_changed
+            outbox.local_changed = false
         } })?
     }
-    (mutations, nav)
+    (mutations, nav, local_changed)
 }
 
 pub struct Input {
     pub open: bool,
     pub active: bool,
+    pub local_changed: bool,
     pub mutations: Vec<MutationCall>,
     pub navigate: Option<str>,
 }
@@ -209,7 +245,7 @@ priv fn pump(
     key: str,
     keymap: fn(str, str) -> Option<MutationCall>,
 ) -> Input needs { ui.WindowHost } {
-    let input = Input { open: true, active: false, mutations: [], navigate: .None }
+    let input = Input { open: true, active: false, local_changed: false, mutations: [], navigate: .None }
     let pumped: Option<()> = try {
         for event in native.poll_events(window, 16)? {
             input.active = true
@@ -219,9 +255,10 @@ priv fn pump(
             }
             let _ = native.dispatch_event(window, event.clone())?
         }
-        let (mutations, nav) = drain(mut native.app)
+        let (mutations, nav, local_changed) = drain(mut native.app)
         for item in mutations { input.mutations.push(item.clone()) }
         if nav is .Some(target) { input.navigate = .Some(target) }
+        input.local_changed = local_changed
     }
     if pumped is .None { input.open = false }
     input
@@ -252,10 +289,12 @@ priv fn present(
     window: bloodui.WindowId,
     key: str,
     cache: Vec<QueryEntry>,
+    local: Vec<LocalEntry>,
     view: fn(mut ViewContext) -> bloodui.Div,
 ) -> Option<Vec<QuerySub>> needs { ui.WindowHost } {
-    let view_cx = ViewContext { key: key.clone(), cache: cache.clone(), wanted: [] }
+    let view_cx = ViewContext { key: key.clone(), cache: cache.clone(), local: local.clone(), wanted: [] }
     let drawn: Option<()> = try {
+        native.app.set_global(QueryCacheGlobal { entries: cache.clone() })?
         native.update_window(window, |mut target| {
             let frame = target.window.render(view(mut view_cx))?
             let _ = target.present(bloodui.compile_frame(fit_text(frame.batches), target.window.scale_factor()))
@@ -264,6 +303,16 @@ priv fn present(
     if drawn is .None { return .None }
     let ViewContext { wanted, .. } = move view_cx
     .Some(wanted)
+}
+
+priv fn sync_local_from_app(mut app: bloodui.App, mut session: SyncSession) {
+    let entries: Vec<LocalEntry> = []
+    let _: Result<(), bloodui.AppError> = try {
+        app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
+            for item in state.entries { entries.push(item.clone()) }
+        } })?
+    }
+    session.local = move entries
 }
 
 pub fn run_native_route(
@@ -276,7 +325,9 @@ pub fn run_native_route(
 ) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc } {
     let ready: Option<()> = try {
         native.app.set_global(RouteKey { key: cfg.key.clone() })?
-        native.app.set_global(Outbox { mutations: [], navigate: .None })?
+        native.app.set_global(LocalState { entries: session.local.clone() })?
+        native.app.set_global(QueryCacheGlobal { entries: effective_cache(session) })?
+        native.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false })?
     }
     if ready is .None { return .Failed }
     let dirty = true
@@ -285,10 +336,23 @@ pub fn run_native_route(
     loop {
         let input = pump(mut native, window, cfg.key, keymap)
         if !input.open { return .Closed }
+        if input.local_changed {
+            sync_local_from_app(mut native.app, mut session)
+            dirty = true
+        }
         if input.navigate is .Some(target) { return .Navigate(target) }
         if input.active { dirty = true }
         for call in input.mutations {
-            let _ = post_mutation(cfg.base, cfg.token, call)
+            let has_opt = !call.optimistic.is_empty()
+            if has_opt {
+                session.pending.push(PendingOptimistic { patches: call.optimistic.clone() })
+                let _ = present(mut native, window, cfg.key, effective_cache(session), session.local, view)
+            }
+            let ok = post_mutation(cfg.base, cfg.token, call)
+            if !ok && has_opt {
+                let _: Option<PendingOptimistic> = try { session.pending.pop()? }
+                dirty = true
+            }
         }
         if disconnected {
             let now = std.sys.Clock.now()
@@ -312,7 +376,7 @@ pub fn run_native_route(
             }
         }
         if dirty {
-            let .Some(wanted) = present(mut native, window, cfg.key, session.cache, view) else {
+            let .Some(wanted) = present(mut native, window, cfg.key, effective_cache(session), session.local, view) else {
                 return .Failed
             }
             if !disconnected && !sync_subscriptions(mut session, wanted) {

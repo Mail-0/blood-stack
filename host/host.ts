@@ -179,7 +179,7 @@ const token = decodeURIComponent(endpoint.password)
 const engine = endpoint.origin
 
 type Sql = { sql: string; params: string[] }
-type ActorCall = { actor: string; key: string; action: string }
+type ActorCall = { actor: string; key: string; action: string; query_name?: string; query_args?: string }
 type CallResult = { ok: boolean; state: string; error: string }
 type Reduced = {
   ok: boolean
@@ -386,7 +386,7 @@ const stackActor = (name: string) =>
         c.vars.queue = run.catch(() => {})
         return run
       },
-      runQuery: (c, queryName: string, queryArgs: string, credential: string) => {
+      runQuery: (c, queryName: string, queryArgs: string, credential: string, callChain: string[] = []) => {
         const run = c.vars.queue.then(async () => {
           const actorKey = c.key.join('/')
           const selfId = `${name}:${actorKey}`
@@ -440,16 +440,32 @@ const stackActor = (name: string) =>
                 callResults.push({ ok: false, state: '', error: 'unknown_actor' })
                 continue
               }
-              if (targetId === selfId) {
+              if (targetId === selfId || callChain.includes(targetId)) {
                 callResults.push({ ok: false, state: '', error: 'actor_call_cycle' })
+                continue
+              }
+              if (callChain.length >= MAX_CALL_DEPTH) {
+                callResults.push({ ok: false, state: '', error: 'actor_call_depth_exceeded' })
                 continue
               }
               actorsRead.add(targetId)
               try {
-                const targetState = await client[call.actor]
-                  .getOrCreate([call.key])
-                  .dispatch('', credential, [selfId])
-                callResults.push({ ok: true, state: targetState, error: '' })
+                if (call.query_name && call.query_name !== '') {
+                  const nested = (await client[call.actor]
+                    .getOrCreate([call.key])
+                    .runQuery(call.query_name, call.query_args ?? '', credential, [...callChain, selfId])) as {
+                    data: string
+                    tables: string[]
+                    actors: string[]
+                  }
+                  for (const dep of nested.actors ?? []) actorsRead.add(dep)
+                  callResults.push({ ok: true, state: nested.data, error: '' })
+                } else {
+                  const targetState = await client[call.actor]
+                    .getOrCreate([call.key])
+                    .dispatch('', credential, [...callChain, selfId])
+                  callResults.push({ ok: true, state: targetState, error: '' })
+                }
               } catch (err) {
                 const errCode = (err as { code?: string }).code ?? 'actor_call_failed'
                 callResults.push({ ok: false, state: '', error: errCode })

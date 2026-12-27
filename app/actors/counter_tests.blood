@@ -62,7 +62,7 @@ test "typed Add action yields an actor call then completes with state and db wri
 }
 
 test "query_recent yields a sql query then decodes typed rows without writing" {
-    let args = std.json.encode(actors.counter.RecentArgs { limit: 2 })
+    let args = std.json.encode(actors.counter.RecentArgs { limit: 2, filter: "all" })
     let pass1 = stack.run_query<actors.counter.State, actors.counter.RecentArgs, Vec<actors.counter.EventRow>>(
         query_req("", "recent", args.clone(), "", open_env(), [], []),
         actors.counter.init,
@@ -70,6 +70,27 @@ test "query_recent yields a sql query then decodes typed rows without writing" {
     )
     assert pass1.ok && pass1.writes.is_empty() && pass1.pending_query is .Some(_)
     if pass1.pending_query is .Some(q) {
+        assert q.sql.contains("FROM counter_events") && q.params.len() == 1 && q.params[0] == "2"
+    }
+
+    let filtered_args = std.json.encode(actors.counter.RecentArgs { limit: 2, filter: "add" })
+    let filtered = stack.run_query<actors.counter.State, actors.counter.RecentArgs, Vec<actors.counter.EventRow>>(
+        query_req("", "recent", filtered_args, "", open_env(), [], []),
+        actors.counter.init,
+        actors.counter.query_recent,
+    )
+    assert filtered.ok && filtered.pending_query is .Some(_)
+    if filtered.pending_query is .Some(q) {
+        assert q.sql.contains("WHERE action LIKE ?") && q.params.len() == 2 && q.params[0] == "add%" && q.params[1] == "2"
+    }
+
+    let limit_only = stack.run_query<actors.counter.State, actors.counter.RecentArgs, Vec<actors.counter.EventRow>>(
+        query_req("", "recent", "{\"limit\":2}", "", open_env(), [], []),
+        actors.counter.init,
+        actors.counter.query_recent,
+    )
+    assert limit_only.ok && limit_only.pending_query is .Some(_)
+    if limit_only.pending_query is .Some(q) {
         assert q.sql.contains("FROM counter_events") && q.params.len() == 1 && q.params[0] == "2"
     }
 
@@ -83,6 +104,34 @@ test "query_recent yields a sql query then decodes typed rows without writing" {
     let decoded: Option<Vec<actors.counter.EventRow>> = try { std.json.decode<Vec<actors.counter.EventRow>>(pass2.state)? }
     if decoded is .Some(rows) {
         assert rows.len() == 1 && rows[0].action == "add:5" && rows[0].count == 5
+    } else {
+        assert false
+    }
+}
+
+test "query_dashboard yields a cross-actor query with typed args and decodes rows" {
+    let state = std.json.encode(actors.counter.State { count: 12, total_events: 4 })
+    let pass1 = stack.run_query_noargs<actors.counter.State, actors.counter.Dashboard>(
+        query_req(state, "dashboard", "", "", open_env(), [], []),
+        actors.counter.init,
+        actors.counter.query_dashboard,
+    )
+    assert pass1.ok && pass1.pending_call is .Some(_)
+    if pass1.pending_call is .Some(call) {
+        assert call.actor == "audit" && call.key == "k" && call.query_name == "entries"
+        assert call.query_args == std.json.encode(actors.audit.ListArgs { limit: 3 })
+    }
+
+    let audit_rows = r#"[{"id":1,"source_actor":"counter","source_key":"k","summary":"add:12 -> 12","user":"anonymous"}]"#
+    let pass2 = stack.run_query_noargs<actors.counter.State, actors.counter.Dashboard>(
+        query_req(state, "dashboard", "", "", open_env(), [], [stack.CallResult { ok: true, state: audit_rows, error: "" }]),
+        actors.counter.init,
+        actors.counter.query_dashboard,
+    )
+    assert pass2.ok && pass2.writes.is_empty()
+    let decoded: Option<actors.counter.Dashboard> = try { std.json.decode<actors.counter.Dashboard>(pass2.state)? }
+    if decoded is .Some(dash) {
+        assert dash.count == 12 && dash.recent_audit.len() == 1 && dash.recent_audit[0].summary == "add:12 -> 12"
     } else {
         assert false
     }
@@ -139,7 +188,7 @@ test "invalid actions, rejected payloads, bad state, bad env and failed effects 
     assert !bad_args.ok && bad_args.error == "invalid_query_args" && bad_args.diagnostic is .Some(_)
 
     let bad_rows = stack.run_query<actors.counter.State, actors.counter.RecentArgs, Vec<actors.counter.EventRow>>(
-        query_req("", "recent", std.json.encode(actors.counter.RecentArgs { limit: 1 }), "", open_env(), ["not-json"], []),
+        query_req("", "recent", std.json.encode(actors.counter.RecentArgs { limit: 1, filter: "all" }), "", open_env(), ["not-json"], []),
         actors.counter.init,
         actors.counter.query_recent,
     )

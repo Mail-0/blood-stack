@@ -15,6 +15,8 @@ pub struct ActorCall {
     pub actor: str
     pub key: str
     pub action: str
+    pub query_name: str
+    pub query_args: str
 }
 
 @derive(std.Json)
@@ -87,7 +89,7 @@ priv fn Actors.call_raw<R: std.Json>(mut actors: Actors, move actor: str, move k
         actors.last_error = "failed to decode state from actor $actor/$key"
         return .Err(Yield.ActorCall)
     }
-    actors.pending_call = .Some(ActorCall { actor, key, action })
+    actors.pending_call = .Some(ActorCall { actor, key, action, query_name: "", query_args: "" })
     .Err(Yield.Call)
 }
 
@@ -136,7 +138,9 @@ pub struct ReadActors {
     pub last_error: str
 }
 
-pub fn ReadActors.get<R: std.Json>(mut actors: ReadActors, move actor: str, move key: str) -> Result<R, Yield> {
+priv fn ReadActors.call_raw<R: std.Json>(
+    mut actors: ReadActors, move actor: str, move key: str, move query_name: str, move query_args: str,
+) -> Result<R, Yield> {
     if actors.call_index < actors.call_results.len() {
         let result = actors.call_results[actors.call_index].clone()
         actors.call_index += 1
@@ -145,12 +149,29 @@ pub fn ReadActors.get<R: std.Json>(mut actors: ReadActors, move actor: str, move
             return .Err(Yield.ActorCall)
         }
         let decoded: Option<R> = try { std.json.decode<R>(result.state)? }
-        if decoded is .Some(state) { return .Ok(state) }
-        actors.last_error = "failed to decode state from actor $actor/$key"
+        if decoded is .Some(value) { return .Ok(value) }
+        actors.last_error = "failed to decode response from actor $actor/$key"
         return .Err(Yield.ActorCall)
     }
-    actors.pending_call = .Some(ActorCall { actor, key, action: "" })
+    actors.pending_call = .Some(ActorCall { actor, key, action: "", query_name, query_args })
     .Err(Yield.Call)
+}
+
+pub fn ReadActors.get<R: std.Json>(mut actors: ReadActors, move actor: str, move key: str) -> Result<R, Yield> {
+    actors.call_raw<R>(move actor, move key, "", "")
+}
+
+pub fn ReadActors.query<A: std.Json, R: std.Json>(
+    mut actors: ReadActors, move actor: str, move key: str, move query_name: str, args: A,
+) -> Result<R, Yield> {
+    let encoded = std.json.encode(args)
+    actors.call_raw<R>(move actor, move key, move query_name, move encoded)
+}
+
+pub fn ReadActors.query_noargs<R: std.Json>(
+    mut actors: ReadActors, move actor: str, move key: str, move query_name: str,
+) -> Result<R, Yield> {
+    actors.call_raw<R>(move actor, move key, move query_name, "")
 }
 
 pub struct QueryContext<S> {
