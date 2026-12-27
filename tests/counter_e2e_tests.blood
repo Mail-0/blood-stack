@@ -5,7 +5,7 @@ priv fn shows(frame: bloodui.PaintFrame, text: str) -> bool {
 }
 
 priv fn click(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, x: f32, y: f32) -> (Vec<stack.MutationCall>, Option<str>) fails { bloodui.WindowError, bloodui.AppError } {
-    cx.app.set_global(stack.Outbox { mutations: [], navigate: .None })?
+    cx.app.set_global(stack.Outbox { mutations: [], navigate: .None, local_changed: false })?
     let _ = cx.simulate_click(window, bloodui.point(bloodui.px(x), bloodui.px(y)))?
     let mutations: Vec<stack.MutationCall> = []
     let nav: Option<str> = .None
@@ -50,25 +50,33 @@ priv fn hydrate(base: str, token: str, wanted: Vec<stack.QuerySub>) -> Vec<stack
 priv fn scenario(mut cx: bloodui.TestAppContext, base: str, key: str, token: str) -> bool needs { http.Client } {
     let passed: Option<bool> = try {
         cx.app.set_global(stack.RouteKey { key: key.clone() })?
+        cx.app.set_global(stack.LocalState { entries: [] })?
+        cx.app.set_global(stack.QueryCacheGlobal { entries: [] })?
         let window = cx.open_window(stack.window_options())?
 
-        let initial_cx = stack.ViewContext { key: key.clone(), cache: [], wanted: [] }
+        let initial_cx = stack.ViewContext { key: key.clone(), cache: [], local: [], wanted: [] }
         let _ = cx.render_window(window, routes.index.view(mut initial_cx))?
         let initial_cache = hydrate(base, token, initial_cx.wanted)
-        let hydrated_cx = stack.ViewContext { key: key.clone(), cache: initial_cache, wanted: [] }
+        cx.app.set_global(stack.QueryCacheGlobal { entries: initial_cache.clone() })?
+        let hydrated_cx = stack.ViewContext { key: key.clone(), cache: initial_cache, local: [], wanted: [] }
         let frame = cx.render_window(window, routes.index.view(mut hydrated_cx))?
         let initial = shows(frame, "Count: 0") && shows(frame, "Audit entries: 0")
 
-        let add_five_box = frame.hitboxes[2].bounds.origin()
+        let add_five_box = frame.hitboxes[4].bounds.origin()
         let (mutations, _) = click(mut cx, window, add_five_box.x.value + 1.0, add_five_box.y.value + 1.0)?
         let expected_add = std.json.encode(actors.counter.Action.Add { by: 5 })
-        let clicked_add = mutations.len() == 1 && mutations[0].actor == "counter" && mutations[0].action == expected_add
+        let clicked_add = mutations.len() == 1
+            && mutations[0].actor == "counter"
+            && mutations[0].action == expected_add
+            && mutations[0].optimistic.len() == 1
+            && mutations[0].optimistic[0].data == "5"
         for call in mutations {
             let _ = stack.post_mutation(base, token, call)
         }
 
         let after_cache = hydrate(base, token, hydrated_cx.wanted)
-        let after_cx = stack.ViewContext { key: key.clone(), cache: after_cache, wanted: [] }
+        cx.app.set_global(stack.QueryCacheGlobal { entries: after_cache.clone() })?
+        let after_cx = stack.ViewContext { key: key.clone(), cache: after_cache, local: [], wanted: [] }
         let after_frame = cx.render_window(window, routes.index.view(mut after_cx))?
         let has_count_and_history = shows(after_frame, "Count: 5")
             && shows(after_frame, "Audit entries: 1")
@@ -78,10 +86,10 @@ priv fn scenario(mut cx: bloodui.TestAppContext, base: str, key: str, token: str
         let (_, nav_target) = click(mut cx, window, nav_audit.x.value + 1.0, nav_audit.y.value + 1.0)?
         let navigated = nav_target is .Some(p) && p == "/audit"
 
-        let audit_probe = stack.ViewContext { key: key.clone(), cache: [], wanted: [] }
+        let audit_probe = stack.ViewContext { key: key.clone(), cache: [], local: [], wanted: [] }
         let _ = cx.render_window(window, routes.audit.view(mut audit_probe))?
         let audit_cache = hydrate(base, token, audit_probe.wanted)
-        let audit_cx = stack.ViewContext { key: key.clone(), cache: audit_cache, wanted: [] }
+        let audit_cx = stack.ViewContext { key: key.clone(), cache: audit_cache, local: [], wanted: [] }
         let audit_frame = cx.render_window(window, routes.audit.view(mut audit_cx))?
         let has_audit_view = shows(audit_frame, "Audit log: 1") && shows(audit_frame, "counter: add:5 -> 5")
 

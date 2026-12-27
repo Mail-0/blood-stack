@@ -17,10 +17,17 @@ pub struct QueryEntry {
 }
 
 @derive(std.Json)
+pub struct LocalEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Json)
 pub struct MutationCall {
     pub actor: str
     pub key: str
     pub action: str
+    pub optimistic: Vec<QueryEntry>
 }
 
 pub enum QueryState<T> {
@@ -32,11 +39,22 @@ pub enum QueryState<T> {
 pub struct ViewContext {
     pub key: str
     pub cache: Vec<QueryEntry>
+    pub local: Vec<LocalEntry>
     pub wanted: Vec<QuerySub>
 }
 
 pub fn sub_id(actor: str, key: str, query: str, args: str) -> str {
     "$actor/$key/$query/$args"
+}
+
+pub fn ViewContext.local<T: std.Json>(cx: ViewContext, key: str, move default: T) -> T {
+    for entry in cx.local {
+        if entry.key == key {
+            let decoded: Option<T> = try { std.json.decode<T>(entry.value.clone())? }
+            if decoded is .Some(value) { return value }
+        }
+    }
+    default
 }
 
 pub fn ViewContext.subscribe<R: std.Json>(
@@ -75,9 +93,120 @@ pub fn route_key(mut app: bloodui.App) -> str {
     found ?? "main"
 }
 
+pub struct LocalState {
+    pub entries: Vec<LocalEntry>
+}
+
+impl bloodui.Global for LocalState {
+    fn key() -> str { "stack.local_state" }
+}
+
+pub struct QueryCacheGlobal {
+    pub entries: Vec<QueryEntry>
+}
+
+impl bloodui.Global for QueryCacheGlobal {
+    fn key() -> str { "stack.query_cache" }
+}
+
+pub struct OptimisticStore {
+    pub cache: Vec<QueryEntry>
+    pub patches: Vec<QueryEntry>
+}
+
+pub fn OptimisticStore.read<R: std.Json>(
+    store: OptimisticStore, actor: str, key: str, query: str, args: str,
+) -> Option<R> {
+    let id = sub_id(actor, key, query, args)
+    for entry in store.patches {
+        if entry.id == id && entry.error == "" {
+            let decoded: Option<R> = try { std.json.decode<R>(entry.data.clone())? }
+            return decoded
+        }
+    }
+    for entry in store.cache {
+        if entry.id == id && entry.error == "" {
+            let decoded: Option<R> = try { std.json.decode<R>(entry.data.clone())? }
+            return decoded
+        }
+    }
+    .None
+}
+
+pub fn OptimisticStore.write<R: std.Json>(
+    mut store: OptimisticStore, move actor: str, move key: str, move query: str, move args: str, value: R,
+) {
+    let id = sub_id(actor, key, query, args)
+    let entry = QueryEntry { id: id.clone(), data: std.json.encode(value), error: "" }
+    let replaced = false
+    for i in 0..store.patches.len() {
+        if store.patches[i].id == id {
+            store.patches[i] = entry.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        store.patches.push(entry)
+    }
+}
+
+pub fn upsert_cache_entry(mut entries: Vec<QueryEntry>, entry: QueryEntry) {
+    let replaced = false
+    for i in 0..entries.len() {
+        if entries[i].id == entry.id {
+            entries[i] = entry.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        entries.push(entry.clone())
+    }
+}
+
+pub fn get_local<T: std.Json>(mut app: bloodui.App, key: str, move default: T) -> T {
+    let found: Option<str> = .None
+    let _: Result<(), bloodui.AppError> = try {
+        app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
+            for entry in state.entries {
+                if entry.key == key {
+                    found = .Some(entry.value.clone())
+                }
+            }
+        } })?
+    }
+    if found is .Some(text) {
+        let decoded: Option<T> = try { std.json.decode<T>(text)? }
+        if decoded is .Some(value) { return value }
+    }
+    default
+}
+
+pub fn set_local<T: std.Json>(mut app: bloodui.App, move key: str, value: T) -> bool {
+    let encoded = std.json.encode(value)
+    let updated = try {
+        app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
+            let replaced = false
+            for i in 0..state.entries.len() {
+                if state.entries[i].key == key {
+                    state.entries[i] = LocalEntry { key: key.clone(), value: encoded.clone() }
+                    replaced = true
+                }
+            }
+            if !replaced {
+                state.entries.push(LocalEntry { key: key.clone(), value: encoded.clone() })
+            }
+        } })?
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.local_changed = true
+        } })?
+    }
+    updated is .Ok(_)
+}
+
 pub struct Outbox {
     pub mutations: Vec<MutationCall>
     pub navigate: Option<str>
+    pub local_changed: bool
 }
 
 impl bloodui.Global for Outbox {
@@ -88,7 +217,35 @@ pub fn mutate<A: std.Json>(mut app: bloodui.App, move actor: str, move key: str,
     let encoded = std.json.encode(action)
     let sent = try {
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
-            outbox.mutations.push(MutationCall { actor: actor.clone(), key: key.clone(), action: encoded.clone() })
+            outbox.mutations.push(MutationCall { actor: actor.clone(), key: key.clone(), action: encoded.clone(), optimistic: [] })
+        } })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn mutate_with<A: std.Json>(
+    mut app: bloodui.App, move actor: str, move key: str, action: A, patch: fn(mut OptimisticStore, str),
+) -> bool {
+    let encoded = std.json.encode(action)
+    let loaded: Option<Vec<QueryEntry>> = try {
+        app.update_global<QueryCacheGlobal, Vec<QueryEntry>>({ (mut q: QueryCacheGlobal, mut _: bloodui.App) -> Vec<QueryEntry> => q.entries.clone() })?
+    }
+    let cache = loaded ?? []
+    let store = OptimisticStore { cache, patches: [] }
+    let key_for_patch = key.clone()
+    patch(mut store, key_for_patch)
+    let OptimisticStore { patches, .. } = move store
+    let sent = try {
+        app.update_global<QueryCacheGlobal, ()>({ (mut q: QueryCacheGlobal, mut _: bloodui.App) -> () => {
+            for item in patches { upsert_cache_entry(mut q.entries, item.clone()) }
+        } })?
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.mutations.push(MutationCall {
+                actor: actor.clone(),
+                key: key.clone(),
+                action: encoded.clone(),
+                optimistic: patches.clone(),
+            })
         } })?
     }
     sent is .Ok(_)
@@ -149,6 +306,7 @@ pub struct ClientRequest {
     pub path: str
     pub key: str
     pub cache: Vec<QueryEntry>
+    pub local: Vec<LocalEntry>
     pub click: Vec<f32>
     pub pressed: str
 }
@@ -159,6 +317,8 @@ pub struct ClientResponse {
     pub error: str
     pub wanted: Vec<QuerySub>
     pub mutations: Vec<MutationCall>
+    pub local: Vec<LocalEntry>
+    pub local_changed: bool
     pub navigate: str
     pub draw: Draw
     pub diagnostic: Option<Diagnostic>
@@ -170,6 +330,8 @@ pub fn client_refuse(move error: str) -> ClientResponse {
         error: error.clone(),
         wanted: [],
         mutations: [],
+        local: [],
+        local_changed: false,
         navigate: "",
         draw: Draw { quads: [], texts: [] },
         diagnostic: .Some(Diagnostic {
@@ -190,31 +352,60 @@ pub fn window_options() -> bloodui.WindowOptions {
     }
 }
 
+priv struct PaintResult {
+    pub wanted: Vec<QuerySub>
+    pub mutations: Vec<MutationCall>
+    pub local: Vec<LocalEntry>
+    pub local_changed: bool
+    pub nav: str
+    pub draw: Draw
+}
+
 priv fn paint(
     mut cx: bloodui.TestAppContext,
     req: ClientRequest,
     view: fn(mut ViewContext) -> bloodui.Div,
     keymap: fn(str, str) -> Option<MutationCall>,
-) -> Option<(Vec<QuerySub>, Vec<MutationCall>, str, Draw)> {
-    let painted: Option<(Vec<QuerySub>, Vec<MutationCall>, str, Draw)> = try {
+) -> Option<PaintResult> {
+    let painted: Option<PaintResult> = try {
         let route_key_val = if req.key == "" { "main" } else { req.key.clone() }
         cx.app.set_global(RouteKey { key: route_key_val.clone() })?
-        cx.app.set_global(Outbox { mutations: [], navigate: .None })?
+        cx.app.set_global(LocalState { entries: req.local.clone() })?
+        cx.app.set_global(QueryCacheGlobal { entries: req.cache.clone() })?
+        cx.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false })?
         let window = cx.open_window(window_options())?
-        let view_cx = ViewContext { key: route_key_val.clone(), cache: req.cache.clone(), wanted: [] }
+        let view_cx = ViewContext {
+            key: route_key_val.clone(),
+            cache: req.cache.clone(),
+            local: req.local.clone(),
+            wanted: [],
+        }
         let frame = cx.render_window(window, view(mut view_cx))?
         if req.click.len() == 2 {
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
         let mutations: Vec<MutationCall> = []
         let nav = ""
+        let local_changed = false
         cx.app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for item in outbox.mutations { mutations.push(item.clone()) }
             if outbox.navigate is .Some(target) { nav = target.clone() }
+            local_changed = outbox.local_changed
+        } })?
+        let local_entries: Vec<LocalEntry> = []
+        cx.app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
+            for item in state.entries { local_entries.push(item.clone()) }
         } })?
         if keymap(req.pressed.clone(), route_key_val) is .Some(call) { mutations.push(call) }
         let ViewContext { wanted, .. } = move view_cx
-        (wanted, mutations, nav, draw_list(frame.commands))
+        PaintResult {
+            wanted,
+            mutations,
+            local: local_entries,
+            local_changed,
+            nav,
+            draw: draw_list(frame.commands),
+        }
     }
     painted
 }
@@ -227,6 +418,16 @@ pub fn run_route(
     let cx = bloodui.TestAppContext.new()
     let painted = paint(mut cx, req, view, keymap)
     cx.close()
-    let .Some((wanted, mutations, nav, draw)) = move painted else { return client_refuse("render_failed") }
-    ClientResponse { ok: true, error: "", wanted, mutations, navigate: nav, draw, diagnostic: .None }
+    let .Some(result) = move painted else { return client_refuse("render_failed") }
+    ClientResponse {
+        ok: true,
+        error: "",
+        wanted: result.wanted,
+        mutations: result.mutations,
+        local: result.local,
+        local_changed: result.local_changed,
+        navigate: result.nav,
+        draw: result.draw,
+        diagnostic: .None,
+    }
 }

@@ -97,20 +97,29 @@ test('multiplexed /api/sync pushes reactive SQLite and cross-actor transitions a
     }
   }
 
-  const recentArgs = JSON.stringify({ limit: 5 })
+  const recentArgs = JSON.stringify({ limit: 5, filter: 'all' })
+  const auditArgs = JSON.stringify({ limit: 5 })
   const countSub = { id: `counter/${key}/count/`, actor: 'counter', key, query: 'count', args: '' }
   const recentSub = { id: `counter/${key}/recent/${recentArgs}`, actor: 'counter', key, query: 'recent', args: recentArgs }
   const summarySub = { id: `counter/${key}/summary/`, actor: 'counter', key, query: 'summary', args: '' }
-  const auditSub = { id: `audit/${key}/entries/${recentArgs}`, actor: 'audit', key, query: 'entries', args: recentArgs }
+  const dashboardSub = { id: `counter/${key}/dashboard/`, actor: 'counter', key, query: 'dashboard', args: '' }
+  const auditSub = { id: `audit/${key}/entries/${auditArgs}`, actor: 'audit', key, query: 'entries', args: auditArgs }
 
-  ws.send(JSON.stringify({ op: 'modify', add: [countSub, recentSub, summarySub, auditSub], remove: [] }))
+  ws.send(JSON.stringify({ op: 'modify', add: [countSub, recentSub, summarySub, dashboardSub, auditSub], remove: [] }))
   await waitFor(() => {
     apply()
-    return latest.has(countSub.id) && latest.has(recentSub.id) && latest.has(summarySub.id) && latest.has(auditSub.id)
+    return (
+      latest.has(countSub.id) &&
+      latest.has(recentSub.id) &&
+      latest.has(summarySub.id) &&
+      latest.has(dashboardSub.id) &&
+      latest.has(auditSub.id)
+    )
   })
   expect(JSON.parse(latest.get(countSub.id)!)).toBe(0)
   expect(JSON.parse(latest.get(recentSub.id)!)).toEqual([])
   expect(JSON.parse(latest.get(summarySub.id)!).audit_total).toBe(0)
+  expect(JSON.parse(latest.get(dashboardSub.id)!).recent_audit).toEqual([])
 
   const state = await parseState(await post({ Add: { by: 3 } }))
   expect(state.count).toBe(3)
@@ -120,11 +129,19 @@ test('multiplexed /api/sync pushes reactive SQLite and cross-actor transitions a
     const recent = JSON.parse(latest.get(recentSub.id) ?? '[]')
     const audit = JSON.parse(latest.get(auditSub.id) ?? '[]')
     const summary = JSON.parse(latest.get(summarySub.id) ?? '{}')
-    return JSON.parse(latest.get(countSub.id) ?? '0') === 3 && recent.length === 1 && audit.length === 1 && summary.audit_total === 1
+    const dashboard = JSON.parse(latest.get(dashboardSub.id) ?? '{}')
+    return (
+      JSON.parse(latest.get(countSub.id) ?? '0') === 3 &&
+      recent.length === 1 &&
+      audit.length === 1 &&
+      summary.audit_total === 1 &&
+      (dashboard.recent_audit?.length ?? 0) === 1
+    )
   })
 
   expect(JSON.parse(latest.get(recentSub.id)!)[0].action).toBe('add:3')
   expect(JSON.parse(latest.get(auditSub.id)!)[0].summary).toBe('add:3 -> 3')
+  expect(JSON.parse(latest.get(dashboardSub.id)!).recent_audit[0].summary).toBe('add:3 -> 3')
 
   ws.send(JSON.stringify({ op: 'modify', add: [], remove: [auditSub.id] }))
   const cleared = await parseState(await post('Clear', 'audit'))
@@ -132,7 +149,9 @@ test('multiplexed /api/sync pushes reactive SQLite and cross-actor transitions a
 
   await waitFor(() => {
     apply()
-    return JSON.parse(latest.get(summarySub.id) ?? '{}').audit_total === 0
+    const summary = JSON.parse(latest.get(summarySub.id) ?? '{}')
+    const dashboard = JSON.parse(latest.get(dashboardSub.id) ?? '{}')
+    return summary.audit_total === 0 && (dashboard.recent_audit?.length ?? 1) === 0
   })
 
   ws.close()
@@ -149,11 +168,18 @@ test('typed DB queries, cross-actor reads, and tracked migrations survive a host
   const persisted = await parseState(await fetch(actorUrl(), { headers: authorized }))
   expect(persisted.count).toBe(7)
 
-  const recentRows = await parseQuery(await fetch(queryUrl('counter', 'recent', JSON.stringify({ limit: 5 })), { headers: authorized }))
+  const recentRows = await parseQuery(
+    await fetch(queryUrl('counter', 'recent', JSON.stringify({ limit: 5, filter: 'all' })), { headers: authorized }),
+  )
   expect(recentRows.map((row: { action: string; count: number; user: string }) => [row.action, row.count, row.user])).toEqual([
     ['add:4', 7, 'token'],
     ['add:3', 3, 'token'],
   ])
+
+  const filteredSub = await parseQuery(
+    await fetch(queryUrl('counter', 'recent', JSON.stringify({ limit: 5, filter: 'sub' })), { headers: authorized }),
+  )
+  expect(filteredSub).toEqual([])
 
   const auditEntries = await parseQuery(await fetch(queryUrl('audit', 'entries', JSON.stringify({ limit: 5 })), { headers: authorized }))
   expect(auditEntries.map((row: { source_actor: string; summary: string }) => [row.source_actor, row.summary])).toEqual([
@@ -173,15 +199,17 @@ test('the client bundle renders multi-query routes, emits wanted subs and typed 
   expect(wasm.includes('STACK_AUTH_TOKEN')).toBe(false)
   const render = await loadWasm(wasm, 'stack_client')
 
-  const recentArgs = JSON.stringify({ limit: 4 })
+  const recentArgs = JSON.stringify({ limit: 4, filter: 'all' })
+  const indexCache = [
+    { id: 'counter/main/count/', data: '41', error: '' },
+    { id: `counter/main/recent/${recentArgs}`, data: '[]', error: '' },
+    { id: 'audit/main/total/', data: '2', error: '' },
+  ]
   const indexView = render({
     path: '/',
     key: 'main',
-    cache: [
-      { id: 'counter/main/count/', data: '41', error: '' },
-      { id: `counter/main/recent/${recentArgs}`, data: '[]', error: '' },
-      { id: 'audit/main/total/', data: '2', error: '' },
-    ],
+    cache: indexCache,
+    local: [],
     click: [],
     pressed: 'up',
   })
@@ -193,6 +221,40 @@ test('the client bundle renders multi-query routes, emits wanted subs and typed 
   expect(indexView.draw.texts.map((label: { text: string }) => label.text)).toContain('Count: 41')
   expect(indexView.draw.texts.map((label: { text: string }) => label.text)).toContain('Audit entries: 2')
 
+  const plusQuad = indexView.draw.quads.find((q: { w: number; h: number }) => q.w === 48 && q.h === 32)
+  expect(plusQuad).toBeDefined()
+  const optimisticClick = render({
+    path: '/',
+    key: 'main',
+    cache: indexCache,
+    local: [],
+    click: [plusQuad.x + 1, plusQuad.y + 1],
+    pressed: '',
+  })
+  expect(optimisticClick.mutations.length).toBe(1)
+  expect(optimisticClick.mutations[0].optimistic).toEqual([{ id: 'counter/main/count/', data: '42', error: '' }])
+
+  const filterQuad = indexView.draw.quads.find((q: { w: number; h: number }) => q.w === 92 && q.h === 32)
+  expect(filterQuad).toBeDefined()
+  const filterClick = render({
+    path: '/',
+    key: 'main',
+    cache: indexCache,
+    local: [],
+    click: [filterQuad.x + 1, filterQuad.y + 1],
+    pressed: '',
+  })
+  expect(filterClick.local_changed).toBe(true)
+  const filteredView = render({
+    path: '/',
+    key: 'main',
+    cache: indexCache,
+    local: filterClick.local,
+    click: [],
+    pressed: '',
+  })
+  expect(filteredView.wanted.some((sub: { query: string; args: string }) => sub.query === 'recent' && sub.args === JSON.stringify({ limit: 4, filter: 'add' }))).toBe(true)
+
   const auditArgs = JSON.stringify({ limit: 5 })
   const auditView = render({
     path: '/audit',
@@ -201,6 +263,7 @@ test('the client bundle renders multi-query routes, emits wanted subs and typed 
       { id: 'audit/main/total/', data: '3', error: '' },
       { id: `audit/main/entries/${auditArgs}`, data: '[]', error: '' },
     ],
+    local: [],
     click: [],
     pressed: 'c',
   })
@@ -211,7 +274,7 @@ test('the client bundle renders multi-query routes, emits wanted subs and typed 
   ])
   expect(auditView.draw.texts.map((label: { text: string }) => label.text)).toContain('Audit log: 3')
 
-  const missing = render({ path: '/missing', key: 'main', cache: [], click: [], pressed: '' })
+  const missing = render({ path: '/missing', key: 'main', cache: [], local: [], click: [], pressed: '' })
   expect(missing.ok).toBe(false)
   expect(missing.diagnostic.code).toBe('not_found')
 })

@@ -98,9 +98,25 @@ export function generate() {
         q.argType
           ? `pub fn ${q.name}(mut cx: stack.ViewContext, key: str, args: ${q.argType}) -> stack.QueryState<${q.returnType}> {
     cx.subscribe<${q.returnType}>("${actor}", key.clone(), "${q.name}", std.json.encode(args))
+}
+
+pub fn read_${q.name}(store: stack.OptimisticStore, key: str, args: ${q.argType}) -> Option<${q.returnType}> {
+    store.read<${q.returnType}>("${actor}", key.clone(), "${q.name}", std.json.encode(args))
+}
+
+pub fn write_${q.name}(mut store: stack.OptimisticStore, key: str, args: ${q.argType}, value: ${q.returnType}) {
+    store.write<${q.returnType}>("${actor}", key.clone(), "${q.name}", std.json.encode(args), value)
 }`
           : `pub fn ${q.name}(mut cx: stack.ViewContext, key: str) -> stack.QueryState<${q.returnType}> {
     cx.subscribe<${q.returnType}>("${actor}", key.clone(), "${q.name}", "")
+}
+
+pub fn read_${q.name}(store: stack.OptimisticStore, key: str) -> Option<${q.returnType}> {
+    store.read<${q.returnType}>("${actor}", key.clone(), "${q.name}", "")
+}
+
+pub fn write_${q.name}(mut store: stack.OptimisticStore, key: str, value: ${q.returnType}) {
+    store.write<${q.returnType}>("${actor}", key.clone(), "${q.name}", "", value)
 }`,
       )
       .join('\n\n')
@@ -112,8 +128,14 @@ ${queryFns}${queryFns ? '\n\n' : ''}pub fn mutate(mut app: bloodui.App, key: str
     stack.mutate<actors.${actor}.Action>(mut app, "${actor}", key.clone(), action)
 }
 
+pub fn mutate_with(
+    mut app: bloodui.App, key: str, action: actors.${actor}.Action, patch: fn(mut stack.OptimisticStore, str),
+) -> bool {
+    stack.mutate_with<actors.${actor}.Action>(mut app, "${actor}", key.clone(), action, patch)
+}
+
 pub fn action(key: str, action: actors.${actor}.Action) -> stack.MutationCall {
-    stack.MutationCall { actor: "${actor}", key: key.clone(), action: std.json.encode(action) }
+    stack.MutationCall { actor: "${actor}", key: key.clone(), action: std.json.encode(action), optimistic: [] }
 }
 `,
     )

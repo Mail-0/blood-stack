@@ -22,11 +22,30 @@ let render = await loadWasm(await (await fetch('/client.wasm')).arrayBuffer(), '
 let currentPath = location.pathname
 let socket = null
 let syncGen = 0
-const cache = new Map()
+let localState = []
+let nextMutationId = 1
+const serverCache = new Map()
+const pendingOptimistic = []
 const activeSubs = new Map()
 
+function effectiveCache() {
+  const merged = new Map(serverCache)
+  for (const item of pendingOptimistic) {
+    for (const entry of item.patches) merged.set(entry.id, entry)
+  }
+  return [...merged.values()]
+}
+
+function removePending(id) {
+  const idx = pendingOptimistic.findIndex((item) => item.id === id)
+  if (idx === -1) return false
+  const [removed] = pendingOptimistic.splice(idx, 1)
+  if (removed.timer) clearTimeout(removed.timer)
+  return true
+}
+
 const run = (path, click = [], pressed = '') =>
-  render({ path, key, cache: [...cache.values()], click, pressed })
+  render({ path, key, cache: effectiveCache(), local: localState, click, pressed })
 
 const rgba = ([r, g, b, a]) => `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a})`
 
@@ -80,16 +99,33 @@ function show() {
   }
 }
 
-async function postMutation(call) {
+async function postMutation(call, pending) {
   const url = `/api/actors/${call.actor}/${encodeURIComponent(call.key)}`
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { ...headers, 'content-type': 'application/json' },
-    body: `{"action":${call.action}}`,
-  })
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` }))
-    status.textContent = body.diagnostic?.message ?? body.error
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: `{"action":${call.action}}`,
+    })
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` }))
+      status.textContent = body.diagnostic?.message ?? body.error
+      if (pending && removePending(pending.id)) show()
+      return
+    }
+    if (pending) {
+      if (pending.seenTransition) {
+        if (removePending(pending.id)) show()
+      } else {
+        pending.committed = true
+        pending.timer = setTimeout(() => {
+          if (removePending(pending.id)) show()
+        }, 1500)
+      }
+    }
+  } catch (err) {
+    status.textContent = err instanceof Error ? err.message : String(err)
+    if (pending && removePending(pending.id)) show()
   }
 }
 
@@ -114,7 +150,16 @@ function connectSync(gen = ++syncGen) {
     const msg = JSON.parse(event.data)
     if (msg.op === 'transition' && Array.isArray(msg.updates)) {
       for (const entry of msg.updates) {
-        cache.set(entry.id, entry)
+        serverCache.set(entry.id, entry)
+      }
+      for (let i = pendingOptimistic.length - 1; i >= 0; i--) {
+        const item = pendingOptimistic[i]
+        if (item.committed) {
+          if (item.timer) clearTimeout(item.timer)
+          pendingOptimistic.splice(i, 1)
+        } else {
+          item.seenTransition = true
+        }
       }
       show()
     }
@@ -146,14 +191,31 @@ function navigateTo(path) {
 async function input(click, pressed) {
   const res = run(currentPath, click, pressed)
   if (!res.ok) return
+  if (res.local_changed) {
+    localState = res.local ?? []
+    show()
+  }
   if (res.navigate && res.navigate !== currentPath) {
     const nextUrl = `${res.navigate}${location.search}`
     history.pushState(null, '', nextUrl)
     navigateTo(res.navigate)
     return
   }
-  for (const call of res.mutations ?? []) {
-    await postMutation(call)
+  const calls = res.mutations ?? []
+  const staged = []
+  let hasOptimistic = false
+  for (const call of calls) {
+    let pending = null
+    if (Array.isArray(call.optimistic) && call.optimistic.length > 0) {
+      pending = { id: nextMutationId++, patches: call.optimistic, committed: false, seenTransition: false, timer: null }
+      pendingOptimistic.push(pending)
+      hasOptimistic = true
+    }
+    staged.push([call, pending])
+  }
+  if (hasOptimistic) show()
+  for (const [call, pending] of staged) {
+    await postMutation(call, pending)
   }
 }
 

@@ -11,6 +11,13 @@ pub struct EventRow {
 @derive(std.Json)
 pub struct RecentArgs {
     pub limit: i64
+    pub filter: str
+}
+
+@derive(std.Json)
+pub struct Dashboard {
+    pub count: i64
+    pub recent_audit: Vec<actors.audit.AuditRow>
 }
 
 @derive(std.Json)
@@ -85,6 +92,12 @@ pub fn query_count(mut ctx: stack.QueryContext<State>) -> Result<i64, stack.Yiel
 
 pub fn query_recent(mut ctx: stack.QueryContext<State>, args: RecentArgs) -> Result<Vec<EventRow>, stack.Yield> {
     let limit = if args.limit <= 0 { 5 } else { args.limit }
+    if args.filter != "" && args.filter != "all" {
+        return ctx.db.query<EventRow>(
+            "SELECT id, action, count, user FROM counter_events WHERE action LIKE ? ORDER BY id DESC LIMIT ?",
+            ["${args.filter}%", "$limit"],
+        )
+    }
     ctx.db.query<EventRow>(
         "SELECT id, action, count, user FROM counter_events ORDER BY id DESC LIMIT ?",
         ["$limit"],
@@ -97,5 +110,18 @@ pub fn query_summary(mut ctx: stack.QueryContext<State>) -> Result<Summary, stac
         count: ctx.state.count,
         total_events: ctx.state.total_events,
         audit_total: audit.total,
+    })
+}
+
+pub fn query_dashboard(mut ctx: stack.QueryContext<State>) -> Result<Dashboard, stack.Yield> {
+    let recent_audit = ctx.actors.query<actors.audit.ListArgs, Vec<actors.audit.AuditRow>>(
+        "audit",
+        ctx.key.clone(),
+        "entries",
+        actors.audit.ListArgs { limit: 3 },
+    )?
+    .Ok(Dashboard {
+        count: ctx.state.count,
+        recent_audit,
     })
 }

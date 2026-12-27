@@ -1,11 +1,24 @@
 namespace routes.index_tests
 
-priv fn render(cache: Vec<stack.QueryEntry>, click: Vec<f32>, pressed: str) -> stack.ClientResponse {
+priv fn render_with(
+    cache: Vec<stack.QueryEntry>, local: Vec<stack.LocalEntry>, click: Vec<f32>, pressed: str,
+) -> stack.ClientResponse {
     stack.run_route(
-        stack.ClientRequest { path: "/", key: "main", cache: cache.clone(), click: click.clone(), pressed: pressed.clone() },
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: cache.clone(),
+            local: local.clone(),
+            click: click.clone(),
+            pressed: pressed.clone(),
+        },
         routes.index.view,
         routes.index.keymap,
     )
+}
+
+priv fn render(cache: Vec<stack.QueryEntry>, click: Vec<f32>, pressed: str) -> stack.ClientResponse {
+    render_with(cache, [], click, pressed)
 }
 
 priv fn labels(response: stack.ClientResponse) -> str {
@@ -19,7 +32,7 @@ test "the index route declares multi-actor reactive queries and renders cached d
     assert first.ok && first.wanted.len() == 3 && first.mutations.is_empty() && first.navigate == ""
     assert labels(first).contains("Count: ...")
 
-    let recent_args = std.json.encode(actors.counter.RecentArgs { limit: 4 })
+    let recent_args = std.json.encode(actors.counter.RecentArgs { limit: 4, filter: "all" })
     let recent_list: Vec<actors.counter.EventRow> = [actors.counter.EventRow { id: 1, action: "add:7", count: 7, user: "anonymous" }]
     let recent_rows = std.json.encode(recent_list)
     let cache: Vec<stack.QueryEntry> = [
@@ -33,14 +46,38 @@ test "the index route declares multi-actor reactive queries and renders cached d
     assert labels(rendered).contains("add:7 -> 7")
 }
 
-test "clicking buttons and pressing keys emit typed mutations and navigation" {
-    let first = render([], [], "")
+test "clicking buttons emits optimistic mutations, updates local state query args, and navigates" {
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("counter", "main", "count", ""), data: "7", error: "" },
+    ]
+    let first = render(cache, [], "")
     let plus = first.draw.quads.find { quad => quad.w == 48.0 }
     let .Some(button) = plus else { assert false; return }
-    let clicked = render([], [button.x + 1.0, button.y + 1.0], "")
+    let clicked = render(cache, [button.x + 1.0, button.y + 1.0], "")
     assert clicked.mutations.len() == 1
     assert clicked.mutations[0].actor == "counter"
     assert clicked.mutations[0].action == std.json.encode(actors.counter.Action.Add { by: 1 })
+    assert clicked.mutations[0].optimistic.len() == 1
+    assert clicked.mutations[0].optimistic[0].id == stack.sub_id("counter", "main", "count", "")
+    assert clicked.mutations[0].optimistic[0].data == "8"
+
+    let filter_btn = first.draw.quads.find { quad => quad.w == 92.0 && quad.h == 32.0 }
+    let .Some(fbtn) = filter_btn else { assert false; return }
+    let toggled = render([], [fbtn.x + 1.0, fbtn.y + 1.0], "")
+    assert toggled.local_changed && toggled.mutations.is_empty()
+    let after_toggle = render_with([], toggled.local, [], "")
+    assert labels(after_toggle).contains("Filter: add")
+    let expected_args = std.json.encode(actors.counter.RecentArgs { limit: 4, filter: "add" })
+    assert after_toggle.wanted.any { sub => sub.query == "recent" && sub.args == expected_args }
+
+    let limit_btn = first.draw.quads.find { quad => quad.w == 84.0 && quad.h == 32.0 }
+    let .Some(lbtn) = limit_btn else { assert false; return }
+    let bumped = render_with([], after_toggle.local, [lbtn.x + 1.0, lbtn.y + 1.0], "")
+    assert bumped.local_changed
+    let after_limit = render_with([], bumped.local, [], "")
+    assert labels(after_limit).contains("Limit: 8")
+    let expected_limit_args = std.json.encode(actors.counter.RecentArgs { limit: 8, filter: "add" })
+    assert after_limit.wanted.any { sub => sub.query == "recent" && sub.args == expected_limit_args }
 
     let down = render([], [], "down")
     assert down.mutations.len() == 1 && down.mutations[0].action == std.json.encode(actors.counter.Action.Add { by: -1 })

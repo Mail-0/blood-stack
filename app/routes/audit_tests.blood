@@ -2,7 +2,7 @@ namespace routes.audit_tests
 
 priv fn render(cache: Vec<stack.QueryEntry>, click: Vec<f32>, pressed: str) -> stack.ClientResponse {
     stack.run_route(
-        stack.ClientRequest { path: "/audit", key: "main", cache: cache.clone(), click: click.clone(), pressed: pressed.clone() },
+        stack.ClientRequest { path: "/audit", key: "main", cache: cache.clone(), local: [], click: click.clone(), pressed: pressed.clone() },
         routes.audit.view,
         routes.audit.keymap,
     )
