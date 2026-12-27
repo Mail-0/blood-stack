@@ -49,9 +49,13 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
             if by == 0 { return .Ok(false) }
             ctx.state.count += by
             let label = if by > 0 { "add:$by" } else { "sub:${0 - by}" }
-            ctx.db.exec(
-                "INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)",
-                [label.clone(), "${ctx.state.count}", ctx.auth.user.clone()],
+            db.tables.insert_counter_events(
+                mut ctx.db,
+                db.tables.NewCounterEvents {
+                    action: label.clone(),
+                    count: ctx.state.count,
+                    user: ctx.auth.user.clone(),
+                },
             )
             let _ = ctx.actors.call<actors.audit.Action, actors.audit.State>(
                 "audit",

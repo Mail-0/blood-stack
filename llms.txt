@@ -8,7 +8,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 - New backend logic: `app/actors/<name>.blood` with `State`, typed `Action` enum, `init()`, `handle(mut ctx, action) -> Result<bool, stack.Yield>`, and reactive `query_<name>(mut ctx: stack.QueryContext<State>[, args]) -> Result<T, stack.Yield>`
 - New page: `app/routes/<name>.blood` or dynamic `app/routes/<dir>/[id].blood` with `view(mut cx: stack.ViewContext) -> bloodui.Div` and `keymap(key, actor_key) -> Option<stack.MutationCall>`
-- Table: `app/db/migrations/NNNN_name.sql` (checksum-tracked in `_stack_migrations`), write with `ctx.db.exec(sql, params)`, read typed rows with `ctx.db.query<Row>(sql, params)?`; actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction
+- Table/schema: declare tables, columns, and indexes in `app/db/schema.blood` (`stack.Schema`), diff/generate migrations with `bun run db:diff` / `bun run db:generate` (`app/db/migrations/NNNN_name.sql`, checksum-tracked in `_stack_migrations`), use generated `db.tables.*` typed row structs/helpers or `ctx.db.exec`/`ctx.db.query<Row>` (validated at compile time against `app/db/schema.blood`); actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction, and `/api/sync` uses row-level/key-predicate invalidation
 - Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?`, `ctx.actors.get<TargetState>(actor, key)?`, and `ctx.actors.query<R>(actor, key, query, args)?`
 - Navigation & route params: `stack.navigate(mut app, "/counters/alpha")`, `cx.param("id")` / `cx.param_or("id", fallback)` on both web and native BloodUI
 - Auth: `app/middleware.blood` (`authorize(env, token, session)`), read `ctx.auth.user`, `ctx.auth.user_id`, `ctx.auth.roles`, `ctx.auth.has_role("admin")`
@@ -18,7 +18,8 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 - `bun run dev` (watches `app/`, `stack/`, `host/` and reloads host on change)
 - `bun run build`
-- `bun run check` (add `-- --json` for structured JSON compiler diagnostics)
+- `bun run check` (runs compile-time SQL checking + `blood check` + env separation; add `-- --json` for structured JSON diagnostics)
+- `bun run db:diff` / `bun run db:generate` (diff `app/db/schema.blood` against `app/db/migrations/*.sql` and emit the next `NNNN_<name>.sql`)
 - `bun run test`
 - `bun run deploy` (validate prod config, emit `gen/deploy/`, register Rivet Cloud runner; supports `--dry-run`, `--allow-local`, `--allow-anonymous`)
 
@@ -35,7 +36,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 ## Not there yet
 
-compile-time SQL checking, row-level SQL invalidation, OAuth/OIDC providers, canvas image rendering.
+OAuth/OIDC providers, canvas image rendering.
 
 ## Examples
 

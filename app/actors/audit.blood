@@ -33,9 +33,14 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
     match action {
         .Record { source_actor, source_key, summary } => {
             ctx.state.total += 1
-            ctx.db.exec(
-                "INSERT INTO audit_entries (source_actor, source_key, summary, user) VALUES (?, ?, ?, ?)",
-                [source_actor.clone(), source_key.clone(), summary.clone(), ctx.auth.user.clone()],
+            db.tables.insert_audit_entries(
+                mut ctx.db,
+                db.tables.NewAuditEntries {
+                    source_actor: source_actor.clone(),
+                    source_key: source_key.clone(),
+                    summary: summary.clone(),
+                    user: ctx.auth.user.clone(),
+                },
             )
             .Ok(true)
         }

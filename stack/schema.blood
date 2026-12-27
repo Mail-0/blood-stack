@@ -1,0 +1,107 @@
+namespace stack
+
+@derive(std.Json, Copy, Eq)
+pub enum ColumnType {
+    Int
+    Text
+    Real
+    Bool
+    Blob
+}
+
+pub fn ColumnType.to_sql(kind: ColumnType) -> str {
+    match kind {
+        .Int => "INTEGER"
+        .Text => "TEXT"
+        .Real => "REAL"
+        .Bool => "INTEGER"
+        .Blob => "BLOB"
+    }
+}
+
+@derive(std.Json)
+pub struct Column {
+    pub name: str
+    pub kind: ColumnType
+    pub primary_key: bool = false
+    pub autoincrement: bool = false
+    pub nullable: bool = false
+    pub unique: bool = false
+    pub default_sql: str = ""
+}
+
+pub fn Column.to_sql(col: Column) -> str {
+    let sql = "${col.name} ${col.kind.to_sql()}"
+    if col.primary_key {
+        sql = "$sql PRIMARY KEY"
+        if col.autoincrement {
+            sql = "$sql AUTOINCREMENT"
+        }
+    } else if !col.nullable {
+        sql = "$sql NOT NULL"
+    }
+    if col.unique && !col.primary_key {
+        sql = "$sql UNIQUE"
+    }
+    if col.default_sql != "" {
+        sql = "$sql DEFAULT ${col.default_sql}"
+    }
+    sql
+}
+
+priv fn join_parts(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out = "$out$sep"
+        }
+        out = "$out${parts[i]}"
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct Index {
+    pub name: str
+    pub columns: Vec<str>
+    pub unique: bool = false
+}
+
+pub fn Index.create_sql(idx: Index, table: str) -> str {
+    let prefix = if idx.unique { "CREATE UNIQUE INDEX IF NOT EXISTS" } else { "CREATE INDEX IF NOT EXISTS" }
+    let cols = join_parts(idx.columns, ", ")
+    "$prefix ${idx.name} ON $table ($cols)"
+}
+
+@derive(std.Json)
+pub struct Table {
+    pub name: str
+    pub columns: Vec<Column>
+    pub indexes: Vec<Index> = []
+}
+
+pub fn Table.create_sql(table: Table) -> str {
+    let defs: Vec<str> = []
+    for i in 0..table.columns.len() {
+        defs.push("    ${table.columns[i].to_sql()}")
+    }
+    let body = join_parts(defs, ",\n")
+    "CREATE TABLE IF NOT EXISTS ${table.name} (\n$body\n)"
+}
+
+@derive(std.Json)
+pub struct Schema {
+    pub tables: Vec<Table>
+}
+
+pub fn schema_ddl(schema: Schema) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..schema.tables.len() {
+        let tbl = schema.tables[i]
+        out.push(tbl.create_sql())
+        for j in 0..tbl.indexes.len() {
+            out.push(tbl.indexes[j].create_sql(tbl.name))
+        }
+    }
+    out
+}
