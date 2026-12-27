@@ -1,0 +1,229 @@
+namespace actors.board
+
+@derive(std.Json)
+pub struct NoteRow {
+    pub id: str
+    pub title: str
+    pub body: str
+    pub author: str
+    pub updated_by: str
+    pub revision: i64
+    pub pinned: i64
+}
+
+@derive(std.Json)
+pub struct ListArgs {
+    pub search: str = ""
+    pub only_pinned: bool = false
+}
+
+@derive(std.Json)
+pub struct NoteArgs {
+    pub id: str
+}
+
+@derive(std.Json)
+pub struct Overview {
+    pub note_count: i64
+    pub activity_total: i64
+    pub last_updated_by: str
+}
+
+@derive(std.Json)
+pub struct State {
+    pub note_count: i64
+    pub next_seq: i64
+    pub last_updated_by: str
+}
+
+@derive(std.Json)
+pub enum Action {
+    CreateNote { id: str, title: str, body: str }
+    UpdateNote { id: str, title: str, body: str, expected_revision: i64 }
+    TogglePin { id: str }
+    DeleteNote { id: str }
+}
+
+pub fn init() -> State {
+    State { note_count: 0, next_seq: 1, last_updated_by: "" }
+}
+
+priv fn sanitize_id(raw: str, seq: i64) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "" { return "note-$seq" }
+    let out: Vec<u8> = []
+    for byte in std.bytes.of_str(trimmed) {
+        let ok = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+            || byte == 45
+            || byte == 95
+        if ok {
+            out.push(byte)
+        } else if byte == 32 {
+            out.push(45)
+        }
+    }
+    if out.is_empty() { return "note-$seq" }
+    let decoded: Option<str> = try { std.text.from_utf8(out)? }
+    decoded ?? "note-$seq"
+}
+
+pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
+    match action {
+        .CreateNote { id, title, body } => {
+            let clean_title = title.trim().clone()
+            if clean_title == "" { return .Ok(false) }
+            let note_id = sanitize_id(id, ctx.state.next_seq)
+            let existing = ctx.db.query<NoteRow>(
+                "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE id = ?",
+                [note_id.clone()],
+            )?
+            if !existing.is_empty() { return .Ok(false) }
+            let author = ctx.auth.user.clone()
+            ctx.db.exec(
+                "INSERT INTO notes (id, title, body, author, updated_by, revision, pinned) VALUES (?, ?, ?, ?, ?, 1, 0)",
+                [note_id.clone(), clean_title.clone(), body.clone(), author.clone(), author.clone()],
+            )
+            let _ = ctx.actors.call<actors.activity.Action, actors.activity.State>(
+                "activity",
+                ctx.key.clone(),
+                actors.activity.Action.Record {
+                    note_id: note_id.clone(),
+                    actor_user: author.clone(),
+                    summary: "created \"$clean_title\"",
+                },
+            )?
+            ctx.state.note_count += 1
+            ctx.state.next_seq += 1
+            ctx.state.last_updated_by = author
+            .Ok(true)
+        }
+        .UpdateNote { id, title, body, expected_revision } => {
+            let clean_title = title.trim().clone()
+            if clean_title == "" { return .Ok(false) }
+            let rows = ctx.db.query<NoteRow>(
+                "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE id = ?",
+                [id.clone()],
+            )?
+            if rows.is_empty() { return .Ok(false) }
+            let current = rows[0].clone()
+            if expected_revision > 0 && current.revision != expected_revision {
+                return .Ok(false)
+            }
+            let next_rev = current.revision + 1
+            let editor = ctx.auth.user.clone()
+            ctx.db.exec(
+                "UPDATE notes SET title = ?, body = ?, updated_by = ?, revision = ? WHERE id = ?",
+                [clean_title.clone(), body.clone(), editor.clone(), "$next_rev", id.clone()],
+            )
+            let _ = ctx.actors.call<actors.activity.Action, actors.activity.State>(
+                "activity",
+                ctx.key.clone(),
+                actors.activity.Action.Record {
+                    note_id: id.clone(),
+                    actor_user: editor.clone(),
+                    summary: "edited \"$clean_title\" (rev $next_rev)",
+                },
+            )?
+            ctx.state.last_updated_by = editor
+            .Ok(true)
+        }
+        .TogglePin { id } => {
+            let rows = ctx.db.query<NoteRow>(
+                "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE id = ?",
+                [id.clone()],
+            )?
+            if rows.is_empty() { return .Ok(false) }
+            let current = rows[0].clone()
+            let next_pin: i64 = if current.pinned == 0 { 1 } else { 0 }
+            let editor = ctx.auth.user.clone()
+            ctx.db.exec(
+                "UPDATE notes SET pinned = ?, updated_by = ? WHERE id = ?",
+                ["$next_pin", editor.clone(), id.clone()],
+            )
+            let verb = if next_pin == 1 { "pinned" } else { "unpinned" }
+            let _ = ctx.actors.call<actors.activity.Action, actors.activity.State>(
+                "activity",
+                ctx.key.clone(),
+                actors.activity.Action.Record {
+                    note_id: id.clone(),
+                    actor_user: editor.clone(),
+                    summary: "$verb \"${current.title}\"",
+                },
+            )?
+            ctx.state.last_updated_by = editor
+            .Ok(true)
+        }
+        .DeleteNote { id } => {
+            let rows = ctx.db.query<NoteRow>(
+                "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE id = ?",
+                [id.clone()],
+            )?
+            if rows.is_empty() { return .Ok(false) }
+            let current = rows[0].clone()
+            let can_delete = ctx.auth.has_role("admin")
+                || ctx.auth.has_role("dev")
+                || current.author == ctx.auth.user
+            if !can_delete { return .Ok(false) }
+            ctx.db.exec("DELETE FROM notes WHERE id = ?", [id.clone()])
+            let editor = ctx.auth.user.clone()
+            let _ = ctx.actors.call<actors.activity.Action, actors.activity.State>(
+                "activity",
+                ctx.key.clone(),
+                actors.activity.Action.Record {
+                    note_id: id.clone(),
+                    actor_user: editor.clone(),
+                    summary: "deleted \"${current.title}\"",
+                },
+            )?
+            if ctx.state.note_count > 0 { ctx.state.note_count -= 1 }
+            ctx.state.last_updated_by = editor
+            .Ok(true)
+        }
+    }
+}
+
+pub fn query_list(mut ctx: stack.QueryContext<State>, args: ListArgs) -> Result<Vec<NoteRow>, stack.Yield> {
+    let q = args.search.trim().clone()
+    if args.only_pinned && q != "" {
+        return ctx.db.query<NoteRow>(
+            "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE pinned = 1 AND (title LIKE ? OR body LIKE ?) ORDER BY pinned DESC, revision DESC, id ASC",
+            ["%$q%", "%$q%"],
+        )
+    }
+    if args.only_pinned {
+        return ctx.db.query<NoteRow>(
+            "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE pinned = 1 ORDER BY revision DESC, id ASC",
+            [],
+        )
+    }
+    if q != "" {
+        return ctx.db.query<NoteRow>(
+            "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE title LIKE ? OR body LIKE ? ORDER BY pinned DESC, revision DESC, id ASC",
+            ["%$q%", "%$q%"],
+        )
+    }
+    ctx.db.query<NoteRow>(
+        "SELECT id, title, body, author, updated_by, revision, pinned FROM notes ORDER BY pinned DESC, revision DESC, id ASC",
+        [],
+    )
+}
+
+pub fn query_note(mut ctx: stack.QueryContext<State>, args: NoteArgs) -> Result<Option<NoteRow>, stack.Yield> {
+    let rows = ctx.db.query<NoteRow>(
+        "SELECT id, title, body, author, updated_by, revision, pinned FROM notes WHERE id = ?",
+        [args.id.clone()],
+    )?
+    if rows.is_empty() { return .Ok(.None) }
+    .Ok(.Some(rows[0].clone()))
+}
+
+pub fn query_overview(mut ctx: stack.QueryContext<State>) -> Result<Overview, stack.Yield> {
+    let activity_total = ctx.actors.query_noargs<i64>("activity", ctx.key.clone(), "total")?
+    .Ok(Overview {
+        note_count: ctx.state.note_count,
+        activity_total,
+        last_updated_by: ctx.state.last_updated_by.clone(),
+    })
+}

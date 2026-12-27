@@ -1,9 +1,14 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const root = resolve(import.meta.dir, '..')
+const frameworkRoot = resolve(import.meta.dir, '..')
+let root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
+
+export function setProjectRoot(dir?: string) {
+  root = dir ? resolve(frameworkRoot, dir) : frameworkRoot
+}
 
 export type Diagnostic = {
   source: 'compiler' | 'wasm' | 'host' | 'db' | 'cli'
@@ -145,6 +150,16 @@ export function generate() {
   const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
   const queriesManifest = Object.fromEntries(actors.map((a) => [a, actorQueries[a].map((q) => q.name)]))
   mkdirSync(join(root, 'gen'), { recursive: true })
+  if (root !== frameworkRoot) {
+    const stackSrc = join(frameworkRoot, 'stack')
+    const stackDst = join(root, 'gen/stack')
+    mkdirSync(stackDst, { recursive: true })
+    for (const file of readdirSync(stackSrc)) {
+      if (file.endsWith('.blood')) {
+        writeFileSync(join(stackDst, file), readFileSync(join(stackSrc, file), 'utf8'))
+      }
+    }
+  }
   writeFileSync(
     join(root, 'gen/manifest.json'),
     JSON.stringify({ actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest }, null, 2),
@@ -334,10 +349,15 @@ export function bloodEnv(): Record<string, string> {
   const env: Record<string, string> = { ...(process.env as Record<string, string>), BLOOD_TOOLCHAIN_AUTO: '1' }
   env.PATH = `${join(homedir(), '.blood/toolchains/v0.0.25')}:${env.PATH}:${join(homedir(), '.blood/bin')}`
   if (!env.BLOOD_WASM_LD && !Bun.which('wasm-ld')) {
-    const sysroot = Bun.spawnSync(['rustc', '--print', 'sysroot']).stdout.toString().trim()
-    const host = Bun.spawnSync(['rustc', '-vV']).stdout.toString().match(/host: (\S+)/)?.[1]
-    const bundled = `${sysroot}/lib/rustlib/${host}/bin/gcc-ld/wasm-ld`
-    if (existsSync(bundled)) env.BLOOD_WASM_LD = bundled
+    const versioned = Bun.which('wasm-ld-19') ?? Bun.which('wasm-ld-18')
+    if (versioned) {
+      env.BLOOD_WASM_LD = versioned
+    } else if (Bun.which('rustc')) {
+      const sysroot = Bun.spawnSync(['rustc', '--print', 'sysroot']).stdout.toString().trim()
+      const host = Bun.spawnSync(['rustc', '-vV']).stdout.toString().match(/host: (\S+)/)?.[1]
+      const bundled = `${sysroot}/lib/rustlib/${host}/bin/gcc-ld/wasm-ld`
+      if (existsSync(bundled)) env.BLOOD_WASM_LD = bundled
+    }
   }
   if (!env.BLOOD_CC && Bun.which('clang-19')) env.BLOOD_CC = 'clang-19'
   return env
@@ -538,10 +558,11 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
   const url = `http://127.0.0.1:${ports.gateway}`
   if (await fetch(`${url}/health`).then(() => true, () => false)) throw new Error(`port ${ports.gateway} is already in use`)
   const jsonHost = extra.STACK_JSON === '1' || process.env.STACK_JSON === '1'
-  const child = Bun.spawn(['bun', join(root, 'host/host.ts')], {
+  const child = Bun.spawn(['bun', join(frameworkRoot, 'host/host.ts')], {
     cwd: root,
     env: {
       ...process.env,
+      STACK_PROJECT_DIR: root,
       ...extra,
       STACK_PORT: String(ports.gateway),
       STACK_RUNNER_PORT: String(ports.runner),
@@ -624,13 +645,13 @@ async function runDev(jsonMode: boolean) {
   }
 
   const watchers = [
-    ...['app', 'stack'].map((dir) =>
+    ...['app', 'stack'].filter((dir) => existsSync(join(root, dir))).map((dir) =>
       watch(join(root, dir), { recursive: true }, (_event, filename) => {
         if (!filename) return
         if (filename.endsWith('.blood') || filename.endsWith('.sql')) schedule('wasm')
       }),
     ),
-    watch(join(root, 'host'), { recursive: true }, (_event, filename) => {
+    watch(join(frameworkRoot, 'host'), { recursive: true }, (_event, filename) => {
       if (filename?.endsWith('.ts')) schedule('host')
     }),
   ]
@@ -977,8 +998,20 @@ CMD ["bun", "host/host.ts"]
 }
 
 async function main(args: string[]) {
+  const dirIdx = args.indexOf('--dir')
+  if (dirIdx !== -1 && args[dirIdx + 1]) {
+    setProjectRoot(args[dirIdx + 1])
+  }
   const jsonMode = args.includes('--json') || process.env.STACK_JSON === '1'
-  const command = args.find((a) => !a.startsWith('-'))
+  const positional: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--dir') {
+      i++
+      continue
+    }
+    if (!args[i].startsWith('-')) positional.push(args[i])
+  }
+  const command = positional[0]
   generate()
   if (command === 'check') {
     const result = await runBloodCheck(jsonMode)
