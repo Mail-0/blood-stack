@@ -134,7 +134,7 @@ export function resolveDeployTarget(args: string[]): { target: DeployTarget | nu
     }
   }
   const image = flagValue(args, '--image') ?? process.env.STACK_IMAGE ?? ''
-  if (process.env.RAILWAY_API_TOKEN && (process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PROJECT_ID)) {
+  if ((process.env.RAILWAY_API_TOKEN || process.env.RAILWAY_PROJECT_TOKEN) && (process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PROJECT_ID)) {
     return { target: 'railway' }
   }
   if (process.env.RIVET_CLOUD_TOKEN && process.env.RIVET_CLOUD_PROJECT && image) {
@@ -239,18 +239,19 @@ async function railwayGraphql<T>(
   token: string,
   query: string,
   variables: Record<string, unknown> = {},
+  useProjectHeader = false,
 ): Promise<{ ok: true; data: T } | { ok: false; diagnostic: Diagnostic }> {
   const apiUrl = process.env.RAILWAY_API_URL ?? 'https://backboard.railway.com/graphql/v2'
+  const send = async (asProject: boolean) => {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      ...(asProject ? { 'Project-Access-Token': token } : { authorization: `Bearer ${token}` }),
+    }
+    return fetch(apiUrl, { method: 'POST', headers, body: JSON.stringify({ query, variables }) })
+  }
   let res: Response
   try {
-    res = await fetch(apiUrl, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ query, variables }),
-    })
+    res = await send(useProjectHeader)
   } catch (err) {
     return {
       ok: false,
@@ -258,6 +259,9 @@ async function railwayGraphql<T>(
     }
   }
   if (!res.ok) {
+    if (!useProjectHeader && (res.status === 401 || res.status === 403)) {
+      return railwayGraphql(token, query, variables, true)
+    }
     return {
       ok: false,
       diagnostic: makeDiag('railway_api_failed', `Railway API returned HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`),
@@ -265,9 +269,13 @@ async function railwayGraphql<T>(
   }
   const body = (await res.json()) as { data?: T; errors?: Array<{ message?: string }> }
   if (body.errors && body.errors.length > 0) {
+    const msg = body.errors.map((e) => e.message).join('; ')
+    if (!useProjectHeader && /not authorized|unauthorized/i.test(msg)) {
+      return railwayGraphql(token, query, variables, true)
+    }
     return {
       ok: false,
-      diagnostic: makeDiag('railway_api_failed', `Railway API error: ${body.errors.map((e) => e.message).join('; ')}`),
+      diagnostic: makeDiag('railway_api_failed', `Railway API error: ${msg}`),
     }
   }
   if (!body.data) {
@@ -278,26 +286,27 @@ async function railwayGraphql<T>(
 
 async function deployToRailway(opts: {
   token: string
+  useProjectHeader: boolean
   projectId: string
   environmentId: string
   serviceId: string
   serviceName: string
   image: string
-  repo: string
   runnerUrl: string
   runtimeEnv: Record<string, string>
 }): Promise<{ ok: true; runnerUrl: string; serviceId: string; deploymentId: string } | { ok: false; diagnostic: Diagnostic }> {
   let { projectId, environmentId, serviceId } = opts
+  const gql = <T,>(query: string, variables: Record<string, unknown> = {}) =>
+    railwayGraphql<T>(opts.token, query, variables, opts.useProjectHeader)
 
   if (!environmentId || !serviceId) {
-    const projectRes = await railwayGraphql<{
+    const projectRes = await gql<{
       project?: {
         id: string
         environments?: { edges?: Array<{ node: { id: string; name: string } }> }
         services?: { edges?: Array<{ node: { id: string; name: string } }> }
       }
     }>(
-      opts.token,
       `query ProjectInfo($id: String!) {
         project(id: $id) {
           id
@@ -326,16 +335,16 @@ async function deployToRailway(opts: {
       if (existing) {
         serviceId = existing.id
       } else {
-        const created = await railwayGraphql<{ serviceCreate?: { id: string } }>(
-          opts.token,
+        const created = await gql<{ serviceCreate?: { id: string } }>(
           `mutation CreateService($input: ServiceCreateInput!) {
             serviceCreate(input: $input) { id }
           }`,
           {
             input: {
               projectId,
+              environmentId,
               name: opts.serviceName,
-              ...(opts.image ? { source: { image: opts.image } } : opts.repo ? { source: { repo: opts.repo } } : {}),
+              ...(opts.image ? { source: { image: opts.image } } : {}),
             },
           },
         )
@@ -349,8 +358,7 @@ async function deployToRailway(opts: {
   }
 
   if (opts.image) {
-    const updateRes = await railwayGraphql<{ serviceInstanceUpdate?: boolean }>(
-      opts.token,
+    const updateRes = await gql<{ serviceInstanceUpdate?: boolean }>(
       `mutation UpdateService($serviceId: String!, $environmentId: String!, $input: ServiceInstanceUpdateInput!) {
         serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input)
       }`,
@@ -365,13 +373,12 @@ async function deployToRailway(opts: {
 
   let effectiveRunnerUrl = opts.runnerUrl
   if (!effectiveRunnerUrl) {
-    const domainsRes = await railwayGraphql<{
+    const domainsRes = await gql<{
       domains?: {
         serviceDomains?: Array<{ domain: string }>
         customDomains?: Array<{ domain: string }>
       }
     }>(
-      opts.token,
       `query ServiceDomains($projectId: String!, $environmentId: String!, $serviceId: String!) {
         domains(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) {
           serviceDomains { domain }
@@ -387,8 +394,7 @@ async function deployToRailway(opts: {
     if (existingDomain) {
       effectiveRunnerUrl = `https://${existingDomain}`
     } else {
-      const createdDomain = await railwayGraphql<{ serviceDomainCreate?: { domain: string } }>(
-        opts.token,
+      const createdDomain = await gql<{ serviceDomainCreate?: { domain: string } }>(
         `mutation CreateDomain($input: ServiceDomainCreateInput!) {
           serviceDomainCreate(input: $input) { domain }
         }`,
@@ -404,13 +410,15 @@ async function deployToRailway(opts: {
   }
 
   const variables = {
+    STACK_AUTH_TOKEN: '',
+    STACK_AUTH_SECRET: '',
+    STACK_USERS: '',
     ...opts.runtimeEnv,
     STACK_PROD: '1',
     STACK_HOST: '0.0.0.0',
     STACK_RUNNER_URL: effectiveRunnerUrl,
   }
-  const varsRes = await railwayGraphql<{ variableCollectionUpsert?: boolean }>(
-    opts.token,
+  const varsRes = await gql<{ variableCollectionUpsert?: boolean }>(
     `mutation UpsertVars($input: VariableCollectionUpsertInput!) {
       variableCollectionUpsert(input: $input)
     }`,
@@ -426,8 +434,7 @@ async function deployToRailway(opts: {
   )
   if (!varsRes.ok) return varsRes
 
-  const deployRes = await railwayGraphql<{ serviceInstanceDeployV2?: string }>(
-    opts.token,
+  const deployRes = await gql<{ serviceInstanceDeployV2?: string }>(
     `mutation TriggerDeploy($serviceId: String!, $environmentId: String!) {
       serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId)
     }`,
@@ -443,8 +450,7 @@ async function deployToRailway(opts: {
   const pollMs = Number(process.env.STACK_DEPLOY_POLL_MS ?? 3_000)
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const statusRes = await railwayGraphql<{ deployment?: { id: string; status: string } }>(
-      opts.token,
+    const statusRes = await gql<{ deployment?: { id: string; status: string } }>(
       `query DeploymentStatus($id: String!) {
         deployment(id: $id) { id status }
       }`,
@@ -940,15 +946,15 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   }
 
   if (target === 'railway') {
-    if (!process.env.RAILWAY_API_TOKEN) {
-      diagnostics.push(makeDiag('missing_railway_token', 'RAILWAY_API_TOKEN is required for --target railway'))
+    if (!process.env.RAILWAY_API_TOKEN && !process.env.RAILWAY_PROJECT_TOKEN) {
+      diagnostics.push(makeDiag('missing_railway_token', 'RAILWAY_API_TOKEN or RAILWAY_PROJECT_TOKEN is required for --target railway'))
     }
     if (!process.env.RAILWAY_PROJECT_ID) {
       diagnostics.push(makeDiag('missing_railway_project', 'RAILWAY_PROJECT_ID is required for --target railway'))
     }
-    if (!image && !process.env.RAILWAY_REPO && !process.env.RAILWAY_SERVICE_ID) {
+    if (!image && !process.env.RAILWAY_SERVICE_ID) {
       diagnostics.push(
-        makeDiag('missing_railway_source', 'set STACK_IMAGE/--image, RAILWAY_REPO, or an existing RAILWAY_SERVICE_ID for --target railway'),
+        makeDiag('missing_railway_source', 'set STACK_IMAGE/--image or an existing RAILWAY_SERVICE_ID for --target railway'),
       )
     }
   }
@@ -1080,14 +1086,16 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     }
 
     if (target === 'railway') {
+      const useProjectHeader = Boolean(process.env.RAILWAY_PROJECT_TOKEN && !process.env.RAILWAY_API_TOKEN)
+      const railToken = process.env.RAILWAY_API_TOKEN || process.env.RAILWAY_PROJECT_TOKEN || ''
       const railRes = await deployToRailway({
-        token: process.env.RAILWAY_API_TOKEN!,
+        token: railToken,
+        useProjectHeader,
         projectId: process.env.RAILWAY_PROJECT_ID ?? '',
         environmentId: process.env.RAILWAY_ENVIRONMENT_ID ?? '',
         serviceId: process.env.RAILWAY_SERVICE_ID ?? '',
         serviceName: process.env.RAILWAY_SERVICE_NAME ?? 'blood-stack',
         image,
-        repo: process.env.RAILWAY_REPO ?? '',
         runnerUrl,
         runtimeEnv,
       })
