@@ -1,19 +1,88 @@
 namespace actors.counter
 
 @derive(std.Json)
-pub struct State {
+pub struct EventRow {
+    pub id: i64
+    pub action: str
     pub count: i64
+    pub user: str
 }
 
-pub fn init() -> State { State { count: 0 } }
+@derive(std.Json)
+pub struct State {
+    pub count: i64
+    pub total_events: i64
+    pub last_audit_count: i64
+    pub recent: Vec<EventRow>
+}
 
-pub fn handle(mut ctx: stack.Context<State>, action: str) -> bool {
+@derive(std.Json, Copy)
+pub enum Action {
+    Add { by: i64 }
+    Reset
+    LoadHistory { limit: i64 }
+    SyncAudit
+}
+
+pub fn init() -> State {
+    State { count: 0, total_events: 0, last_audit_count: 0, recent: [] }
+}
+
+pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
     match action {
-        "increment" => ctx.state.count += 1
-        "decrement" => ctx.state.count -= 1
-        "reset" => ctx.state.count = 0
-        _ => return false
+        .Add { by } => {
+            if by == 0 { return .Ok(false) }
+            ctx.state.count += by
+            let label = if by > 0 { "add:$by" } else { "sub:${0 - by}" }
+            ctx.db.exec(
+                "INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)",
+                [label.clone(), "${ctx.state.count}", ctx.auth.user.clone()],
+            )
+            let audit = ctx.actors.call<actors.audit.Action, actors.audit.State>(
+                "audit",
+                ctx.key.clone(),
+                actors.audit.Action.Record {
+                    source_actor: "counter",
+                    source_key: ctx.key.clone(),
+                    summary: "$label -> ${ctx.state.count}",
+                },
+            )?
+            ctx.state.last_audit_count = audit.total
+            ctx.state.total_events += 1
+            .Ok(true)
+        }
+        .Reset => {
+            ctx.state.count = 0
+            ctx.db.exec(
+                "INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)",
+                ["reset", "0", ctx.auth.user.clone()],
+            )
+            let audit = ctx.actors.call<actors.audit.Action, actors.audit.State>(
+                "audit",
+                ctx.key.clone(),
+                actors.audit.Action.Record {
+                    source_actor: "counter",
+                    source_key: ctx.key.clone(),
+                    summary: "reset -> 0",
+                },
+            )?
+            ctx.state.last_audit_count = audit.total
+            ctx.state.total_events += 1
+            .Ok(true)
+        }
+        .LoadHistory { limit } => {
+            if limit <= 0 { return .Ok(false) }
+            let rows = ctx.db.query<EventRow>(
+                "SELECT id, action, count, user FROM counter_events ORDER BY id DESC LIMIT ?",
+                ["$limit"],
+            )?
+            ctx.state.recent = move rows
+            .Ok(true)
+        }
+        .SyncAudit => {
+            let audit = ctx.actors.get<actors.audit.State>("audit", ctx.key.clone())?
+            ctx.state.last_audit_count = audit.total
+            .Ok(true)
+        }
     }
-    ctx.db.exec("INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)", [action.clone(), "${ctx.state.count}", ctx.auth.user.clone()])
-    true
 }

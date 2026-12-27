@@ -1,0 +1,30 @@
+namespace routes.audit_tests
+
+priv fn render(state: str, click: Vec<f32>, key: str) -> stack.ClientResponse {
+    stack.run_route<actors.audit.State, actors.audit.Action>(
+        stack.ClientRequest { path: "/audit", state: state.clone(), click: click.clone(), key: key.clone() },
+        routes.audit.actor(),
+        actors.audit.init,
+        routes.audit.view,
+        routes.audit.keymap,
+    )
+}
+
+priv fn labels(response: stack.ClientResponse) -> str {
+    let out = ""
+    for label in response.draw.texts { out = "$out|${label.text}" }
+    out
+}
+
+test "the audit route renders entries and navigates back to index" {
+    let first = render("", [], "")
+    assert first.ok && first.actor == "audit" && labels(first).contains("Audit log: 0")
+
+    let load_key = render("", [], "l")
+    assert load_key.actions.len() == 1 && load_key.actions[0] == std.json.encode(actors.audit.Action.Load { limit: 5 })
+
+    let nav_btn = first.draw.quads.find { quad => quad.w == 80.0 && quad.h == 32.0 }
+    let .Some(home_nav) = nav_btn else { assert false; return }
+    let navigated = render("", [home_nav.x + 1.0, home_nav.y + 1.0], "")
+    assert navigated.navigate == "/"
+}

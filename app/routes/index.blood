@@ -2,28 +2,65 @@ namespace routes.index
 
 pub fn actor() -> str { "counter" }
 
-pub fn keymap(key: str) -> Option<str> {
+pub fn keymap(key: str) -> Option<actors.counter.Action> {
     match key {
-        "up" | "+" | "=" => .Some("increment")
-        "down" | "-" => .Some("decrement")
-        "r" => .Some("reset")
+        "up" | "+" | "=" => .Some(.Add { by: 1 })
+        "down" | "-" => .Some(.Add { by: -1 })
+        "r" => .Some(.Reset)
+        "h" => .Some(.LoadHistory { limit: 5 })
         _ => .None
     }
 }
 
-priv fn increment(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { stack.send(mut app, "increment") }
-priv fn decrement(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { stack.send(mut app, "decrement") }
+priv fn add_one(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.send(mut app, actors.counter.Action.Add { by: 1 })
+}
 
-priv fn button(move id: str, move label: str, listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool) -> bloodui.Div {
-    bloodui.div().id(bloodui.ElementId.new(id)).size(.Px(48.0), .Px(32.0)).bg(bloodui.rgb(0x2563eb))
+priv fn add_five(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.send(mut app, actors.counter.Action.Add { by: 5 })
+}
+
+priv fn sub_one(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.send(mut app, actors.counter.Action.Add { by: -1 })
+}
+
+priv fn load_history(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.send(mut app, actors.counter.Action.LoadHistory { limit: 3 })
+}
+
+priv fn go_audit(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.navigate(mut app, "/audit")
+}
+
+priv fn button(
+    move id: str, move label: str, width: f32, bg: u32,
+    listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool,
+) -> bloodui.Div {
+    bloodui.div().id(bloodui.ElementId.new(id)).size(.Px(width), .Px(32.0)).bg(bloodui.rgb(bg))
         .flex().items_center().justify_center()
         .on_click(listener).child(bloodui.text(label))
 }
 
 pub fn view(state: actors.counter.State) -> bloodui.Div {
-    bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(320.0), .Px(200.0))
+    let nav = bloodui.div().flex().flex_row().gap(8.0)
+        .child(bloodui.div().size(.Px(80.0), .Px(28.0)).bg(bloodui.rgb(0x1d4ed8)).flex().items_center().justify_center().child(bloodui.text("Counter")))
+        .child(button("nav-audit", "Audit", 80.0, 0x374151, go_audit))
+
+    let actions = bloodui.div().flex().flex_row().gap(8.0)
+        .child(button("increment", "+1", 48.0, 0x2563eb, add_one))
+        .child(button("add-five", "+5", 48.0, 0x2563eb, add_five))
+        .child(button("decrement", "-1", 48.0, 0x2563eb, sub_one))
+        .child(button("history", "History", 72.0, 0x4b5563, load_history))
+
+    let root = bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(420.0), .Px(280.0))
         .bg(bloodui.rgb(0x111827)).text_color(bloodui.rgb(0xf9fafb))
+        .child(nav)
         .child(bloodui.text("Count: ${state.count}"))
-        .child(button("increment", "+1", increment))
-        .child(button("decrement", "-1", decrement))
+        .child(bloodui.text("Audit entries: ${state.last_audit_count}"))
+        .child(actions)
+
+    for row in state.recent {
+        root = root.child(bloodui.text("#${row.id} ${row.action} -> ${row.count} (${row.user})"))
+    }
+    root
 }

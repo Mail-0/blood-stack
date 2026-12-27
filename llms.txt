@@ -6,33 +6,41 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 ## Where things go
 
-- New backend logic: `app/actors/<name>.blood` with `State`, `init()`, `handle(mut ctx, action) -> bool`
-- New page: `app/routes/<name>.blood` with `actor()`, `view(state)`, `keymap(key)`
-- Table: `app/db/migrations/NNNN_name.sql`, write with `ctx.db.exec(sql, params)`
+- New backend logic: `app/actors/<name>.blood` with `State`, typed `Action` enum, `init()`, `handle(mut ctx, action) -> Result<bool, stack.Yield>`
+- New page: `app/routes/<name>.blood` with `actor()`, `view(state)`, `keymap(key) -> Option<Action>`
+- Table: `app/db/migrations/NNNN_name.sql` (checksum-tracked in `_stack_migrations`), write with `ctx.db.exec(sql, params)`, read typed rows with `ctx.db.query<Row>(sql, params)?`
+- Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?` and `ctx.actors.get<TargetState>(actor, key)?`
+- Navigation: `stack.navigate(mut app, "/path")` on both web and native BloodUI
 - Auth: `app/middleware.blood`, read `ctx.auth.user`
 - Secret or config: add a `pub NAME: str` field to `app/env.blood`, read `ctx.env.NAME`
 
 ## Commands
 
-- `bun run dev`
+- `bun run dev` (watches `app/`, `stack/`, `host/` and reloads host on change)
 - `bun run build`
+- `bun run check` (add `-- --json` for structured JSON compiler diagnostics)
 - `bun run test`
 
 ## HTTP API
 
 - `GET /api/actors/{actor}/{key}` returns `{"state": "<json>"}`
-- `POST` same path with `{"action": "..."}` and `content-type: application/json`
+- `POST` same path with `{"action": <typed JSON>}` and `content-type: application/json`
+- Errors return `{"error": "<code>", "diagnostic": {"source", "severity", "code", "message", "actor", "key"}}`
 - `GET .../live?token=` is a WebSocket that pushes `{"state": "<json>"}`
 - `authorization: Bearer <token>` when `STACK_AUTH_TOKEN` is set
 
 ## Not there yet
 
-db reads, actor-to-actor calls, action payloads, sessions, file watching, deploy.
+sessions/users/roles, compile-time SQL checking, deploy.
 
 ## Examples
 
 - app/actors/counter.blood
+- app/actors/audit.blood
 - app/routes/index.blood
+- app/routes/audit.blood
 - app/actors/counter_tests.blood
+- app/actors/audit_tests.blood
 - app/routes/index_tests.blood
+- app/routes/audit_tests.blood
 - tests/counter_e2e_tests.blood

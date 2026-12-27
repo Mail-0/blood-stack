@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "bun cli/stack.ts dev",
     "build": "bun cli/stack.ts build",
+    "check": "bun cli/stack.ts check",
     "test": "bun cli/stack.ts test"
   },
   "dependencies": {

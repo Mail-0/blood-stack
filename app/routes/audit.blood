@@ -1,0 +1,53 @@
+namespace routes.audit
+
+pub fn actor() -> str { "audit" }
+
+pub fn keymap(key: str) -> Option<actors.audit.Action> {
+    match key {
+        "l" => .Some(.Load { limit: 5 })
+        "c" => .Some(.Clear)
+        _ => .None
+    }
+}
+
+priv fn load_entries(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.send(mut app, actors.audit.Action.Load { limit: 5 })
+}
+
+priv fn clear_entries(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.send(mut app, actors.audit.Action.Clear)
+}
+
+priv fn go_home(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.navigate(mut app, "/")
+}
+
+priv fn button(
+    move id: str, move label: str, width: f32, bg: u32,
+    listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool,
+) -> bloodui.Div {
+    bloodui.div().id(bloodui.ElementId.new(id)).size(.Px(width), .Px(32.0)).bg(bloodui.rgb(bg))
+        .flex().items_center().justify_center()
+        .on_click(listener).child(bloodui.text(label))
+}
+
+pub fn view(state: actors.audit.State) -> bloodui.Div {
+    let nav = bloodui.div().flex().flex_row().gap(8.0)
+        .child(button("nav-counter", "Counter", 80.0, 0x374151, go_home))
+        .child(bloodui.div().size(.Px(80.0), .Px(28.0)).bg(bloodui.rgb(0x1d4ed8)).flex().items_center().justify_center().child(bloodui.text("Audit")))
+
+    let actions = bloodui.div().flex().flex_row().gap(8.0)
+        .child(button("load-audit", "Load", 64.0, 0x2563eb, load_entries))
+        .child(button("clear-audit", "Clear", 64.0, 0x991b1b, clear_entries))
+
+    let root = bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(420.0), .Px(280.0))
+        .bg(bloodui.rgb(0x111827)).text_color(bloodui.rgb(0xf9fafb))
+        .child(nav)
+        .child(bloodui.text("Audit log: ${state.total}"))
+        .child(actions)
+
+    for row in state.entries {
+        root = root.child(bloodui.text("#${row.id} ${row.source_actor}: ${row.summary}"))
+    }
+    root
+}

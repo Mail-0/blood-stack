@@ -1,33 +1,99 @@
 namespace actors.counter_tests
 
-priv fn run(state: str, action: str, token: str, env: str) -> stack.Response {
-    stack.run<actors.counter.State>(stack.Request { actor: "counter", key: "k", state: state.clone(), action: action.clone(), token: token.clone(), env: env.clone() }, actors.counter.init, actors.counter.handle)
+priv fn run_with(
+    state: str, action: str, token: str, env: str, query_results: Vec<str>, call_results: Vec<stack.CallResult>,
+) -> stack.Response {
+    stack.run<actors.counter.State, actors.counter.Action>(
+        stack.Request {
+            actor: "counter",
+            key: "k",
+            state: state.clone(),
+            action: action.clone(),
+            token: token.clone(),
+            env: env.clone(),
+            query_results: query_results.clone(),
+            call_results: call_results.clone(),
+        },
+        actors.counter.init,
+        actors.counter.handle,
+    )
 }
 
 priv fn open_env() -> str { r#"{"STACK_AUTH_TOKEN":""}"# }
 priv fn locked_env() -> str { r#"{"STACK_AUTH_TOKEN":"s3cret"}"# }
 
-test "actions update state and record a db write" {
-    let first = run("", "increment", "", open_env())
-    assert first.ok && first.state == r#"{"count":1}"#
-    assert first.writes.len() == 1 && first.writes[0].params[0] == "increment" && first.writes[0].params[2] == "anonymous"
-    assert run(first.state, "decrement", "", open_env()).state == r#"{"count":0}"#
-    assert run(first.state, "reset", "", open_env()).state == r#"{"count":0}"#
+test "typed Add action yields an actor call then completes with state and db write" {
+    let action = std.json.encode(actors.counter.Action.Add { by: 5 })
+    let pass1 = run_with("", action, "", open_env(), [], [])
+    assert pass1.ok
+    assert pass1.pending_call is .Some(_)
+    if pass1.pending_call is .Some(call) {
+        assert call.actor == "audit" && call.key == "k"
+    }
+
+    let audit_state = std.json.encode(actors.audit.State { total: 1, entries: [] })
+    let pass2 = run_with("", action, "", open_env(), [], [stack.CallResult { ok: true, state: audit_state, error: "" }])
+    assert pass2.ok && pass2.pending_call is .None && pass2.pending_query is .None
+    let decoded: Option<actors.counter.State> = try { std.json.decode<actors.counter.State>(pass2.state)? }
+    assert decoded is .Some(_)
+    if decoded is .Some(s) {
+        assert s.count == 5 && s.last_audit_count == 1 && s.total_events == 1
+    }
+    assert pass2.writes.len() == 1 && pass2.writes[0].params[0] == "add:5" && pass2.writes[0].params[2] == "anonymous"
 }
 
-test "reading does not write" {
-    let read = run(r#"{"count":5}"#, "", "", open_env())
-    assert read.ok && read.state == r#"{"count":5}"# && read.writes.is_empty()
+test "typed LoadHistory action yields a sql query then decodes typed rows" {
+    let action = std.json.encode(actors.counter.Action.LoadHistory { limit: 2 })
+    let pass1 = run_with("", action, "", open_env(), [], [])
+    assert pass1.ok && pass1.pending_query is .Some(_)
+    if pass1.pending_query is .Some(q) {
+        assert q.sql.contains("FROM counter_events") && q.params.len() == 1 && q.params[0] == "2"
+    }
+
+    let rows_json = r#"[{"id":1,"action":"add:5","count":5,"user":"anonymous"}]"#
+    let pass2 = run_with("", action, "", open_env(), [rows_json], [])
+    assert pass2.ok && pass2.writes.is_empty()
+    let decoded: Option<actors.counter.State> = try { std.json.decode<actors.counter.State>(pass2.state)? }
+    if decoded is .Some(s) {
+        assert s.recent.len() == 1 && s.recent[0].action == "add:5" && s.recent[0].count == 5
+    } else {
+        assert false
+    }
 }
 
-test "unknown actions, corrupt state and bad env are refused" {
-    assert run("", "explode", "", open_env()).error == "unknown_action"
-    assert run("nope", "increment", "", open_env()).error == "invalid_state"
-    assert run("", "increment", "", "{}").error == "invalid_env"
+test "reading does not write or yield" {
+    let initial = std.json.encode(actors.counter.State { count: 5, total_events: 1, last_audit_count: 1, recent: [] })
+    let read = run_with(initial, "", "", open_env(), [], [])
+    assert read.ok && read.writes.is_empty() && read.pending_query is .None && read.pending_call is .None
+}
+
+test "invalid actions, rejected payloads, bad state, bad env and failed effects return structured diagnostics" {
+    let bad_action = run_with("", r#"{"Bogus":true}"#, "", open_env(), [], [])
+    assert !bad_action.ok && bad_action.error == "invalid_action" && bad_action.diagnostic is .Some(_)
+
+    let zero_add = run_with("", std.json.encode(actors.counter.Action.Add { by: 0 }), "", open_env(), [], [])
+    assert !zero_add.ok && zero_add.error == "action_rejected"
+
+    assert run_with("nope", std.json.encode(actors.counter.Action.Reset), "", open_env(), [], []).error == "invalid_state"
+    assert run_with("", std.json.encode(actors.counter.Action.Reset), "", "{}", [], []).error == "invalid_env"
+
+    let bad_rows = run_with("", std.json.encode(actors.counter.Action.LoadHistory { limit: 1 }), "", open_env(), ["not-json"], [])
+    assert !bad_rows.ok && bad_rows.error == "db_decode_error" && bad_rows.diagnostic is .Some(_)
+
+    let bad_call = run_with(
+        "",
+        std.json.encode(actors.counter.Action.SyncAudit),
+        "",
+        open_env(),
+        [],
+        [stack.CallResult { ok: false, state: "", error: "actor_call_cycle" }],
+    )
+    assert !bad_call.ok && bad_call.error == "actor_call_failed" && bad_call.diagnostic is .Some(_)
 }
 
 test "middleware requires the configured token" {
-    assert run("", "increment", "", locked_env()).error == "unauthorized"
-    assert run("", "increment", "wrong", locked_env()).error == "unauthorized"
-    assert run("", "increment", "s3cret", locked_env()).ok
+    let action = std.json.encode(actors.counter.Action.SyncAudit)
+    assert run_with("", action, "", locked_env(), [], []).error == "unauthorized"
+    assert run_with("", action, "wrong", locked_env(), [], []).error == "unauthorized"
+    assert run_with("", action, "s3cret", locked_env(), [], []).ok
 }

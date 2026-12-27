@@ -2,15 +2,24 @@ namespace stack
 
 pub struct Outbox {
     pub actions: Vec<str>
+    pub navigate: Option<str>
 }
 
 impl bloodui.Global for Outbox {
     fn key() -> str { "stack.outbox" }
 }
 
-pub fn send(mut app: bloodui.App, move action: str) -> bool {
+pub fn send<A: std.Json>(mut app: bloodui.App, action: A) -> bool {
+    let encoded = std.json.encode(action)
     let sent = try {
-        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => outbox.actions.push(action.clone()) })?
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => outbox.actions.push(encoded.clone()) })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn navigate(mut app: bloodui.App, move path: str) -> bool {
+    let sent = try {
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => outbox.navigate = .Some(path.clone()) })?
     }
     sent is .Ok(_)
 }
@@ -72,45 +81,66 @@ pub struct ClientResponse {
     pub error: str
     pub actor: str
     pub actions: Vec<str>
+    pub navigate: str
     pub draw: Draw
+    pub diagnostic: Option<Diagnostic>
 }
 
 pub fn client_refuse(move error: str) -> ClientResponse {
-    ClientResponse { ok: false, error, actor: "", actions: [], draw: Draw { quads: [], texts: [] } }
+    ClientResponse {
+        ok: false,
+        error: error.clone(),
+        actor: "",
+        actions: [],
+        navigate: "",
+        draw: Draw { quads: [], texts: [] },
+        diagnostic: .Some(Diagnostic {
+            source: "wasm",
+            severity: "error",
+            code: error.clone(),
+            message: error,
+            actor: "",
+            key: "",
+        }),
+    }
 }
 
 pub fn window_options() -> bloodui.WindowOptions {
     bloodui.WindowOptions {
-        bounds: .Windowed(bloodui.Bounds.new(bloodui.point(bloodui.px(0.0), bloodui.px(0.0)), bloodui.size(bloodui.px(320.0), bloodui.px(200.0)))),
+        bounds: .Windowed(bloodui.Bounds.new(bloodui.point(bloodui.px(0.0), bloodui.px(0.0)), bloodui.size(bloodui.px(420.0), bloodui.px(280.0)))),
         title: "blood-stack",
     }
 }
 
-priv fn paint<S: std.Json>(
-    mut cx: bloodui.TestAppContext, req: ClientRequest, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<str>,
-) -> Option<(Vec<str>, Draw)> {
-    let painted: Option<(Vec<str>, Draw)> = try {
+priv fn paint<S: std.Json, A: std.Json>(
+    mut cx: bloodui.TestAppContext, req: ClientRequest, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
+) -> Option<(Vec<str>, str, Draw)> {
+    let painted: Option<(Vec<str>, str, Draw)> = try {
         let state = if req.state == "" { init() } else { std.json.decode<S>(req.state)? }
-        cx.app.set_global(Outbox { actions: [] })?
+        cx.app.set_global(Outbox { actions: [], navigate: .None })?
         let window = cx.open_window(window_options())?
         let frame = cx.render_window(window, view(state))?
         if req.click.len() == 2 {
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
         let actions: Vec<str> = []
-        cx.app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => for action in outbox.actions { actions.push(action.clone()) } })?
-        if keymap(req.key) is .Some(action) { actions.push(action) }
-        (actions, draw_list(frame.commands))
+        let nav = ""
+        cx.app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            for action in outbox.actions { actions.push(action.clone()) }
+            if outbox.navigate is .Some(target) { nav = target.clone() }
+        } })?
+        if keymap(req.key) is .Some(action) { actions.push(std.json.encode(action)) }
+        (actions, nav, draw_list(frame.commands))
     }
     painted
 }
 
-pub fn run_route<S: std.Json>(
-    req: ClientRequest, move actor: str, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<str>,
+pub fn run_route<S: std.Json, A: std.Json>(
+    req: ClientRequest, move actor: str, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
 ) -> ClientResponse {
     let cx = bloodui.TestAppContext.new()
     let painted = paint(mut cx, req, init, view, keymap)
     cx.close()
-    let .Some((actions, draw)) = move painted else { return client_refuse("render_failed") }
-    ClientResponse { ok: true, error: "", actor, actions, draw }
+    let .Some((actions, nav, draw)) = move painted else { return client_refuse("render_failed") }
+    ClientResponse { ok: true, error: "", actor, actions, navigate: nav, draw, diagnostic: .None }
 }

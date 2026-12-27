@@ -10,12 +10,94 @@ pub struct Sql {
     pub params: Vec<str>
 }
 
+@derive(std.Json)
+pub struct ActorCall {
+    pub actor: str
+    pub key: str
+    pub action: str
+}
+
+@derive(std.Json)
+pub struct CallResult {
+    pub ok: bool
+    pub state: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct Diagnostic {
+    pub source: str
+    pub severity: str
+    pub code: str
+    pub message: str
+    pub actor: str
+    pub key: str
+}
+
+@derive(Copy, Show)
+pub enum Yield {
+    Query
+    Call
+    DbDecode
+    ActorCall
+}
+
 pub struct Db {
     pub writes: Vec<Sql>
+    pub query_results: Vec<str>
+    pub query_index: u64
+    pub pending_query: Option<Sql>
+    pub last_error: str
 }
 
 pub fn Db.exec(mut db: Db, move sql: str, move params: Vec<str>) {
     db.writes.push(Sql { sql, params })
+}
+
+pub fn Db.query<R: std.Json>(mut db: Db, move sql: str, move params: Vec<str>) -> Result<Vec<R>, Yield> {
+    if db.query_index < db.query_results.len() {
+        let raw = db.query_results[db.query_index].clone()
+        db.query_index += 1
+        let decoded: Option<Vec<R>> = try { std.json.decode<Vec<R>>(raw)? }
+        if decoded is .Some(rows) { return .Ok(rows) }
+        db.last_error = "failed to decode rows for query: $sql"
+        return .Err(Yield.DbDecode)
+    }
+    db.pending_query = .Some(Sql { sql, params })
+    .Err(Yield.Query)
+}
+
+pub struct Actors {
+    pub call_results: Vec<CallResult>
+    pub call_index: u64
+    pub pending_call: Option<ActorCall>
+    pub last_error: str
+}
+
+priv fn Actors.call_raw<R: std.Json>(mut actors: Actors, move actor: str, move key: str, move action: str) -> Result<R, Yield> {
+    if actors.call_index < actors.call_results.len() {
+        let result = actors.call_results[actors.call_index].clone()
+        actors.call_index += 1
+        if !result.ok {
+            actors.last_error = "actor call to $actor/$key failed: ${result.error}"
+            return .Err(Yield.ActorCall)
+        }
+        let decoded: Option<R> = try { std.json.decode<R>(result.state)? }
+        if decoded is .Some(state) { return .Ok(state) }
+        actors.last_error = "failed to decode state from actor $actor/$key"
+        return .Err(Yield.ActorCall)
+    }
+    actors.pending_call = .Some(ActorCall { actor, key, action })
+    .Err(Yield.Call)
+}
+
+pub fn Actors.call<A: std.Json, R: std.Json>(mut actors: Actors, move actor: str, move key: str, action: A) -> Result<R, Yield> {
+    let encoded = std.json.encode(action)
+    actors.call_raw<R>(move actor, move key, move encoded)
+}
+
+pub fn Actors.get<R: std.Json>(mut actors: Actors, move actor: str, move key: str) -> Result<R, Yield> {
+    actors.call_raw<R>(move actor, move key, "")
 }
 
 pub struct Context<S> {
@@ -24,4 +106,5 @@ pub struct Context<S> {
     pub key: str
     pub state: S
     pub db: Db
+    pub actors: Actors
 }
