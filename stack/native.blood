@@ -1,17 +1,22 @@
 namespace stack
 
 @derive(std.Json)
-pub struct ActionBody { pub action: str }
-
-@derive(std.Json)
 pub struct StateBody { pub state: str }
+
+pub enum RouteExit {
+    Closed
+    Navigate(str)
+    Failed
+}
 
 pub fn state_url(base: str, actor: str, key: str) -> str { "$base/api/actors/$actor/$key" }
 
-pub fn call_actor<S: std.Json>(url: str, token: str, action: str) -> Option<S> needs { http.Client } {
+pub fn call_actor_raw<S: std.Json>(url: str, token: str, action_json: str) -> Option<S> needs { http.Client } {
     let fetched: Option<S> = try {
-        let request = if action == "" { http.ClientRequest.get(url) } else {
-            http.ClientRequest.post(url).with_json(ActionBody { action: action.clone() })
+        let request = if action_json == "" {
+            http.ClientRequest.get(url)
+        } else {
+            http.ClientRequest.post(url).with_json_body("{\"action\":$action_json}")
         }
         let authorized = if token == "" { request } else { request.with_header("authorization", "Bearer $token")? }
         let body = http.Client.execute(authorized)?.filter_status_ok()?.json<StateBody>()?
@@ -20,38 +25,58 @@ pub fn call_actor<S: std.Json>(url: str, token: str, action: str) -> Option<S> n
     fetched
 }
 
+pub struct NativeConfig {
+    pub base: str
+    pub token: str
+    pub key: str
+}
+
+pub fn get_actor<S: std.Json>(url: str, token: str) -> Option<S> needs { http.Client } {
+    call_actor_raw<S>(url, token, "")
+}
+
 pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     let value: Option<str> = try { std.os.env(name)? }
     value ?? fallback
 }
 
-priv fn drain(mut app: bloodui.App) -> Vec<str> {
+priv fn drain(mut app: bloodui.App) -> (Vec<str>, Option<str>) {
     let actions: Vec<str> = []
-    let _ = try {
+    let nav: Option<str> = .None
+    let _: Result<(), bloodui.AppError> = try {
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for action in outbox.actions { actions.push(action.clone()) }
             outbox.actions.clear()
+            if outbox.navigate is .Some(target) {
+                nav = .Some(target.clone())
+                outbox.navigate = .None
+            }
         } })?
     }
-    actions
+    (actions, nav)
 }
 
 pub struct Input {
     pub open: bool,
     pub active: bool,
     pub actions: Vec<str>,
+    pub navigate: Option<str>,
 }
 
-priv fn pump(mut native: bloodui.NativeApp, window: bloodui.WindowId, keymap: fn(str) -> Option<str>) -> Input needs { ui.WindowHost } {
-    let input = Input { open: true, active: false, actions: [] }
+priv fn pump<A: std.Json>(mut native: bloodui.NativeApp, window: bloodui.WindowId, keymap: fn(str) -> Option<A>) -> Input needs { ui.WindowHost } {
+    let input = Input { open: true, active: false, actions: [], navigate: .None }
     let pumped: Option<()> = try {
         for event in native.poll_events(window, 16)? {
             input.active = true
             if event is .Close { input.open = false }
-            if event is .KeyDown(down) && keymap(down.keystroke.key) is .Some(action) { input.actions.push(action) }
+            if event is .KeyDown(down) && keymap(down.keystroke.key) is .Some(action) {
+                input.actions.push(std.json.encode(action))
+            }
             let _ = native.dispatch_event(window, event.clone())?
         }
-        for action in drain(mut native.app) { input.actions.push(action.clone()) }
+        let (actions, nav) = drain(mut native.app)
+        for action in actions { input.actions.push(action.clone()) }
+        if nav is .Some(target) { input.navigate = .Some(target) }
     }
     if pumped is .None { input.open = false }
     input
@@ -96,20 +121,21 @@ priv fn present<S>(mut native: bloodui.NativeApp, window: bloodui.WindowId, stat
     drawn is .Some(_)
 }
 
-priv fn frame_loop<S: std.Json>(
+priv fn frame_loop<S: std.Json, A: std.Json>(
     mut native: bloodui.NativeApp, window: bloodui.WindowId, mut live: http.WsConn, url: str, token: str,
-    init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<str>,
-) -> bool needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
-    let ready: Option<()> = try { native.app.set_global(Outbox { actions: [] })? }
-    if ready is .None { return false }
-    let state = call_actor<S>(url, token, "") ?? init()
+    init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
+) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let ready: Option<()> = try { native.app.set_global(Outbox { actions: [], navigate: .None })? }
+    if ready is .None { return .Failed }
+    let state = get_actor<S>(url, token) ?? init()
     let dirty = true
     loop {
-        let input = pump(mut native, window, keymap)
-        if !input.open { return true }
+        let input = pump<A>(mut native, window, keymap)
+        if !input.open { return .Closed }
+        if input.navigate is .Some(target) { return .Navigate(target) }
         if input.active { dirty = true }
         for action in input.actions {
-            if call_actor<S>(url, token, action) is .Some(next) {
+            if call_actor_raw<S>(url, token, action) is .Some(next) {
                 state = move next
                 dirty = true
             }
@@ -119,29 +145,29 @@ priv fn frame_loop<S: std.Json>(
             dirty = true
         }
         if dirty {
-            if !present<S>(mut native, window, state, view) { return false }
+            if !present<S>(mut native, window, state, view) { return .Failed }
             dirty = false
         }
     }
 }
 
-pub fn native_main<S: std.Json>(actor: str, init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<str>) needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.os.Libc, http.HostLookup } {
-    let base = env_or("STACK_URL", "http://127.0.0.1:8787")
-    let token = env_or("STACK_TOKEN", "")
-    let url = state_url(base, actor, env_or("STACK_KEY", "main"))
-    let live_url = "ws${url.strip_prefix("http") ?? ""}/live?token=$token"
-    let ran: Option<bool> = try {
+pub fn run_native_route<S: std.Json, A: std.Json>(
+    mut native: bloodui.NativeApp, window: bloodui.WindowId, cfg: NativeConfig, actor: str,
+    init: fn() -> S, view: fn(S) -> bloodui.Div, keymap: fn(str) -> Option<A>,
+) -> RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
+    let url = state_url(cfg.base, actor, cfg.key)
+    let live_url = "ws${url.strip_prefix("http") ?? ""}/live?token=${cfg.token}"
+    let ran: Option<RouteExit> = try {
         let live = http.WsConn.connect(live_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
-        let native = bloodui.NativeApp.new()
-        let opened: Option<bloodui.WindowId> = try { native.open_window(window_options())? }
-        let ok = if opened is .Some(window) { frame_loop<S>(mut native, window, mut live, url, token, init, view, keymap) } else { false }
-        let _ = bloodui.NativeApp.close(move native)
+        let outcome = frame_loop<S, A>(mut native, window, mut live, url, cfg.token, init, view, keymap)
         live.abort()
-        ok
+        outcome
     }
-    if !(ran ?? false) {
-        let _ = try { std.os.eprint("native client failed: is the stack running and DISPLAY set?\n")? }
-    }
+    ran ?? .Failed
+}
+
+pub fn native_error() needs { std.os.Libc } {
+    let _: Result<(), std.os.Errno> = try { std.os.eprint("native client failed: is the stack running and DISPLAY set?\n")? }
 }
 
 pub fn fetch_config() -> http.ClientFetchConfig {

@@ -1,6 +1,6 @@
 # blood-stack
 
-Full-stack framework for Bloodlang: BloodUI on web and native, Rivet actors running Blood compiled to wasm. This is Phase 0, so it's a feasibility spike you can run, not a finished framework.
+Full-stack framework for Bloodlang: BloodUI on web and native, Rivet actors running Blood compiled to wasm, typed actions, tracked SQLite migrations with typed reads, actor-to-actor calls, multi-route navigation, file-watching dev mode, and structured JSON diagnostics.
 
 ## Run it
 
@@ -13,8 +13,9 @@ You need:
 
 ```sh
 bun install
-bun run dev      # engine + host on http://127.0.0.1:8787
+bun run dev      # engine + host on http://127.0.0.1:8787 with file watching
 bun run build    # wasm bundles and gen/native
+bun run check    # typecheck Blood (pass -- --json for JSON diagnostics)
 bun run test     # blood tests (including the headless full-stack one), then bun tests
 STACK_URL=http://127.0.0.1:8787 ./gen/native
 ```

@@ -7,19 +7,19 @@ app/actors/<name>.blood     one Rivet actor per file
 app/routes/<name>.blood     one page per file, index is "/"
 app/middleware.blood        auth
 app/env.blood               server env schema
-app/db/migrations/*.sql     actor SQLite migrations, applied in filename order
+app/db/migrations/*.sql     tracked actor SQLite migrations (NNNN_name.sql)
 stack/                      framework code in Blood (server, web client, native client)
 host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket
 web/                        canvas renderer that draws BloodUI paint commands
-cli/stack.ts                dev, build, test
+cli/stack.ts                dev (with file watching), build, check, test
 gen/                        generated, never edit
 ```
 
 ## Commands
 
-`bun run dev`, `bun run build`, `bun run test`. Before handing off, run `bun run test`, then `blood check` and `blood lint`.
+`bun run dev`, `bun run build`, `bun run check`, `bun run test`. Pass `--json` (or `STACK_JSON=1`) to `check`, `build`, or `dev` for structured JSON diagnostics. Before handing off, run `bun run test`, `bun run build`, `blood check`, and `blood lint`.
 
-There's no file watching yet. Restart `dev` after editing Blood.
+`bun run dev` watches `app/`, `stack/`, and `host/`, rebuilds WASM, and restarts the host while keeping the Rivet engine alive so actor state persists across reloads.
 
 ## Actors
 
@@ -29,18 +29,30 @@ There's no file watching yet. Restart `dev` after editing Blood.
 @derive(std.Json)
 pub struct State { pub count: i64 }
 
+@derive(std.Json)
+pub enum Action {
+    Add { by: i64 }
+    LoadHistory { limit: i64 }
+}
+
 pub fn init() -> State { State { count: 0 } }
 
-pub fn handle(mut ctx: stack.Context<State>, action: str) -> bool {
+pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
     match action {
-        "increment" => ctx.state.count += 1
-        _ => return false
+        .Add { by } => {
+            if by == 0 { return .Ok(false) }
+            ctx.state.count += by
+            .Ok(true)
+        }
+        .LoadHistory { limit } => {
+            let rows = ctx.db.query<EventRow>("SELECT ... LIMIT ?", ["$limit"])?
+            .Ok(true)
+        }
     }
-    true
 }
 ```
 
-Return `false` for an unknown action. Nothing is saved in that case. Actions are plain strings with no payload yet. The actor is wasm with no imports, so it can't do I/O: it returns new state and SQL writes, and the host applies them.
+Return `.Ok(false)` to reject an action (nothing is saved; host returns HTTP 400 `action_rejected` with a structured diagnostic). Actions are typed `@derive(std.Json)` enums with payloads. The actor compiles to WASM with no imports: `ctx.db.query<Row>` and `ctx.actors.call` / `ctx.actors.get` yield to the host for deterministic replay, and `ctx.db.exec` writes are committed atomically in SQLite after `handle` finishes.
 
 ## Routes
 
@@ -48,31 +60,33 @@ Return `false` for an unknown action. Nothing is saved in that case. Actions are
 
 - `actor() -> str`, written on one line as `{ "counter" }` because the CLI reads it
 - `view(state: actors.<actor>.State) -> bloodui.Div`
-- `keymap(key: str) -> Option<str>`, key name to action (`"up"`, `"down"`, or the typed character)
+- `keymap(key: str) -> Option<actors.<actor>.Action>`, key name to typed action
 
-Click listeners call `stack.send(mut app, "action")`. The web client serves every route, the native client only opens `index`.
+Click listeners call `stack.send(mut app, action)` for typed actions and `stack.navigate(mut app, "/path")` for route navigation. Both web and native clients support all routes in `app/routes/` (native defaults to `STACK_ROUTE` or `"/"`).
 
 ## Full-stack primitives
 
 | Primitive | Where | Today | Not yet |
 | --- | --- | --- | --- |
 | state | `State` in `app/actors` | durable per actor key, survives restarts, pushed to live clients | |
-| db | `ctx.db.exec(sql, params)`, `app/db/migrations` | parameterized writes to the actor's SQLite after `handle` | reads, typed rows, query checking |
+| actions | `Action` enum in `app/actors` | typed JSON payloads on server, web, and native | |
+| db | `ctx.db.exec`, `ctx.db.query<Row>`, `app/db/migrations` | parameterized writes, typed row reads, checksum-tracked `_stack_migrations` | compile-time SQL checking |
 | auth | `app/middleware.blood` `authorize(env, token)` gives `ctx.auth` | one shared bearer token, anonymous if unset | sessions, users, roles |
 | secrets/env | `app/env.blood` `Env`, read as `ctx.env` | host injects only the declared keys, as strings, server side | non-string types, secret store |
-| context | `stack.Context<S>`: `auth`, `env`, `key`, `state`, `db` | | actor-to-actor calls |
+| context | `stack.Context<S>`: `auth`, `env`, `key`, `state`, `db`, `actors` | actor-to-actor `ctx.actors.call` / `ctx.actors.get` with cycle and depth guards | |
+| diagnostics | compiler, WASM, and HTTP host | structured JSON `Diagnostic` across `blood check --json`, WASM responses, and Rivet/HTTP errors | |
 
 Rules:
 
 - Never reference `env` or `middleware` from a route. A test checks that `STACK_AUTH_TOKEN` doesn't end up in `gen/client.wasm`.
 - Never put a secret in `State`, because state is sent to clients.
-- Migrations run when an actor wakes, so write them to be safe to rerun (`IF NOT EXISTS`).
+- Never edit an already-applied migration file in `app/db/migrations/`; add a new `NNNN_name.sql` file instead (checksum mismatches fail loudly).
 - Set `STACK_AUTH_TOKEN` to require auth. Web takes `?token=`, native takes `STACK_TOKEN`.
 
-## Phase 0 limits
+## Current limits
 
 - Local development only. The engine uses the default dev token and the runner port listens on all interfaces.
-- State and SQL writes aren't committed atomically. A crash between them can leave a row without the state change.
+- State and SQL writes aren't committed atomically across Rivet KV and SQLite.
 - `?token=` can end up in browser history and logs.
 - Web rendering is rectangles and text on a canvas: no IME, accessibility, images or resize.
 - Text size on web is fixed at 14px. Native widens text boxes because BloodUI's measurements are narrower than the native font.

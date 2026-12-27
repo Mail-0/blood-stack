@@ -1,45 +1,69 @@
 namespace tests.e2e
 
-priv fn paint(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, state: actors.counter.State) -> bloodui.PaintFrame fails { bloodui.WindowError, bloodui.LayoutError, bloodui.ElementError } {
-    cx.render_window(window, routes.index.view(state))?
-}
-
 priv fn shows(frame: bloodui.PaintFrame, text: str) -> bool {
-    stack.draw_list(frame.commands).texts.any { label => label.text == text }
+    stack.draw_list(frame.commands).texts.any { label => label.text.contains(text) }
 }
 
-priv fn click(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, x: f32, y: f32) -> Vec<str> fails { bloodui.WindowError, bloodui.AppError } {
-    cx.app.set_global(stack.Outbox { actions: [] })?
+priv fn click(mut cx: bloodui.TestAppContext, window: bloodui.WindowId, x: f32, y: f32) -> (Vec<str>, Option<str>) fails { bloodui.WindowError, bloodui.AppError } {
+    cx.app.set_global(stack.Outbox { actions: [], navigate: .None })?
     let _ = cx.simulate_click(window, bloodui.point(bloodui.px(x), bloodui.px(y)))?
     let actions: Vec<str> = []
-    cx.app.update_global<stack.Outbox, ()>({ (mut outbox: stack.Outbox, mut _: bloodui.App) -> () => for action in outbox.actions { actions.push(action.clone()) } })?
-    actions
+    let nav: Option<str> = .None
+    cx.app.update_global<stack.Outbox, ()>({ (mut outbox: stack.Outbox, mut _: bloodui.App) -> () => {
+        for action in outbox.actions { actions.push(action.clone()) }
+        if outbox.navigate is .Some(target) { nav = .Some(target.clone()) }
+    } })?
+    (actions, nav)
 }
 
-priv fn scenario(mut cx: bloodui.TestAppContext, url: str, token: str) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
+priv fn scenario(mut cx: bloodui.TestAppContext, base: str, key: str, token: str) -> bool needs { http.Client } {
     let passed: Option<bool> = try {
+        let counter_url = stack.state_url(base, routes.index.actor(), key)
+        let audit_url = stack.state_url(base, routes.audit.actor(), key)
         let window = cx.open_window(stack.window_options())?
-        let start = stack.call_actor<actors.counter.State>(url, token, "") ?? actors.counter.State { count: -1 }
-        let frame = paint(mut cx, window, start)?
+
+        let start = stack.get_actor<actors.counter.State>(counter_url, token) ?? actors.counter.init()
+        let frame = cx.render_window(window, routes.index.view(start))?
         let initial = shows(frame, "Count: 0")
-        let increment = frame.hitboxes[0].bounds.origin()
-        let actions = click(mut cx, window, increment.x.value + 1.0, increment.y.value + 1.0)?
-        let clicked = actions.len() == 1 && actions[0] == "increment"
-        for action in actions { let _ = stack.call_actor<actors.counter.State>(url, token, action) }
-        let stored = stack.call_actor<actors.counter.State>(url, token, "") ?? actors.counter.State { count: -1 }
-        let final_frame = paint(mut cx, window, stored)?
-        initial && clicked && shows(final_frame, "Count: 1")
+
+        let add_five_box = frame.hitboxes[2].bounds.origin()
+        let (actions, _) = click(mut cx, window, add_five_box.x.value + 1.0, add_five_box.y.value + 1.0)?
+        let expected_add = std.json.encode(actors.counter.Action.Add { by: 5 })
+        let clicked_add = actions.len() == 1 && actions[0] == expected_add
+        for action in actions {
+            let _ = stack.call_actor_raw<actors.counter.State>(counter_url, token, action)
+        }
+
+        let .Some(after_add) = stack.call_actor_raw<actors.counter.State>(
+            counter_url, token, std.json.encode(actors.counter.Action.LoadHistory { limit: 3 }),
+        ) else { return false }
+        let history_frame = cx.render_window(window, routes.index.view(after_add))?
+        let has_count_and_history = shows(history_frame, "Count: 5")
+            && shows(history_frame, "Audit entries: 1")
+            && shows(history_frame, "add:5 -> 5")
+
+        let nav_audit = history_frame.hitboxes[0].bounds.origin()
+        let (_, nav_target) = click(mut cx, window, nav_audit.x.value + 1.0, nav_audit.y.value + 1.0)?
+        let navigated = nav_target is .Some(p) && p == "/audit"
+
+        let .Some(audit_loaded) = stack.call_actor_raw<actors.audit.State>(
+            audit_url, token, std.json.encode(actors.audit.Action.Load { limit: 5 }),
+        ) else { return false }
+        let audit_frame = cx.render_window(window, routes.audit.view(audit_loaded))?
+        let has_audit_view = shows(audit_frame, "Audit log: 1") && shows(audit_frame, "counter: add:5 -> 5")
+
+        initial && clicked_add && has_count_and_history && navigated && has_audit_view
     }
     passed ?? false
 }
 
-test "full stack: headless BloodUI click round-trips through the Rivet actor" {
+test "full stack: headless BloodUI typed actions, DB reads, actor calls, and multi-route navigation" {
     provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(stack.fetch_config()) } {
         let base = stack.env_or("STACK_URL", "")
         assert base != ""
-        let url = stack.state_url(base, routes.index.actor(), "e2e-${std.sys.Clock.now()}")
+        let key = "e2e-${std.sys.Clock.now()}"
         let cx = bloodui.TestAppContext.new()
-        let passed = scenario(mut cx, url, stack.env_or("STACK_TOKEN", ""))
+        let passed = scenario(mut cx, base, key, stack.env_or("STACK_TOKEN", ""))
         cx.close()
         assert passed
     }

@@ -1,9 +1,21 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dir, '..')
+
+export type Diagnostic = {
+  source: 'compiler' | 'wasm' | 'host' | 'db' | 'cli'
+  severity: 'error' | 'warning' | 'advice'
+  code: string
+  message: string
+  file?: string
+  line?: number
+  column?: number
+  actor?: string
+  key?: string
+}
 
 function names(dir: string): string[] {
   return readdirSync(join(root, dir))
@@ -12,32 +24,51 @@ function names(dir: string): string[] {
     .sort()
 }
 
+export function validateMigrations(): string[] {
+  const dir = join(root, 'app/db/migrations')
+  if (!existsSync(dir)) return []
+  const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()
+  const seen = new Set<string>()
+  for (const file of files) {
+    const match = file.match(/^(\d{4})_[a-z0-9_]+\.sql$/)
+    if (!match) throw new Error(`invalid migration filename (expected NNNN_name.sql): ${file}`)
+    if (seen.has(match[1])) throw new Error(`duplicate migration prefix ${match[1]}: ${file}`)
+    seen.add(match[1])
+  }
+  return files
+}
+
 export function generate() {
   const actors = names('app/actors')
   const routes = names('app/routes')
   for (const name of [...actors, ...routes]) {
     if (!/^[a-z][a-z0-9_]*$/.test(name)) throw new Error(`file name must be a Blood identifier: ${name}`)
   }
+  const migrations = validateMigrations()
   const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
-  const home = readFileSync(join(root, 'app/routes/index.blood'), 'utf8').match(/fn actor\(\) -> str \{ "(\w+)" \}/)?.[1]
-  if (!home || !actors.includes(home)) throw new Error('app/routes/index.blood: actor() must name a file in app/actors')
+  const routeActors = routes.map((r) => {
+    const actor = readFileSync(join(root, `app/routes/${r}.blood`), 'utf8').match(/fn actor\(\) -> str \{ "(\w+)" \}/)?.[1]
+    if (!actor || !actors.includes(actor)) throw new Error(`app/routes/${r}.blood: actor() must name a file in app/actors`)
+    return { route: r, path: r === 'index' ? '/' : `/${r}`, actor }
+  })
+  if (!routeActors.some((r) => r.route === 'index')) throw new Error('app/routes/index.blood is required')
   mkdirSync(join(root, 'gen'), { recursive: true })
-  writeFileSync(join(root, 'gen/manifest.json'), JSON.stringify({ actors, routes, envKeys }, null, 2))
+  writeFileSync(join(root, 'gen/manifest.json'), JSON.stringify({ actors, routes, envKeys, migrations }, null, 2))
   writeFileSync(
     join(root, 'gen/server.blood'),
     `namespace gen.server
 
 priv fn dispatch(req: stack.Request) -> stack.Response {
     match req.actor {
-${actors.map((a) => `        "${a}" => stack.run<actors.${a}.State>(req, actors.${a}.init, actors.${a}.handle)`).join('\n')}
-        _ => stack.refuse("unknown_actor")
+${actors.map((a) => `        "${a}" => stack.run<actors.${a}.State, actors.${a}.Action>(req, actors.${a}.init, actors.${a}.handle)`).join('\n')}
+        _ => stack.refuse_diag("unknown_actor", "unknown actor: \${req.actor}", req.actor.clone(), req.key.clone())
     }
 }
 
 @export("stack_server")
 pub fn stack_server(input: [u8], mut out: [u8]) -> u32 {
     let parsed: Option<stack.Request> = try { std.json.decode<stack.Request>(std.text.from_utf8_slice(input)?)? }
-    let response = if parsed is .Some(req) { dispatch(req) } else { stack.refuse("invalid_request") }
+    let response = if parsed is .Some(req) { dispatch(req) } else { stack.refuse_diag("invalid_request", "failed to decode server request", "", "") }
     stack.reply(std.json.encode(response), mut out)
 }
 `,
@@ -46,9 +77,49 @@ pub fn stack_server(input: [u8], mut out: [u8]) -> u32 {
     join(root, 'gen/native.blood'),
     `namespace gen.native
 
+priv fn run_route(
+    mut native: bloodui.NativeApp, window: bloodui.WindowId, cfg: stack.NativeConfig, path: str,
+) -> stack.RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, http.HostLookup } {
+    match path {
+${routeActors
+  .map(
+    ({ route, path, actor }) =>
+      `        "${path}" => stack.run_native_route<actors.${actor}.State, actors.${actor}.Action>(mut native, window, cfg, routes.${route}.actor(), actors.${actor}.init, routes.${route}.view, routes.${route}.keymap)`,
+  )
+  .join('\n')}
+        _ => stack.RouteExit.Failed
+    }
+}
+
 pub fn main() {
     provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(stack.fetch_config()), ui.WindowHost } {
-        stack.native_main<actors.${home}.State>(routes.index.actor(), actors.${home}.init, routes.index.view, routes.index.keymap)
+        let cfg = stack.NativeConfig {
+            base: stack.env_or("STACK_URL", "http://127.0.0.1:8787"),
+            token: stack.env_or("STACK_TOKEN", ""),
+            key: stack.env_or("STACK_KEY", "main"),
+        }
+        let path = stack.env_or("STACK_ROUTE", "/")
+        let native = bloodui.NativeApp.new()
+        let opened: Option<bloodui.WindowId> = try { native.open_window(stack.window_options())? }
+        let ok = if opened is .Some(window) {
+            let running = true
+            let healthy = true
+            while running {
+                match run_route(mut native, window, cfg, path) {
+                    .Closed => running = false
+                    .Navigate(next_path) => path = move next_path
+                    .Failed => {
+                        healthy = false
+                        running = false
+                    }
+                }
+            }
+            healthy
+        } else {
+            false
+        }
+        let _ = bloodui.NativeApp.close(move native)
+        if !ok { stack.native_error() }
     }
 }
 `,
@@ -59,12 +130,11 @@ pub fn main() {
 
 priv fn route(req: stack.ClientRequest) -> stack.ClientResponse {
     match req.path {
-${routes
-  .map((r) => {
-    const actor = readFileSync(join(root, `app/routes/${r}.blood`), 'utf8').match(/fn actor\(\) -> str \{ "(\w+)" \}/)?.[1]
-    if (!actor || !actors.includes(actor)) throw new Error(`app/routes/${r}.blood: actor() must name a file in app/actors`)
-    return `        "${r === 'index' ? '/' : `/${r}`}" => stack.run_route<actors.${actor}.State>(req, routes.${r}.actor(), actors.${actor}.init, routes.${r}.view, routes.${r}.keymap)`
-  })
+${routeActors
+  .map(
+    ({ route, path, actor }) =>
+      `        "${path}" => stack.run_route<actors.${actor}.State, actors.${actor}.Action>(req, routes.${route}.actor(), actors.${actor}.init, routes.${route}.view, routes.${route}.keymap)`,
+  )
   .join('\n')}
         _ => stack.client_refuse("not_found")
     }
@@ -93,15 +163,147 @@ export function bloodEnv(): Record<string, string> {
   return env
 }
 
+export function normalizeBloodDiagnostics(rawStdout: string, rawStderr: string): Diagnostic[] {
+  const out: Diagnostic[] = []
+  const parsePayload = (text: string) => {
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('{')) continue
+      try {
+        const parsed = JSON.parse(trimmed) as {
+          diagnostics?: Array<{
+            severity?: string
+            code?: string
+            message?: string
+            file?: string
+            path?: string
+            line?: number
+            column?: number
+            span?: { file?: string; line?: number; column?: number }
+          }>
+          error?: string
+          message?: string
+          code?: string
+        }
+        if (Array.isArray(parsed.diagnostics)) {
+          for (const d of parsed.diagnostics) {
+            if (typeof d === 'string') {
+              const firstLine = d.split('\n')[0] ?? d
+              const m = firstLine.match(/^\[[^\]]+\]\s+(?:rejected\s+)?([a-z0-9_]+):\s+(.+?)(?:\s+\([^)]+\))?\s+at\s+([^:\s]+):(\d+):(\d+)(?:\s+\(expr\s+\d+\))?$/i)
+              if (m) {
+                out.push({
+                  source: 'compiler',
+                  severity: 'error',
+                  code: m[1],
+                  message: m[2],
+                  file: m[3],
+                  line: Number(m[4]),
+                  column: Number(m[5]),
+                })
+              } else {
+                out.push({
+                  source: 'compiler',
+                  severity: 'error',
+                  code: 'compiler_error',
+                  message: firstLine,
+                })
+              }
+              continue
+            }
+            const sev = d.severity === 'warning' ? 'warning' : d.severity === 'advice' ? 'advice' : 'error'
+            out.push({
+              source: 'compiler',
+              severity: sev,
+              code: d.code ?? 'compiler_error',
+              message: d.message ?? 'compilation failed',
+              file: d.file ?? d.path ?? d.span?.file,
+              line: d.line ?? d.span?.line,
+              column: d.column ?? d.span?.column,
+            })
+          }
+        } else if (parsed.error || parsed.message) {
+          out.push({
+            source: 'compiler',
+            severity: 'error',
+            code: parsed.code ?? 'compiler_error',
+            message: parsed.message ?? parsed.error ?? 'compilation failed',
+          })
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+  parsePayload(rawStdout)
+  parsePayload(rawStderr)
+  if (out.length === 0) {
+    const fallback = (rawStderr || rawStdout).trim()
+    if (fallback) {
+      out.push({ source: 'compiler', severity: 'error', code: 'compiler_error', message: fallback })
+    }
+  }
+  return out
+}
+
+export async function runBloodCheck(jsonMode: boolean): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+  const proc = Bun.spawn(['blood', 'check', '--json'], {
+    cwd: root,
+    env: bloodEnv(),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  const diagnostics = code === 0 ? [] : normalizeBloodDiagnostics(stdout, stderr)
+  if (jsonMode) {
+    console.log(JSON.stringify({ ok: code === 0, stage: 'check', diagnostics }))
+  } else if (code !== 0) {
+    for (const d of diagnostics) {
+      const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+      console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+    }
+  }
+  return { ok: code === 0, diagnostics }
+}
+
 export async function sh(cmd: string[], env = bloodEnv()) {
   const child = Bun.spawn(cmd, { cwd: root, env, stdio: ['inherit', 'inherit', 'inherit'] })
   if ((await child.exited) !== 0) throw new Error(`failed: ${cmd.join(' ')}`)
 }
 
-async function buildWasm() {
+async function buildWasm(jsonMode = false): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
   for (const side of ['server', 'client']) {
-    await sh(['blood', 'build', `gen.${side}`, '--target', 'wasm32', '--emit', 'cdylib', '-o', `gen/${side}.wasm`])
+    const proc = Bun.spawn(
+      ['blood', 'build', `gen.${side}`, '--target', 'wasm32', '--emit', 'cdylib', '-o', `gen/${side}.wasm`, ...(jsonMode ? ['--json'] : [])],
+      { cwd: root, env: bloodEnv(), stdout: 'pipe', stderr: 'pipe' },
+    )
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ])
+    if (code !== 0) {
+      const diagnostics = normalizeBloodDiagnostics(stdout, stderr)
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: false, stage: `build:${side}`, diagnostics }))
+      } else {
+        if (stderr) process.stderr.write(stderr)
+        if (stdout) process.stdout.write(stdout)
+      }
+      return { ok: false, diagnostics }
+    }
+    if (!jsonMode) {
+      if (stdout) process.stdout.write(stdout)
+      if (stderr) process.stderr.write(stderr)
+    }
   }
+  if (jsonMode) {
+    console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
+  }
+  return { ok: true, diagnostics: [] }
 }
 
 export async function startEngine(name: string, port: number) {
@@ -157,20 +359,109 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
   throw new Error('host did not become healthy')
 }
 
-async function main(command: string | undefined) {
+async function runDev(jsonMode: boolean) {
+  const ports = { engine: 6420, runner: 6421, gateway: 8787 }
+  const initial = await buildWasm(jsonMode)
+  if (!initial.ok) throw new Error('initial wasm build failed')
+  await startEngine('blood-stack-dev', ports.engine)
+  let current = await startHost(ports, { STACK_DEV: '1' })
+  if (!jsonMode) {
+    console.log(`web:    ${current.url}\nnative: bun run build && STACK_URL=${current.url} ./gen/native\nwatching app/, stack/, host/, web/ for changes...`)
+  }
+  let rebuilding = false
+  let pending: 'wasm' | 'host' | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  const trigger = async (kind: 'wasm' | 'host') => {
+    if (rebuilding) {
+      pending = pending === 'wasm' || kind === 'wasm' ? 'wasm' : 'host'
+      return
+    }
+    rebuilding = true
+    try {
+      if (kind === 'wasm') {
+        generate()
+        const checked = await runBloodCheck(jsonMode)
+        if (!checked.ok) return
+        const built = await buildWasm(jsonMode)
+        if (!built.ok) return
+      }
+      current.child.kill()
+      await current.child.exited
+      current = await startHost(ports, { STACK_DEV: '1' })
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: true, stage: 'reload', url: current.url }))
+      } else {
+        console.log(`reloaded ${current.url}`)
+      }
+    } catch (err) {
+      const diag: Diagnostic = {
+        source: 'cli',
+        severity: 'error',
+        code: 'dev_reload_failed',
+        message: err instanceof Error ? err.message : String(err),
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'reload', diagnostics: [diag] }))
+      else console.error(`[cli:dev_reload_failed] ${diag.message}`)
+    } finally {
+      rebuilding = false
+      if (pending) {
+        const next = pending
+        pending = null
+        void trigger(next)
+      }
+    }
+  }
+
+  const schedule = (kind: 'wasm' | 'host') => {
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      void trigger(kind)
+    }, 200)
+  }
+
+  const watchers = [
+    ...['app', 'stack'].map((dir) =>
+      watch(join(root, dir), { recursive: true }, (_event, filename) => {
+        if (!filename) return
+        if (filename.endsWith('.blood') || filename.endsWith('.sql')) schedule('wasm')
+      }),
+    ),
+    watch(join(root, 'host'), { recursive: true }, (_event, filename) => {
+      if (filename?.endsWith('.ts')) schedule('host')
+    }),
+  ]
+
+  await new Promise<void>((done) => {
+    const shutdown = () => {
+      if (timer) clearTimeout(timer)
+      for (const w of watchers) w.close()
+      current.child.kill()
+      done()
+    }
+    process.on('SIGINT', shutdown)
+    process.on('SIGTERM', shutdown)
+  })
+  await current.child.exited
+}
+
+async function main(args: string[]) {
+  const jsonMode = args.includes('--json') || process.env.STACK_JSON === '1'
+  const command = args.find((a) => !a.startsWith('-'))
   generate()
-  if (command === 'build') {
-    await buildWasm()
+  if (command === 'check') {
+    const result = await runBloodCheck(jsonMode)
+    if (!result.ok) process.exit(1)
+  } else if (command === 'build') {
+    const built = await buildWasm(jsonMode)
+    if (!built.ok) process.exit(1)
     await sh(['blood', 'build', 'gen.native.main', '-o', 'gen/native'])
   } else if (command === 'dev') {
-    await buildWasm()
-    await startEngine('blood-stack-dev', 6420)
-    const { url, child } = await startHost({ engine: 6420, runner: 6421, gateway: 8787 })
-    console.log(`web:    ${url}\nnative: bun run build && STACK_URL=${url} ./gen/native`)
-    process.on('SIGINT', () => child.kill())
-    await child.exited
+    await runDev(jsonMode)
   } else if (command === 'test') {
-    await buildWasm()
+    const built = await buildWasm(false)
+    if (!built.ok) process.exit(1)
     await startEngine('blood-stack-test', 6440)
     const { url, child } = await startHost({ engine: 6440, runner: 6441, gateway: 8788 })
     try {
@@ -181,14 +472,25 @@ async function main(command: string | undefined) {
     }
     await sh(['bun', 'test', './tests/'])
   } else {
-    console.error('usage: stack <dev|build|test>')
+    console.error('usage: stack <dev|build|check|test> [--json]')
     process.exit(2)
   }
 }
 
 if (import.meta.main) {
-  await main(process.argv[2]).catch((err) => {
-    console.error(err.message)
+  await main(process.argv.slice(2)).catch((err) => {
+    const jsonMode = process.argv.includes('--json') || process.env.STACK_JSON === '1'
+    if (jsonMode) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          stage: 'cli',
+          diagnostics: [{ source: 'cli', severity: 'error', code: 'cli_error', message: err.message }],
+        }),
+      )
+    } else {
+      console.error(err.message)
+    }
     process.exit(1)
   })
 }

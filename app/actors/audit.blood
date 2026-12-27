@@ -1,0 +1,55 @@
+namespace actors.audit
+
+@derive(std.Json)
+pub struct AuditRow {
+    pub id: i64
+    pub source_actor: str
+    pub source_key: str
+    pub summary: str
+    pub user: str
+}
+
+@derive(std.Json)
+pub struct State {
+    pub total: i64
+    pub entries: Vec<AuditRow>
+}
+
+@derive(std.Json)
+pub enum Action {
+    Record { source_actor: str, source_key: str, summary: str }
+    Load { limit: i64 }
+    Clear
+}
+
+pub fn init() -> State {
+    State { total: 0, entries: [] }
+}
+
+pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
+    match action {
+        .Record { source_actor, source_key, summary } => {
+            ctx.state.total += 1
+            ctx.db.exec(
+                "INSERT INTO audit_entries (source_actor, source_key, summary, user) VALUES (?, ?, ?, ?)",
+                [source_actor.clone(), source_key.clone(), summary.clone(), ctx.auth.user.clone()],
+            )
+            .Ok(true)
+        }
+        .Load { limit } => {
+            if limit <= 0 { return .Ok(false) }
+            let rows = ctx.db.query<AuditRow>(
+                "SELECT id, source_actor, source_key, summary, user FROM audit_entries ORDER BY id DESC LIMIT ?",
+                ["$limit"],
+            )?
+            ctx.state.entries = move rows
+            .Ok(true)
+        }
+        .Clear => {
+            ctx.state.total = 0
+            ctx.state.entries = []
+            ctx.db.exec("DELETE FROM audit_entries", [])
+            .Ok(true)
+        }
+    }
+}
