@@ -235,10 +235,10 @@ function parseBoolLiteral(raw: string | undefined, fallback: boolean): boolean {
   return fallback
 }
 
-function parseListItems(raw: string | undefined): string[] {
-  if (!raw) return []
+function parseListItems(raw: string | undefined): string[] | null {
+  if (raw === undefined) return []
   const trimmed = raw.trim()
-  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return []
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null
   return splitTopLevelCommas(trimmed.slice(1, -1))
 }
 
@@ -296,6 +296,16 @@ export function parseSchemaSource(
 
   const schemaFields = parseStructFields(src.slice(openBrace + 1, closeBrace))
   const tableItems = parseListItems(schemaFields.tables)
+  if (tableItems === null) {
+    diagnostics.push({
+      source: 'db',
+      severity: 'error',
+      code: 'schema_non_literal_list',
+      message: `tables must be a literal [...] list`,
+      file,
+    })
+    return { schema: { tables: [] }, diagnostics }
+  }
 
   for (const item of tableItems) {
     const tableBody = extractStructBody(item, ['stack.Table', 'Table'])
@@ -335,7 +345,18 @@ export function parseSchemaSource(
 
     const columns: ColumnDef[] = []
     const seenCols = new Set<string>()
-    for (const colItem of parseListItems(tf.columns)) {
+    const rawColItems = parseListItems(tf.columns)
+    if (rawColItems === null) {
+      diagnostics.push({
+        source: 'db',
+        severity: 'error',
+        code: 'schema_non_literal_list',
+        message: `columns on table ${tableName} must be a literal [...] list`,
+        file,
+      })
+      continue
+    }
+    for (const colItem of rawColItems) {
       const colBody = extractStructBody(colItem, ['stack.Column', 'Column'])
       if (colBody === null) {
         diagnostics.push({
@@ -396,7 +417,18 @@ export function parseSchemaSource(
     }
 
     const indexes: IndexDef[] = []
-    for (const idxItem of parseListItems(tf.indexes)) {
+    const rawIndexItems = parseListItems(tf.indexes)
+    if (rawIndexItems === null) {
+      diagnostics.push({
+        source: 'db',
+        severity: 'error',
+        code: 'schema_non_literal_list',
+        message: `indexes on table ${tableName} must be a literal [...] list`,
+        file,
+      })
+      continue
+    }
+    for (const idxItem of rawIndexItems) {
       const idxBody = extractStructBody(idxItem, ['stack.Index', 'Index'])
       if (idxBody === null) {
         diagnostics.push({
@@ -433,7 +465,18 @@ export function parseSchemaSource(
       seenIndexes.add(idxName)
 
       const idxCols: string[] = []
-      for (const rawCol of parseListItems(idxf.columns)) {
+      const rawIdxColItems = parseListItems(idxf.columns)
+      if (rawIdxColItems === null) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_non_literal_list',
+          message: `columns on index ${idxName} (table ${tableName}) must be a literal [...] list`,
+          file,
+        })
+        continue
+      }
+      for (const rawCol of rawIdxColItems) {
         const parsedCol = parseStringLiteral(rawCol)
         if (!parsedCol || !seenCols.has(parsedCol)) {
           diagnostics.push({
