@@ -572,7 +572,7 @@ export function schemaToDdl(schema: SchemaDef): string[] {
 }
 
 type LiveColumnInfo = { name: string; type: string; notnull: number; dflt_value: string | null; pk: number; unique?: boolean }
-type LiveIndexInfo = { name: string; table: string; columns: string[]; unique: boolean }
+type LiveIndexInfo = { name: string; table: string; columns: string[]; unique: boolean; expression?: boolean }
 
 function normalizeSqliteType(raw: string): string {
   const up = raw.trim().toUpperCase()
@@ -637,12 +637,13 @@ export function inspectMigrationsSchema(migrationsDir: string): {
     for (const row of idxRows) {
       const info = db.query(`PRAGMA index_info("${row.name}")`).all() as { seqno: number; name: string | null }[]
       info.sort((a, b) => a.seqno - b.seqno)
-      if (info.some((c) => !c.name)) continue
+      const expression = info.some((c) => !c.name)
       indexes.set(row.name.toLowerCase(), {
         name: row.name,
         table: row.tbl_name.toLowerCase(),
-        columns: info.map((c) => c.name!.toLowerCase()),
+        columns: info.map((c) => (c.name ? c.name.toLowerCase() : '')),
         unique: /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(row.sql),
+        expression,
       })
     }
 
@@ -771,6 +772,7 @@ export function diffSchemaMigrations(
       if (!existingIdx) {
         statements.push(indexToCreateSql(table.name, idx))
       } else if (
+        existingIdx.expression ||
         existingIdx.table !== tblKey ||
         existingIdx.unique !== idx.unique ||
         existingIdx.columns.length !== wantedCols.length ||
@@ -783,7 +785,7 @@ export function diffSchemaMigrations(
   }
 
   for (const [idxKey, existingIdx] of live.indexes) {
-    if (!declaredIndexes.has(idxKey) && declaredTables.has(existingIdx.table)) {
+    if (!existingIdx.expression && !declaredIndexes.has(idxKey) && declaredTables.has(existingIdx.table)) {
       statements.push(`DROP INDEX IF EXISTS ${existingIdx.name};`)
     }
   }
