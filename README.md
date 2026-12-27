@@ -1,6 +1,6 @@
 # blood-stack
 
-Full-stack framework for Bloodlang: BloodUI on web and native, Rivet actors running Blood compiled to wasm, typed actions, tracked SQLite migrations with typed reads, actor-to-actor calls, multi-route navigation, file-watching dev mode, and structured JSON diagnostics.
+Full-stack framework for Bloodlang: BloodUI on web (responsive DPR canvas, IME, accessibility tree) and native, Rivet actors running Blood compiled to wasm, Convex-style reactive queries over `/api/sync`, atomic state + SQLite commits, dynamic `[param]` routes, session/user/role auth with secret store & env separation checks, Rivet Cloud deploy, file-watching dev mode, and structured JSON diagnostics.
 
 ## Run it
 
@@ -15,8 +15,9 @@ You need:
 bun install
 bun run dev      # engine + host on http://127.0.0.1:8787 with file watching
 bun run build    # wasm bundles and gen/native
-bun run check    # typecheck Blood (pass -- --json for JSON diagnostics)
+bun run check    # typecheck Blood + env separation check (pass -- --json for JSON diagnostics)
 bun run test     # blood tests (including the headless full-stack one), then bun tests
+bun run deploy -- --dry-run  # validate prod config and emit gen/deploy/ artifacts for Rivet Cloud
 STACK_URL=http://127.0.0.1:8787 ./gen/native
 ```
 

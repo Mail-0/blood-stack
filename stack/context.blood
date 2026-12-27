@@ -1,7 +1,27 @@
 namespace stack
 
+@derive(std.Json)
 pub struct Auth {
     pub user: str
+    pub user_id: str = ""
+    pub roles: Vec<str> = []
+    pub session_id: str = ""
+}
+
+pub fn Auth.has_role(auth: Auth, role: str) -> bool {
+    auth.roles.any { r => r == role }
+}
+
+pub fn Auth.is_authenticated(auth: Auth) -> bool {
+    auth.user_id != "" && auth.user != "anonymous"
+}
+
+@derive(std.Json)
+pub struct SessionClaims {
+    pub user: str
+    pub user_id: str
+    pub roles: Vec<str> = []
+    pub session_id: str = ""
 }
 
 @derive(std.Json)

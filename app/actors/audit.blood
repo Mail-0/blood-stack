@@ -40,6 +40,9 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
             .Ok(true)
         }
         .Clear => {
+            if !ctx.auth.has_role("admin") && !ctx.auth.has_role("dev") {
+                return .Ok(false)
+            }
             ctx.state.total = 0
             ctx.db.exec("DELETE FROM audit_entries", [])
             .Ok(true)

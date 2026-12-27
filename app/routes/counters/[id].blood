@@ -1,0 +1,62 @@
+namespace routes.counter_detail
+
+pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
+    match key {
+        "up" | "+" | "=" => .Some(api.counter.action(actor_key, actors.counter.Action.Add { by: 1 }))
+        "down" | "-" => .Some(api.counter.action(actor_key, actors.counter.Action.Add { by: -1 }))
+        "r" => .Some(api.counter.action(actor_key, actors.counter.Action.Reset))
+        _ => .None
+    }
+}
+
+priv fn patch_add_one(mut store: stack.OptimisticStore, key: str) {
+    if api.counter.read_count(store, key) is .Some(n) {
+        api.counter.write_count(mut store, key, n + 1)
+    }
+}
+
+priv fn add_one(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let id = stack.route_param_or(mut app, "id", stack.route_key(mut app))
+    api.counter.mutate_with(mut app, id, actors.counter.Action.Add { by: 1 }, patch_add_one)
+}
+
+priv fn go_home(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.navigate(mut app, "/")
+}
+
+priv fn button(
+    move id: str, move label: str, width: f32, bg: u32,
+    listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool,
+) -> bloodui.Div {
+    bloodui.div().id(bloodui.ElementId.new(id)).size(.Px(width), .Px(32.0)).bg(bloodui.rgb(bg))
+        .flex().items_center().justify_center()
+        .on_click(listener).child(bloodui.text(label))
+}
+
+pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
+    let id = cx.param_or("id", cx.key.clone())
+    let count = api.counter.count(mut cx, id)
+    let summary = api.counter.summary(mut cx, id)
+
+    let nav = bloodui.div().flex().flex_row().gap(8.0)
+        .child(button("nav-home", "Back", 72.0, 0x374151, go_home))
+        .child(button("detail-inc", "+1", 48.0, 0x2563eb, add_one))
+
+    let count_label = match count {
+        .Ready(n) => "Counter $id: $n"
+        .Error(msg) => "Counter $id error: $msg"
+        .Loading => "Counter $id: ..."
+    }
+
+    let summary_label = match summary {
+        .Ready(s) => "Events: ${s.total_events} | Audit: ${s.audit_total}"
+        .Error(msg) => "Summary error: $msg"
+        .Loading => "Events: ..."
+    }
+
+    bloodui.div().flex().flex_col().gap(8.0).p(16.0).size(.Px(cx.viewport_width), .Px(cx.viewport_height))
+        .bg(bloodui.rgb(0x111827)).text_color(bloodui.rgb(0xf9fafb))
+        .child(nav)
+        .child(bloodui.text(count_label))
+        .child(bloodui.text(summary_label))
+}

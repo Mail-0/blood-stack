@@ -74,22 +74,80 @@ function parseActorQueries(actor: string): QueryDef[] {
   return out
 }
 
+type RouteEntry = {
+  route: string
+  namespace: string
+  path: string
+  paramCount: number
+  staticCount: number
+}
+
+function discoverRoutes(dir = 'app/routes', prefix: string[] = []): RouteEntry[] {
+  const fullDir = join(root, dir, ...prefix)
+  const out: RouteEntry[] = []
+  for (const entry of readdirSync(fullDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!/^([a-z][a-z0-9_]*|\[[a-z][a-z0-9_]*\])$/.test(entry.name)) {
+        throw new Error(`invalid route directory segment: ${entry.name}`)
+      }
+      out.push(...discoverRoutes(dir, [...prefix, entry.name]))
+      continue
+    }
+    if (!entry.name.endsWith('.blood') || entry.name.endsWith('_tests.blood')) continue
+    const stem = entry.name.slice(0, -'.blood'.length)
+    if (!/^([a-z][a-z0-9_]*|\[[a-z][a-z0-9_]*\])$/.test(stem)) {
+      throw new Error(`invalid route file segment: ${entry.name}`)
+    }
+    const relSegs = [...prefix, stem]
+    const rawSegs = stem === 'index' ? prefix : relSegs
+    let paramCount = 0
+    let staticCount = 0
+    const pathSegs = rawSegs.map((seg) => {
+      const m = seg.match(/^\[([a-z][a-z0-9_]*)\]$/)
+      if (m) {
+        paramCount++
+        return `:${m[1]}`
+      }
+      staticCount++
+      return seg
+    })
+    const filePath = join(fullDir, entry.name)
+    const src = readFileSync(filePath, 'utf8')
+    const nsMatch = src.match(/^\s*namespace\s+([a-z][a-z0-9_.]*)/m)
+    if (!nsMatch) throw new Error(`route file missing namespace declaration: ${relSegs.join('/')}.blood`)
+    const path = pathSegs.length === 0 ? '/' : `/${pathSegs.join('/')}`
+    out.push({
+      route: relSegs.join('/'),
+      namespace: nsMatch[1],
+      path,
+      paramCount,
+      staticCount,
+    })
+  }
+  return out.sort((a, b) => {
+    if (a.paramCount !== b.paramCount) return a.paramCount - b.paramCount
+    if (a.staticCount !== b.staticCount) return b.staticCount - a.staticCount
+    return a.path.localeCompare(b.path)
+  })
+}
+
 export function generate() {
   const actors = names('app/actors')
-  const routes = names('app/routes')
-  for (const name of [...actors, ...routes]) {
+  for (const name of actors) {
     if (!/^[a-z][a-z0-9_]*$/.test(name)) throw new Error(`file name must be a Blood identifier: ${name}`)
   }
+  const routeEntries = discoverRoutes()
+  const routes = routeEntries.map((r) => r.route)
+  const routePatterns = routeEntries.map((r) => r.path)
   const migrations = validateMigrations()
   const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
-  const routeEntries = routes.map((r) => ({ route: r, path: r === 'index' ? '/' : `/${r}` }))
-  if (!routeEntries.some((r) => r.route === 'index')) throw new Error('app/routes/index.blood is required')
+  if (!routeEntries.some((r) => r.path === '/')) throw new Error('app/routes/index.blood is required')
   const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
   const queriesManifest = Object.fromEntries(actors.map((a) => [a, actorQueries[a].map((q) => q.name)]))
   mkdirSync(join(root, 'gen'), { recursive: true })
   writeFileSync(
     join(root, 'gen/manifest.json'),
-    JSON.stringify({ actors, routes, envKeys, migrations, queries: queriesManifest }, null, 2),
+    JSON.stringify({ actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest }, null, 2),
   )
   for (const actor of actors) {
     const queries = actorQueries[actor]
@@ -191,15 +249,18 @@ pub fn stack_server(input: [u8], mut out: [u8]) -> u32 {
 priv fn run_route(
     mut native: bloodui.NativeApp, window: bloodui.WindowId, mut session: stack.SyncSession, cfg: stack.NativeConfig, path: str,
 ) -> stack.RouteExit needs { http.Client, ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc } {
-    match path {
 ${routeEntries
-  .map(
-    ({ route, path }) =>
-      `        "${path}" => stack.run_native_route(mut native, window, mut session, cfg, routes.${route}.view, routes.${route}.keymap)`,
+  .map(({ namespace, path, paramCount }) =>
+    paramCount > 0
+      ? `    if stack.match_route("${path}", path) is .Some(params) {
+        return stack.run_native_route_with_params(mut native, window, mut session, cfg, params, ${namespace}.view, ${namespace}.keymap)
+    }`
+      : `    if stack.match_route("${path}", path) is .Some(_) {
+        return stack.run_native_route(mut native, window, mut session, cfg, ${namespace}.view, ${namespace}.keymap)
+    }`,
   )
   .join('\n')}
-        _ => stack.RouteExit.Failed
-    }
+    stack.RouteExit.Failed
 }
 
 pub fn main() {
@@ -245,15 +306,18 @@ pub fn main() {
     `namespace gen.client
 
 priv fn route(req: stack.ClientRequest) -> stack.ClientResponse {
-    match req.path {
 ${routeEntries
-  .map(
-    ({ route, path }) =>
-      `        "${path}" => stack.run_route(req, routes.${route}.view, routes.${route}.keymap)`,
+  .map(({ namespace, path, paramCount }) =>
+    paramCount > 0
+      ? `    if stack.match_route("${path}", req.path) is .Some(params) {
+        return stack.run_route_with_params(req, params, ${namespace}.view, ${namespace}.keymap)
+    }`
+      : `    if stack.match_route("${path}", req.path) is .Some(_) {
+        return stack.run_route(req, ${namespace}.view, ${namespace}.keymap)
+    }`,
   )
   .join('\n')}
-        _ => stack.client_refuse("not_found")
-    }
+    stack.client_refuse("not_found")
 }
 
 @export("stack_client")
@@ -584,16 +648,356 @@ async function runDev(jsonMode: boolean) {
   await current.child.exited
 }
 
+function collectBloodFiles(dir: string): string[] {
+  const full = join(root, dir)
+  if (!existsSync(full)) return []
+  const out: string[] = []
+  for (const entry of readdirSync(full, { withFileTypes: true })) {
+    const rel = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      out.push(...collectBloodFiles(rel))
+    } else if (entry.name.endsWith('.blood') && !entry.name.endsWith('_tests.blood')) {
+      out.push(rel)
+    }
+  }
+  return out.sort()
+}
+
+export function verifyEnvSeparation(checkWasm = false): Diagnostic[] {
+  const diagnostics: Diagnostic[] = []
+  const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
+  for (const rel of collectBloodFiles('app/routes')) {
+    const src = readFileSync(join(root, rel), 'utf8')
+    const lines = src.split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      if (/\b(?:env|middleware)\.[A-Za-z_][A-Za-z0-9_]*/.test(lines[i])) {
+        diagnostics.push({
+          source: 'cli',
+          severity: 'error',
+          code: 'client_secret_leak',
+          message: `route file must not reference server env or middleware`,
+          file: rel,
+          line: i + 1,
+        })
+      }
+    }
+  }
+  if (checkWasm) {
+    const wasmPath = join(root, 'gen/client.wasm')
+    if (existsSync(wasmPath)) {
+      const wasm = readFileSync(wasmPath)
+      for (const key of envKeys) {
+        if (wasm.includes(key)) {
+          diagnostics.push({
+            source: 'cli',
+            severity: 'error',
+            code: 'client_secret_leak',
+            message: `gen/client.wasm contains server env key ${key}`,
+            file: 'gen/client.wasm',
+          })
+        }
+        const secretVal = process.env[key]
+        if (secretVal && secretVal.length >= 6 && wasm.includes(secretVal)) {
+          diagnostics.push({
+            source: 'cli',
+            severity: 'error',
+            code: 'client_secret_leak',
+            message: `gen/client.wasm contains runtime value of server env key ${key}`,
+            file: 'gen/client.wasm',
+          })
+        }
+      }
+    }
+  }
+  return diagnostics
+}
+
+export async function runDeploy(args: string[], jsonMode: boolean): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+  const dryRun = args.includes('--dry-run')
+  const allowLocal = args.includes('--allow-local')
+  const allowAnonymous = args.includes('--allow-anonymous')
+  const diagnostics: Diagnostic[] = []
+
+  const checked = await runBloodCheck(false)
+  if (!checked.ok) {
+    diagnostics.push(...checked.diagnostics)
+  }
+
+  const built = await buildWasm(false, false)
+  if (!built.ok) {
+    diagnostics.push(...built.diagnostics)
+  }
+
+  diagnostics.push(...verifyEnvSeparation(true))
+
+  const rawEndpoint = process.env.RIVET_ENDPOINT ?? ''
+  let parsedEndpoint: URL | null = null
+  if (!rawEndpoint) {
+    diagnostics.push({
+      source: 'cli',
+      severity: 'error',
+      code: 'missing_rivet_endpoint',
+      message: 'RIVET_ENDPOINT must be set for deploy (e.g. https://<namespace>:<token>@api.rivet.gg)',
+    })
+  } else {
+    try {
+      parsedEndpoint = new URL(rawEndpoint)
+      const isLocal = parsedEndpoint.hostname === '127.0.0.1' || parsedEndpoint.hostname === 'localhost'
+      if (isLocal && !allowLocal) {
+        diagnostics.push({
+          source: 'cli',
+          severity: 'error',
+          code: 'local_rivet_endpoint',
+          message: 'RIVET_ENDPOINT points to localhost; pass --allow-local to override',
+        })
+      }
+      if (decodeURIComponent(parsedEndpoint.password) === 'admin' && !allowLocal) {
+        diagnostics.push({
+          source: 'cli',
+          severity: 'error',
+          code: 'default_rivet_token',
+          message: 'RIVET_ENDPOINT uses the default dev token; configure a production Rivet Cloud token',
+        })
+      }
+    } catch {
+      diagnostics.push({
+        source: 'cli',
+        severity: 'error',
+        code: 'invalid_rivet_endpoint',
+        message: 'RIVET_ENDPOINT is not a valid URL',
+      })
+    }
+  }
+
+  const runnerUrl = process.env.STACK_RUNNER_URL ?? ''
+  if (!runnerUrl) {
+    diagnostics.push({
+      source: 'cli',
+      severity: 'error',
+      code: 'missing_runner_url',
+      message: 'STACK_RUNNER_URL must be set to the public URL of your host (e.g. https://app.example.com)',
+    })
+  } else if (!runnerUrl.startsWith('https://') && !allowLocal) {
+    diagnostics.push({
+      source: 'cli',
+      severity: 'error',
+      code: 'insecure_runner_url',
+      message: 'STACK_RUNNER_URL must use https:// in production (pass --allow-local to override)',
+    })
+  }
+
+  const deploySecrets: Record<string, string> = {}
+  const secretsDir = process.env.STACK_SECRETS_DIR
+  if (secretsDir && existsSync(secretsDir)) {
+    for (const entry of readdirSync(secretsDir)) {
+      if (!/^[A-Z0-9_]+$/.test(entry)) continue
+      const full = join(secretsDir, entry)
+      if (!statSync(full).isFile()) continue
+      deploySecrets[entry] = readFileSync(full, 'utf8').trim()
+    }
+  }
+  const secretsFile = process.env.STACK_SECRETS_FILE
+  if (secretsFile && existsSync(secretsFile)) {
+    const raw = readFileSync(secretsFile, 'utf8').trim()
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string') deploySecrets[k] = v
+        }
+      } catch {}
+    } else {
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) continue
+        const eq = trimmed.indexOf('=')
+        if (eq === -1) continue
+        const k = trimmed.slice(0, eq).trim()
+        const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '')
+        if (k) deploySecrets[k] = v
+      }
+    }
+  }
+  const effectiveToken = process.env.STACK_AUTH_TOKEN || deploySecrets.STACK_AUTH_TOKEN || ''
+  const effectiveSecret = process.env.STACK_AUTH_SECRET || deploySecrets.STACK_AUTH_SECRET || ''
+  const effectiveUsersRaw = process.env.STACK_USERS || deploySecrets.STACK_USERS || ''
+  let hasValidUsers = false
+  if (effectiveUsersRaw) {
+    try {
+      const parsedUsers = JSON.parse(effectiveUsersRaw)
+      hasValidUsers =
+        Array.isArray(parsedUsers) &&
+        parsedUsers.some(
+          (u) =>
+            u &&
+            typeof u === 'object' &&
+            typeof (u as { username?: unknown }).username === 'string' &&
+            Boolean((u as { username: string }).username) &&
+            typeof (u as { password?: unknown }).password === 'string' &&
+            Boolean((u as { password: string }).password),
+        )
+    } catch {}
+  }
+  const hasAuth = Boolean(effectiveToken) || (Boolean(effectiveSecret) && hasValidUsers)
+  if (!hasAuth && !allowAnonymous) {
+    diagnostics.push({
+      source: 'cli',
+      severity: 'error',
+      code: 'missing_auth_config',
+      message:
+        'configure STACK_AUTH_TOKEN or both STACK_AUTH_SECRET and non-empty STACK_USERS (via env or secret store) before deploying, or pass --allow-anonymous',
+    })
+  }
+
+  if (diagnostics.length > 0) {
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: false, stage: 'deploy', dryRun, diagnostics }))
+    } else {
+      for (const d of diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+    }
+    return { ok: false, diagnostics }
+  }
+
+  const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as {
+    actors: string[]
+    routes: string[]
+    routePatterns: string[]
+    migrations: string[]
+  }
+  const namespace = decodeURIComponent(parsedEndpoint!.username) || 'default'
+  const token = decodeURIComponent(parsedEndpoint!.password)
+  const origin = parsedEndpoint!.origin
+  const maxConcurrent = Number(process.env.STACK_MAX_CONCURRENT_ACTORS ?? 100)
+  const minRunners = Number(process.env.STACK_MIN_RUNNERS ?? 1)
+  const maxRunners = Number(process.env.STACK_MAX_RUNNERS ?? 10)
+  const runnerHeaders = process.env.STACK_RUNNER_HEADERS
+    ? (JSON.parse(process.env.STACK_RUNNER_HEADERS) as Record<string, string>)
+    : {}
+  const serverless = {
+    url: `${runnerUrl.replace(/\/$/, '')}/api/rivet`,
+    headers: runnerHeaders,
+    request_lifespan: 900,
+    drain_grace_period: 60,
+    max_concurrent_actors: maxConcurrent,
+    slots_per_runner: maxConcurrent,
+    min_runners: minRunners,
+    max_runners: maxRunners,
+    runners_margin: 0,
+  }
+
+  const deployDir = join(root, 'gen/deploy')
+  mkdirSync(deployDir, { recursive: true })
+  const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/server.wasm'))).digest('hex')
+  const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/client.wasm'))).digest('hex')
+
+  const runnerConfig = {
+    namespace,
+    endpoint: origin,
+    actors: manifest.actors,
+    serverless,
+  }
+  writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
+
+  const dockerfile = `FROM oven/bun:1-slim
+WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
+COPY host ./host
+COPY web ./web
+COPY app/db/migrations ./app/db/migrations
+COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
+ENV STACK_PROD=1
+ENV STACK_HOST=0.0.0.0
+ENV STACK_PORT=8787
+ENV STACK_RUNNER_PORT=6421
+EXPOSE 8787 6421
+CMD ["bun", "host/host.ts"]
+`
+  writeFileSync(join(deployDir, 'Dockerfile'), dockerfile)
+
+  const deployManifest = {
+    target: 'rivet-cloud',
+    endpoint: origin,
+    namespace,
+    runnerUrl: serverless.url,
+    actors: manifest.actors,
+    routePatterns: manifest.routePatterns,
+    migrations: manifest.migrations,
+    checksums: {
+      'gen/server.wasm': serverHash,
+      'gen/client.wasm': clientHash,
+    },
+  }
+  writeFileSync(join(deployDir, 'deploy.json'), JSON.stringify(deployManifest, null, 2))
+
+  const artifacts = ['gen/deploy/rivet-runner.json', 'gen/deploy/Dockerfile', 'gen/deploy/deploy.json']
+
+  if (!dryRun) {
+    const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
+    const dcRes = await fetch(`${origin}/datacenters?namespace=${encodeURIComponent(namespace)}`, { headers })
+    if (!dcRes.ok) {
+      const diag: Diagnostic = {
+        source: 'cli',
+        severity: 'error',
+        code: 'rivet_connect_failed',
+        message: `failed to reach Rivet endpoint ${origin}: HTTP ${dcRes.status}`,
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'deploy', dryRun, diagnostics: [diag] }))
+      else console.error(`[cli:${diag.code}] ${diag.message}`)
+      return { ok: false, diagnostics: [diag] }
+    }
+    const listed = (await dcRes.json()) as { datacenters?: { name: string }[] }
+    const dcNames = listed.datacenters?.map((dc) => dc.name) ?? ['default']
+    const putRes = await fetch(`${origin}/runner-configs/default?namespace=${encodeURIComponent(namespace)}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ datacenters: Object.fromEntries(dcNames.map((dc) => [dc, { serverless }])) }),
+    })
+    if (!putRes.ok) {
+      const diag: Diagnostic = {
+        source: 'cli',
+        severity: 'error',
+        code: 'runner_registration_failed',
+        message: `runner registration failed: HTTP ${putRes.status} ${await putRes.text()}`,
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'deploy', dryRun, diagnostics: [diag] }))
+      else console.error(`[cli:${diag.code}] ${diag.message}`)
+      return { ok: false, diagnostics: [diag] }
+    }
+  }
+
+  if (jsonMode) {
+    console.log(JSON.stringify({ ok: true, stage: 'deploy', dryRun, endpoint: origin, namespace, artifacts, diagnostics: [] }))
+  } else {
+    console.log(
+      `${dryRun ? 'dry-run deploy ready' : 'deployed runner config'} (${origin}, namespace=${namespace})\nartifacts: ${artifacts.join(', ')}`,
+    )
+  }
+  return { ok: true, diagnostics: [] }
+}
+
 async function main(args: string[]) {
   const jsonMode = args.includes('--json') || process.env.STACK_JSON === '1'
   const command = args.find((a) => !a.startsWith('-'))
   generate()
   if (command === 'check') {
     const result = await runBloodCheck(jsonMode)
+    const sepDiags = verifyEnvSeparation(false)
+    if (sepDiags.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sepDiags }))
+      else for (const d of sepDiags) console.error(`[${d.source}:${d.code}] ${d.file}:${d.line}: ${d.message}`)
+      process.exit(1)
+    }
     if (!result.ok) process.exit(1)
   } else if (command === 'build') {
     const built = await buildWasm(jsonMode, false)
     if (!built.ok) process.exit(1)
+    const sepDiags = verifyEnvSeparation(true)
+    if (sepDiags.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'build', diagnostics: sepDiags }))
+      else for (const d of sepDiags) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      process.exit(1)
+    }
     const nativeBuilt = await buildNative(jsonMode)
     if (!nativeBuilt.ok) process.exit(1)
     if (jsonMode) {
@@ -601,9 +1005,17 @@ async function main(args: string[]) {
     }
   } else if (command === 'dev') {
     await runDev(jsonMode)
+  } else if (command === 'deploy') {
+    const deployed = await runDeploy(args, jsonMode)
+    if (!deployed.ok) process.exit(1)
   } else if (command === 'test') {
     const built = await buildWasm(false)
     if (!built.ok) process.exit(1)
+    const sepDiags = verifyEnvSeparation(true)
+    if (sepDiags.length > 0) {
+      for (const d of sepDiags) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      process.exit(1)
+    }
     await startEngine('blood-stack-test', 6440)
     const { url, child } = await startHost({ engine: 6440, runner: 6441, gateway: 8788 })
     try {
@@ -614,7 +1026,7 @@ async function main(args: string[]) {
     }
     await sh(['bun', 'test', './tests/'])
   } else {
-    console.error('usage: stack <dev|build|check|test> [--json]')
+    console.error('usage: stack <dev|build|check|test|deploy> [--json] [--dry-run]')
     process.exit(2)
   }
 }

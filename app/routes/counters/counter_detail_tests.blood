@@ -1,0 +1,67 @@
+namespace routes.counter_detail_tests
+
+priv fn labels(response: stack.ClientResponse) -> str {
+    let out = ""
+    for label in response.draw.texts { out = "$out|${label.text}" }
+    out
+}
+
+test "match_route extracts decoded dynamic route params and ignores query strings" {
+    let matched = stack.match_route("/counters/:id", "/counters/team%20alpha?tab=1")
+    assert matched is .Some(_)
+    if matched is .Some(params) {
+        assert params.len() == 1 && params[0].key == "id" && params[0].value == "team alpha"
+    }
+    assert stack.match_route("/counters/:id", "/counters") is .None
+    assert stack.match_route("/counters/:id", "/audit") is .None
+    assert stack.match_route("/", "/") is .Some(_)
+}
+
+test "dynamic counter detail route subscribes using :id param and emits targeted mutations" {
+    let params = stack.match_route("/counters/:id", "/counters/alpha") ?? []
+    let summary = std.json.encode(actors.counter.Summary { count: 9, total_events: 3, audit_total: 3 })
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("counter", "alpha", "count", ""), data: "9", error: "" },
+        stack.QueryEntry { id: stack.sub_id("counter", "alpha", "summary", ""), data: summary, error: "" },
+    ]
+    let rendered = stack.run_route_with_params(
+        stack.ClientRequest {
+            path: "/counters/alpha",
+            key: "main",
+            cache: cache.clone(),
+            local: [],
+            click: [],
+            pressed: "+",
+            viewport: [640.0, 400.0],
+            text_input: "",
+        },
+        params.clone(),
+        routes.counter_detail.view,
+        routes.counter_detail.keymap,
+    )
+    assert rendered.ok && rendered.wanted.len() == 2
+    assert rendered.wanted.any { sub => sub.actor == "counter" && sub.key == "alpha" && sub.query == "count" }
+    assert labels(rendered).contains("Counter alpha: 9")
+    assert labels(rendered).contains("Events: 3 | Audit: 3")
+    assert rendered.mutations.len() == 1 && rendered.mutations[0].key == "alpha"
+
+    let inc_btn = rendered.draw.quads.find { quad => quad.w == 48.0 && quad.h == 32.0 }
+    let .Some(btn) = inc_btn else { assert false; return }
+    let clicked = stack.run_route_with_params(
+        stack.ClientRequest {
+            path: "/counters/alpha",
+            key: "main",
+            cache: cache,
+            local: [],
+            click: [btn.x + 1.0, btn.y + 1.0],
+            pressed: "",
+            viewport: [640.0, 400.0],
+            text_input: "",
+        },
+        params,
+        routes.counter_detail.view,
+        routes.counter_detail.keymap,
+    )
+    assert clicked.mutations.len() == 1 && clicked.mutations[0].key == "alpha"
+    assert clicked.mutations[0].optimistic.len() == 1 && clicked.mutations[0].optimistic[0].data == "10"
+}
