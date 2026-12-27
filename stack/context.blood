@@ -62,6 +62,234 @@ pub enum Yield {
     Call
     DbDecode
     ActorCall
+    Http
+    HttpError
+    Storage
+    StorageError
+}
+
+@derive(std.Json)
+pub struct ScheduledJob {
+    pub delay_ms: u64
+    pub actor: str
+    pub key: str
+    pub action: str
+}
+
+pub struct Scheduler {
+    pub jobs: Vec<ScheduledJob>
+}
+
+pub fn Scheduler.run_after<A: std.Json>(
+    mut scheduler: Scheduler, delay_ms: u64, move actor: str, move key: str, action: A,
+) {
+    let encoded = std.json.encode(action)
+    scheduler.jobs.push(ScheduledJob { delay_ms, actor, key, action: encoded })
+}
+
+@derive(std.Json)
+pub struct CronJob {
+    pub name: str
+    pub interval_ms: u64
+    pub actor: str
+    pub key: str
+    pub action: str
+}
+
+pub struct Crons {
+    pub jobs: Vec<CronJob>
+}
+
+pub fn Crons.new() -> Crons {
+    Crons { jobs: [] }
+}
+
+pub fn Crons.every<A: std.Json>(
+    mut crons: Crons, move name: str, interval_ms: u64, move actor: str, move key: str, action: A,
+) {
+    crons.jobs.push(CronJob {
+        name,
+        interval_ms,
+        actor,
+        key,
+        action: std.json.encode(action),
+    })
+}
+
+@derive(std.Json)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader> = []
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct HttpResponse {
+    pub ok: bool
+    pub status: i64
+    pub body: str
+    pub headers: Vec<HttpHeader> = []
+    pub error: str = ""
+}
+
+pub struct Http {
+    pub results: Vec<HttpResponse>
+    pub index: u64
+    pub pending: Option<HttpRequest>
+    pub last_error: str
+}
+
+pub fn Http.fetch(mut http: Http, move req: HttpRequest) -> Result<HttpResponse, Yield> {
+    if http.index < http.results.len() {
+        let result = http.results[http.index].clone()
+        http.index += 1
+        if !result.ok && result.status == 0 {
+            http.last_error = if result.error != "" { result.error.clone() } else { "http fetch failed: ${req.url}" }
+            return .Err(Yield.HttpError)
+        }
+        return .Ok(result)
+    }
+    http.pending = .Some(req)
+    .Err(Yield.Http)
+}
+
+pub fn Http.get(mut http: Http, move url: str) -> Result<HttpResponse, Yield> {
+    http.fetch(HttpRequest { method: "GET", url, headers: [], body: "" })
+}
+
+pub fn Http.post_json(mut http: Http, move url: str, move body: str) -> Result<HttpResponse, Yield> {
+    http.fetch(HttpRequest {
+        method: "POST",
+        url,
+        headers: [HttpHeader { name: "content-type", value: "application/json" }],
+        body,
+    })
+}
+
+@derive(std.Json)
+pub struct StorageOp {
+    pub op: str
+    pub id: str = ""
+    pub content_type: str = ""
+    pub data: str = ""
+}
+
+@derive(std.Json)
+pub struct StorageResult {
+    pub ok: bool
+    pub found: bool = true
+    pub id: str = ""
+    pub url: str = ""
+    pub content_type: str = ""
+    pub data_base64: str = ""
+    pub size: u64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct StoredBlob {
+    pub id: str
+    pub url: str
+    pub content_type: str
+    pub size: u64
+}
+
+@derive(std.Json)
+pub struct BlobData {
+    pub id: str
+    pub content_type: str
+    pub data_base64: str
+    pub size: u64
+}
+
+pub struct Storage {
+    pub results: Vec<StorageResult>
+    pub index: u64
+    pub pending: Option<StorageOp>
+    pub last_error: str
+}
+
+priv fn Storage.exec_op(mut storage: Storage, move op: StorageOp) -> Result<StorageResult, Yield> {
+    if storage.index < storage.results.len() {
+        let result = storage.results[storage.index].clone()
+        storage.index += 1
+        if !result.ok {
+            storage.last_error = if result.error != "" { result.error.clone() } else { "storage op failed: ${op.op}" }
+            return .Err(Yield.StorageError)
+        }
+        return .Ok(result)
+    }
+    storage.pending = .Some(op)
+    .Err(Yield.Storage)
+}
+
+pub fn Storage.put_base64(
+    mut storage: Storage, move content_type: str, move data_base64: str,
+) -> Result<StoredBlob, Yield> {
+    let res = storage.exec_op(StorageOp { op: "put_base64", id: "", content_type, data: data_base64 })?
+    .Ok(StoredBlob { id: res.id, url: res.url, content_type: res.content_type, size: res.size })
+}
+
+pub fn Storage.put_text(
+    mut storage: Storage, move content_type: str, move text: str,
+) -> Result<StoredBlob, Yield> {
+    let res = storage.exec_op(StorageOp { op: "put_text", id: "", content_type, data: text })?
+    .Ok(StoredBlob { id: res.id, url: res.url, content_type: res.content_type, size: res.size })
+}
+
+pub fn Storage.get(mut storage: Storage, move id: str) -> Result<Option<BlobData>, Yield> {
+    let res = storage.exec_op(StorageOp { op: "get", id, content_type: "", data: "" })?
+    if !res.found { return .Ok(.None) }
+    .Ok(.Some(BlobData { id: res.id, content_type: res.content_type, data_base64: res.data_base64, size: res.size }))
+}
+
+pub fn Storage.get_url(mut storage: Storage, move id: str) -> Result<str, Yield> {
+    let res = storage.exec_op(StorageOp { op: "url", id, content_type: "", data: "" })?
+    .Ok(res.url)
+}
+
+pub fn Storage.delete(mut storage: Storage, move id: str) -> Result<bool, Yield> {
+    let res = storage.exec_op(StorageOp { op: "delete", id, content_type: "", data: "" })?
+    .Ok(res.found)
+}
+
+pub struct ReadStorage {
+    pub results: Vec<StorageResult>
+    pub index: u64
+    pub pending: Option<StorageOp>
+    pub last_error: str
+}
+
+priv fn ReadStorage.exec_op(mut storage: ReadStorage, move op: StorageOp) -> Result<StorageResult, Yield> {
+    if storage.index < storage.results.len() {
+        let result = storage.results[storage.index].clone()
+        storage.index += 1
+        if !result.ok {
+            storage.last_error = if result.error != "" { result.error.clone() } else { "storage op failed: ${op.op}" }
+            return .Err(Yield.StorageError)
+        }
+        return .Ok(result)
+    }
+    storage.pending = .Some(op)
+    .Err(Yield.Storage)
+}
+
+pub fn ReadStorage.get(mut storage: ReadStorage, move id: str) -> Result<Option<BlobData>, Yield> {
+    let res = storage.exec_op(StorageOp { op: "get", id, content_type: "", data: "" })?
+    if !res.found { return .Ok(.None) }
+    .Ok(.Some(BlobData { id: res.id, content_type: res.content_type, data_base64: res.data_base64, size: res.size }))
+}
+
+pub fn ReadStorage.get_url(mut storage: ReadStorage, move id: str) -> Result<str, Yield> {
+    let res = storage.exec_op(StorageOp { op: "url", id, content_type: "", data: "" })?
+    .Ok(res.url)
 }
 
 pub struct Db {
@@ -122,6 +350,38 @@ pub fn Actors.get<R: std.Json>(mut actors: Actors, move actor: str, move key: st
     actors.call_raw<R>(move actor, move key, "")
 }
 
+priv fn Actors.query_raw<R: std.Json>(
+    mut actors: Actors, move actor: str, move key: str, move query_name: str, move query_args: str,
+) -> Result<R, Yield> {
+    if actors.call_index < actors.call_results.len() {
+        let result = actors.call_results[actors.call_index].clone()
+        actors.call_index += 1
+        if !result.ok {
+            actors.last_error = "actor call to $actor/$key failed: ${result.error}"
+            return .Err(Yield.ActorCall)
+        }
+        let decoded: Option<R> = try { std.json.decode<R>(result.state)? }
+        if decoded is .Some(value) { return .Ok(value) }
+        actors.last_error = "failed to decode response from actor $actor/$key"
+        return .Err(Yield.ActorCall)
+    }
+    actors.pending_call = .Some(ActorCall { actor, key, action: "", query_name, query_args })
+    .Err(Yield.Call)
+}
+
+pub fn Actors.query<A: std.Json, R: std.Json>(
+    mut actors: Actors, move actor: str, move key: str, move query_name: str, args: A,
+) -> Result<R, Yield> {
+    let encoded = std.json.encode(args)
+    actors.query_raw<R>(move actor, move key, move query_name, move encoded)
+}
+
+pub fn Actors.query_noargs<R: std.Json>(
+    mut actors: Actors, move actor: str, move key: str, move query_name: str,
+) -> Result<R, Yield> {
+    actors.query_raw<R>(move actor, move key, move query_name, "")
+}
+
 pub struct Context<S> {
     pub auth: Auth
     pub env: env.Env
@@ -129,6 +389,17 @@ pub struct Context<S> {
     pub state: S
     pub db: Db
     pub actors: Actors
+    pub scheduler: Scheduler
+    pub storage: Storage
+}
+
+pub struct ActionContext {
+    pub auth: Auth
+    pub env: env.Env
+    pub key: str
+    pub http: Http
+    pub actors: Actors
+    pub storage: Storage
 }
 
 pub struct ReadDb {
@@ -201,4 +472,5 @@ pub struct QueryContext<S> {
     pub state: S
     pub db: ReadDb
     pub actors: ReadActors
+    pub storage: ReadStorage
 }

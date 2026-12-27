@@ -28,19 +28,39 @@ pub struct Summary {
 }
 
 @derive(std.Json)
+pub struct FetchAddArgs {
+    pub url: str
+}
+
+@derive(Copy, std.Json)
+pub struct RemoteDelta {
+    pub by: i64
+}
+
+@derive(Copy, std.Json)
+pub struct FetchAddResult {
+    pub status: i64
+    pub new_count: i64
+}
+
+@derive(std.Json)
 pub struct State {
     pub count: i64
     pub total_events: i64
+    pub badge_url: str = ""
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub enum Action {
     Add { by: i64 }
     Reset
+    ScheduleAdd { by: i64, delay_ms: u64 }
+    SetBadge { url: str }
+    SaveNote { text: str }
 }
 
 pub fn init() -> State {
-    State { count: 0, total_events: 0 }
+    State { count: 0, total_events: 0, badge_url: "" }
 }
 
 pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
@@ -83,7 +103,36 @@ pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, sta
             ctx.state.total_events += 1
             .Ok(true)
         }
+        .ScheduleAdd { by, delay_ms } => {
+            if by == 0 { return .Ok(false) }
+            ctx.scheduler.run_after<Action>(delay_ms, "counter", ctx.key.clone(), Action.Add { by })
+            .Ok(true)
+        }
+        .SetBadge { url } => {
+            ctx.state.badge_url = url.clone()
+            .Ok(true)
+        }
+        .SaveNote { text } => {
+            let stored = ctx.storage.put_text("text/plain; charset=utf-8", text.clone())?
+            ctx.state.badge_url = stored.url
+            .Ok(true)
+        }
     }
+}
+
+pub fn query_badge(mut ctx: stack.QueryContext<State>) -> Result<str, stack.Yield> {
+    .Ok(ctx.state.badge_url.clone())
+}
+
+pub fn action_fetch_and_add(mut ctx: stack.ActionContext, args: FetchAddArgs) -> Result<FetchAddResult, stack.Yield> {
+    let resp = ctx.http.get(args.url.clone())?
+    let parsed: Option<RemoteDelta> = try { std.json.decode<RemoteDelta>(resp.body.clone())? }
+    let .Some(delta) = parsed else {
+        ctx.http.last_error = "failed to decode RemoteDelta from response body"
+        return .Err(.HttpError)
+    }
+    let updated = ctx.actors.call<Action, State>("counter", ctx.key.clone(), Action.Add { by: delta.by })?
+    .Ok(FetchAddResult { status: resp.status, new_count: updated.count })
 }
 
 pub fn query_count(mut ctx: stack.QueryContext<State>) -> Result<i64, stack.Yield> {

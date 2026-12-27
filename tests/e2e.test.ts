@@ -360,7 +360,7 @@ test('the client bundle renders multi-query routes, emits wanted subs and typed 
     pressed: 'up',
   })
   expect(indexView.ok).toBe(true)
-  expect(indexView.wanted.length).toBe(3)
+  expect(indexView.wanted.length).toBe(4)
   expect(indexView.mutations.map((m: { actor: string; action: string }) => [m.actor, JSON.parse(m.action)])).toEqual([
     ['counter', { Add: { by: 1 } }],
   ])
@@ -429,4 +429,169 @@ test('cli blood check returns structured diagnostics result', async () => {
   const checked = await runBloodCheck(false)
   expect(checked.ok).toBe(true)
   expect(checked.diagnostics).toEqual([])
+})
+
+test('scheduled jobs execute after delay_ms and crons.blood ticks recurring jobs', async () => {
+  const schedKey = `sched-${Date.now()}`
+  const postRes = await fetch(`${host.url}/api/actors/counter/${schedKey}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ action: { ScheduleAdd: { by: 11, delay_ms: 150 } } }),
+  })
+  expect(postRes.status).toBe(200)
+  const immediate = JSON.parse(((await postRes.json()) as { state: string }).state) as { count: number }
+  expect(immediate.count).toBe(0)
+
+  let finalCount = 0
+  for (let i = 0; i < 40; i++) {
+    await Bun.sleep(100)
+    const getRes = await fetch(`${host.url}/api/actors/counter/${schedKey}`, {
+      headers: { authorization: `Bearer ${secret}` },
+    })
+    const state = JSON.parse(((await getRes.json()) as { state: string }).state) as { count: number }
+    if (state.count === 11) {
+      finalCount = state.count
+      break
+    }
+  }
+  expect(finalCount).toBe(11)
+
+  let cronCount = 0
+  for (let i = 0; i < 30; i++) {
+    const cronRes = await fetch(`${host.url}/api/actors/counter/cron-heartbeat`, {
+      headers: { authorization: `Bearer ${secret}` },
+    })
+    const state = JSON.parse(((await cronRes.json()) as { state: string }).state) as { count: number }
+    if (state.count >= 1) {
+      cronCount = state.count
+      break
+    }
+    await Bun.sleep(100)
+  }
+  expect(cronCount).toBeGreaterThanOrEqual(1)
+})
+
+test('external HTTP actions fetch third-party endpoints and call actors outside deterministic mutations', async () => {
+  const mockServer = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url)
+      if (url.pathname === '/delta') {
+        return Response.json({ by: 9 })
+      }
+      if (url.pathname === '/bad-json') {
+        return new Response('not json', { status: 200 })
+      }
+      return new Response('nope', { status: 500 })
+    },
+  })
+  try {
+    const actionKey = `http-action-${Date.now()}`
+    const unauth = await fetch(`${host.url}/api/action/counter/${actionKey}/fetch_and_add`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `http://127.0.0.1:${mockServer.port}/delta` }),
+    })
+    expect(unauth.status).toBe(401)
+
+    const okRes = await fetch(`${host.url}/api/action/counter/${actionKey}/fetch_and_add`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `http://127.0.0.1:${mockServer.port}/delta` }),
+    })
+    expect(okRes.status).toBe(200)
+    const okBody = (await okRes.json()) as { data: string }
+    const result = JSON.parse(okBody.data) as { status: number; new_count: number }
+    expect(result.status).toBe(200)
+    expect(result.new_count).toBe(9)
+
+    const stateRes = await fetch(`${host.url}/api/actors/counter/${actionKey}`, {
+      headers: { authorization: `Bearer ${secret}` },
+    })
+    const state = JSON.parse(((await stateRes.json()) as { state: string }).state) as { count: number }
+    expect(state.count).toBe(9)
+
+    const badRes = await fetch(`${host.url}/api/action/counter/${actionKey}/fetch_and_add`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `http://127.0.0.1:${mockServer.port}/bad-json` }),
+    })
+    expect(badRes.status).toBe(502)
+    const badBody = (await badRes.json()) as { error: string; diagnostic: { code: string } }
+    expect(badBody.error).toBe('http_fetch_failed')
+    expect(badBody.diagnostic.code).toBe('http_fetch_failed')
+  } finally {
+    mockServer.stop(true)
+  }
+})
+
+test('blob storage uploads, serves, integrates with ctx.storage, deletes, and renders images in client wasm', async () => {
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  )
+  const unauthUpload = await fetch(`${host.url}/api/storage`, {
+    method: 'POST',
+    headers: { 'content-type': 'image/png' },
+    body: pngBytes,
+  })
+  expect(unauthUpload.status).toBe(401)
+
+  const uploadRes = await fetch(`${host.url}/api/storage`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${secret}`, 'content-type': 'image/png' },
+    body: pngBytes,
+  })
+  expect(uploadRes.status).toBe(201)
+  const uploaded = (await uploadRes.json()) as { id: string; url: string; content_type: string; size: number }
+  expect(uploaded.url).toBe(`/api/storage/${uploaded.id}`)
+  expect(uploaded.content_type).toBe('image/png')
+  expect(uploaded.size).toBe(pngBytes.byteLength)
+
+  const served = await fetch(`${host.url}${uploaded.url}`)
+  expect(served.status).toBe(200)
+  expect(served.headers.get('content-type')).toBe('image/png')
+  expect(served.headers.get('x-content-type-options')).toBe('nosniff')
+  const servedBytes = Buffer.from(await served.arrayBuffer())
+  expect(servedBytes.equals(pngBytes)).toBe(true)
+
+  const storageKey = `storage-${Date.now()}`
+  const saveNoteRes = await fetch(`${host.url}/api/actors/counter/${storageKey}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ action: { SaveNote: { text: 'stored from wasm actor' } } }),
+  })
+  expect(saveNoteRes.status).toBe(200)
+  const noteState = JSON.parse(((await saveNoteRes.json()) as { state: string }).state) as { badge_url: string }
+  expect(noteState.badge_url.startsWith('/api/storage/')).toBe(true)
+  const noteBlob = await fetch(`${host.url}${noteState.badge_url}`)
+  expect(noteBlob.status).toBe(200)
+  expect(await noteBlob.text()).toBe('stored from wasm actor')
+
+  const render = await loadWasm(readFileSync(join(root, 'gen/client.wasm')), 'stack_client')
+  const imgView = render({
+    path: '/',
+    key: 'main',
+    cache: [{ id: 'counter/main/badge/', data: JSON.stringify(uploaded.url), error: '' }],
+    local: [],
+    click: [],
+    pressed: '',
+  })
+  expect(imgView.ok).toBe(true)
+  expect(imgView.draw.images.length).toBe(1)
+  expect(imgView.draw.images[0].url).toBe(uploaded.url)
+  expect(imgView.draw.images[0].alt).toBe('Counter badge')
+  expect(imgView.draw.images[0].w).toBe(64)
+  expect(imgView.draw.images[0].h).toBe(64)
+
+  const traversal = await fetch(`${host.url}/api/storage/..%2Fetc%2Fpasswd`)
+  expect(traversal.status).toBe(400)
+
+  const delRes = await fetch(`${host.url}${uploaded.url}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${secret}` },
+  })
+  expect(delRes.status).toBe(200)
+  const afterDel = await fetch(`${host.url}${uploaded.url}`)
+  expect(afterDel.status).toBe(404)
 })
