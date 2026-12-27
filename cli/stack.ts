@@ -641,6 +641,12 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
 
 async function runDev(jsonMode: boolean) {
   const ports = { engine: 6420, runner: 6421, gateway: 8787 }
+  const sqlDiags = checkProjectSql(root)
+  if (sqlDiags.length > 0) {
+    if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sqlDiags }))
+    else for (const d of sqlDiags) console.error(`[${d.source}:${d.code}] ${d.file ? `${d.file}:${d.line ?? 0}: ` : ''}${d.message}`)
+    throw new Error('initial sql check failed')
+  }
   const initial = await buildWasm(jsonMode)
   if (!initial.ok) throw new Error('initial wasm build failed')
   await startEngine('blood-stack-dev', ports.engine)
