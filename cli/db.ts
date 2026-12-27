@@ -610,8 +610,8 @@ export function inspectMigrationsSchema(migrationsDir: string): {
       const idxList = db.query(`PRAGMA index_list("${name}")`).all() as { name: string; unique: number; origin: string }[]
       for (const idx of idxList) {
         if (idx.unique === 1 && idx.origin === 'u') {
-          const idxCols = db.query(`PRAGMA index_info("${idx.name}")`).all() as { name: string }[]
-          if (idxCols.length === 1) uniqueCols.add(idxCols[0].name.toLowerCase())
+          const idxCols = db.query(`PRAGMA index_info("${idx.name}")`).all() as { name: string | null }[]
+          if (idxCols.length === 1 && idxCols[0].name) uniqueCols.add(idxCols[0].name.toLowerCase())
         }
       }
       tables.set(
@@ -626,12 +626,13 @@ export function inspectMigrationsSchema(migrationsDir: string): {
       .all() as { name: string; tbl_name: string; sql: string }[]
 
     for (const row of idxRows) {
-      const info = db.query(`PRAGMA index_info("${row.name}")`).all() as { seqno: number; name: string }[]
+      const info = db.query(`PRAGMA index_info("${row.name}")`).all() as { seqno: number; name: string | null }[]
       info.sort((a, b) => a.seqno - b.seqno)
+      if (info.some((c) => !c.name)) continue
       indexes.set(row.name.toLowerCase(), {
         name: row.name,
         table: row.tbl_name.toLowerCase(),
-        columns: info.map((c) => c.name.toLowerCase()),
+        columns: info.map((c) => c.name!.toLowerCase()),
         unique: /\bCREATE\s+UNIQUE\s+INDEX\b/i.test(row.sql),
       })
     }
