@@ -1030,7 +1030,9 @@ Bun.serve<WsData, never>({
       }
       const matched = configuredUsers.find((u) => u.username === body.username && safeEqual(u.password, body.password!))
       if (!matched) {
-        recordFailedLogin(rateKey)
+        if (configuredUsers.some((u) => u.username === body.username)) {
+          recordFailedLogin(rateKey)
+        }
         return errorResponse(401, makeDiag('host', 'unauthorized', 'invalid username or password'))
       }
       failedLogins.delete(rateKey)
