@@ -65,6 +65,7 @@ export function splitSqlStatements(sql: string): string[] {
     if (inBlockComment) {
       if (ch === '*' && next === '/') {
         inBlockComment = false
+        current += ' '
         i++
       }
       continue
@@ -125,8 +126,15 @@ export function splitSqlStatements(sql: string): string[] {
       while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end])) end++
       const word = sql.slice(i, end)
       const upper = word.toUpperCase()
-      if (upper === 'BEGIN' || upper === 'CASE') beginDepth++
-      else if (upper === 'END' && beginDepth > 0) beginDepth--
+      let prev = i - 1
+      while (prev >= 0 && /\s/.test(sql[prev])) prev--
+      let after = end
+      while (after < sql.length && /\s/.test(sql[after])) after++
+      const isIdentifier = (prev >= 0 && sql[prev] === '.') || (after < sql.length && sql[after] === '=')
+      if (!isIdentifier) {
+        if (upper === 'BEGIN' || upper === 'CASE') beginDepth++
+        else if (upper === 'END' && beginDepth > 0) beginDepth--
+      }
       current += word
       i = end - 1
       continue
