@@ -92,21 +92,33 @@ const LOGIN_MAX_ATTEMPTS = Number(process.env.STACK_LOGIN_MAX_ATTEMPTS ?? 5)
 const LOGIN_WINDOW_MS = Number(process.env.STACK_LOGIN_WINDOW_MS ?? 60_000)
 const failedLogins = new Map<string, { count: number; resetAt: number }>()
 
-function isLoginRateLimited(username: string): boolean {
-  const entry = failedLogins.get(username)
+function pruneFailedLogins(now: number) {
+  for (const [k, v] of failedLogins) {
+    if (now >= v.resetAt) failedLogins.delete(k)
+  }
+  while (failedLogins.size >= 1000) {
+    const oldest = failedLogins.keys().next().value
+    if (oldest === undefined) break
+    failedLogins.delete(oldest)
+  }
+}
+
+function isLoginRateLimited(key: string): boolean {
+  const entry = failedLogins.get(key)
   if (!entry) return false
   if (Date.now() >= entry.resetAt) {
-    failedLogins.delete(username)
+    failedLogins.delete(key)
     return false
   }
   return entry.count >= LOGIN_MAX_ATTEMPTS
 }
 
-function recordFailedLogin(username: string) {
+function recordFailedLogin(key: string) {
   const now = Date.now()
-  const entry = failedLogins.get(username)
+  pruneFailedLogins(now)
+  const entry = failedLogins.get(key)
   if (!entry || now >= entry.resetAt) {
-    failedLogins.set(username, { count: 1, resetAt: now + LOGIN_WINDOW_MS })
+    failedLogins.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS })
   } else {
     entry.count += 1
   }
@@ -1011,15 +1023,17 @@ Bun.serve<WsData, never>({
       if (!body?.username || !body?.password) {
         return errorResponse(400, makeDiag('host', 'invalid_request', 'username and password are required'))
       }
-      if (isLoginRateLimited(body.username)) {
+      const clientIp = server.requestIP(request)?.address ?? 'unknown'
+      const rateKey = `${clientIp}:${body.username}`
+      if (isLoginRateLimited(rateKey)) {
         return errorResponse(429, makeDiag('host', 'rate_limited', 'too many failed login attempts, try again later'))
       }
       const matched = configuredUsers.find((u) => u.username === body.username && safeEqual(u.password, body.password!))
       if (!matched) {
-        recordFailedLogin(body.username)
+        recordFailedLogin(rateKey)
         return errorResponse(401, makeDiag('host', 'unauthorized', 'invalid username or password'))
       }
-      failedLogins.delete(body.username)
+      failedLogins.delete(rateKey)
       const { token: sessionToken, claims } = signSession(matched)
       return Response.json(
         { authenticated: true, ...claims, token: sessionToken },
