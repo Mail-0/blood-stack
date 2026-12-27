@@ -175,8 +175,21 @@ priv fn apply_transition(mut session: SyncSession, text: str) -> bool {
         }
     }
     if !session.pending.is_empty() {
-        session.pending.clear()
-        changed = true
+        let remaining: Vec<PendingOptimistic> = []
+        for item in session.pending {
+            let touched = false
+            for patch in item.patches {
+                for entry in msg.updates {
+                    if entry.id == patch.id { touched = true }
+                }
+            }
+            if touched {
+                changed = true
+            } else {
+                remaining.push(PendingOptimistic { patches: item.patches.clone() })
+            }
+        }
+        session.pending = remaining
     }
     changed
 }

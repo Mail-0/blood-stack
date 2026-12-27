@@ -149,11 +149,14 @@ function connectSync(gen = ++syncGen) {
     if (socket !== ws || gen !== syncGen) return
     const msg = JSON.parse(event.data)
     if (msg.op === 'transition' && Array.isArray(msg.updates)) {
+      const updatedIds = new Set()
       for (const entry of msg.updates) {
         serverCache.set(entry.id, entry)
+        updatedIds.add(entry.id)
       }
       for (let i = pendingOptimistic.length - 1; i >= 0; i--) {
         const item = pendingOptimistic[i]
+        if (!item.patches.some((patch) => updatedIds.has(patch.id))) continue
         if (item.committed) {
           if (item.timer) clearTimeout(item.timer)
           pendingOptimistic.splice(i, 1)
