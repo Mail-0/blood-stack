@@ -84,6 +84,16 @@ test "query_recent yields a sql query then decodes typed rows without writing" {
         assert q.sql.contains("WHERE action LIKE ?") && q.params.len() == 2 && q.params[0] == "add%" && q.params[1] == "2"
     }
 
+    let limit_only = stack.run_query<actors.counter.State, actors.counter.RecentArgs, Vec<actors.counter.EventRow>>(
+        query_req("", "recent", "{\"limit\":2}", "", open_env(), [], []),
+        actors.counter.init,
+        actors.counter.query_recent,
+    )
+    assert limit_only.ok && limit_only.pending_query is .Some(_)
+    if limit_only.pending_query is .Some(q) {
+        assert q.sql.contains("FROM counter_events") && q.params.len() == 1 && q.params[0] == "2"
+    }
+
     let rows_json = r#"[{"id":1,"action":"add:5","count":5,"user":"anonymous"}]"#
     let pass2 = stack.run_query<actors.counter.State, actors.counter.RecentArgs, Vec<actors.counter.EventRow>>(
         query_req("", "recent", args, "", open_env(), [rows_json], []),

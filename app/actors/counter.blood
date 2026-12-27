@@ -11,7 +11,7 @@ pub struct EventRow {
 @derive(std.Json)
 pub struct RecentArgs {
     pub limit: i64
-    pub filter: str
+    pub filter: str = "all"
 }
 
 @derive(std.Json)
