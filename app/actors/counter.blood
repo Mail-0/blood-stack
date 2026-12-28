@@ -126,6 +126,10 @@ pub fn query_badge(mut ctx: stack.QueryContext<State>) -> Result<str, stack.Yiel
 
 pub fn action_fetch_and_add(mut ctx: stack.ActionContext, args: FetchAddArgs) -> Result<FetchAddResult, stack.Yield> {
     let resp = ctx.http.get(args.url.clone())?
+    if !resp.ok {
+        ctx.http.last_error = "upstream returned HTTP ${resp.status}"
+        return .Err(.HttpError)
+    }
     let parsed: Option<RemoteDelta> = try { std.json.decode<RemoteDelta>(resp.body.clone())? }
     let .Some(delta) = parsed else {
         ctx.http.last_error = "failed to decode RemoteDelta from response body"
