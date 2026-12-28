@@ -936,7 +936,31 @@ async function deployToCloudflare(opts: {
     if (!effectiveRunnerUrl) {
       const combined = `${res.stdout}\n${res.stderr}`
       const match = combined.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/i)
-      if (match) effectiveRunnerUrl = match[0]
+      if (match) {
+        effectiveRunnerUrl = match[0]
+        const secretRes = await runCommand(
+          [...wranglerBin, 'secret', 'put', 'STACK_RUNNER_URL', '-c', opts.wranglerConfigPath],
+          {
+            quiet: true,
+            cwd: root,
+            stdinText: `${effectiveRunnerUrl}\n`,
+            env: {
+              ...(process.env as Record<string, string>),
+              CLOUDFLARE_API_TOKEN: opts.apiToken,
+              CLOUDFLARE_ACCOUNT_ID: opts.accountId,
+            },
+          },
+        )
+        if (!secretRes.ok) {
+          return {
+            ok: false,
+            diagnostic: makeDiag(
+              'cloudflare_secret_failed',
+              `wrangler secret put STACK_RUNNER_URL failed (exit ${secretRes.code}): ${(secretRes.stderr || secretRes.stdout).trim().slice(-400)}`,
+            ),
+          }
+        }
+      }
     }
     if (!effectiveRunnerUrl) {
       return {
