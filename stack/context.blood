@@ -251,7 +251,7 @@ pub fn Storage.get(mut storage: Storage, move id: str) -> Result<Option<BlobData
 }
 
 pub fn Storage.get_url(mut storage: Storage, move id: str) -> Result<str, Yield> {
-    let res = storage.exec_op(StorageOp { op: "url", id, content_type: "", data: "" })?
+    let res = storage.exec_op(StorageOp { op: "get_url", id, content_type: "", data: "" })?
     .Ok(res.url)
 }
 
@@ -288,7 +288,7 @@ pub fn ReadStorage.get(mut storage: ReadStorage, move id: str) -> Result<Option<
 }
 
 pub fn ReadStorage.get_url(mut storage: ReadStorage, move id: str) -> Result<str, Yield> {
-    let res = storage.exec_op(StorageOp { op: "url", id, content_type: "", data: "" })?
+    let res = storage.exec_op(StorageOp { op: "get_url", id, content_type: "", data: "" })?
     .Ok(res.url)
 }
 
