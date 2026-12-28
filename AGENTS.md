@@ -12,22 +12,26 @@ app/db/schema.blood         typed Blood SQLite schema (tables, columns, indexes,
 app/db/migrations/*.sql     tracked actor SQLite migrations (NNNN_name.sql)
 stack/                      framework code in Blood (server, schema, web client, native client)
 host/auth.ts                salted password hashing (argon2id/bcrypt/scrypt), HMAC sessions, OAuth2/OIDC PKCE flow
-host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket, scheduler, crons, blob storage, sessions
+host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket, scheduler, crons, blob storage, sessions, /_stack dashboard
+host/dashboard.ts           read-only SQL validation and live mutation/invalidation tracker for /_stack
 host/invalidation.ts        row-level / key-predicate and FTS5 read-set invalidation for /api/sync
-web/                        responsive DPR canvas renderer with images, scroll/clip, clipboard, touch, IME, and a11y tree
-cli/stack.ts                dev (with file watching), build, check, test, deploy, db (diff, generate)
-cli/deploy.ts               end-to-end deploy pipeline (Docker, Railway, Rivet Cloud, live smoke checks)
+web/                        responsive DPR canvas renderer with images, scroll/clip, clipboard, touch, IME, a11y tree, and /_stack dashboard UI
+cli/stack.ts                init, dev (with file watching), build, check, test, deploy, db (diff, generate)
+cli/init.ts                 standalone app scaffolding (package.blood, actors, routes, schema, migrations, env, middleware)
+cli/deploy.ts               end-to-end deploy pipeline (Cloudflare Containers/Workers, Docker, Railway, Rivet Cloud, live smoke checks)
 cli/db.ts                   schema parser, migration differ/generator, typed db helper codegen, SQL checker
 gen/                        generated, never edit
 ```
 
 ## Commands
 
-`bun run dev`, `bun run build`, `bun run check`, `bun run test`, `bun run deploy`, `bun run db:diff`, `bun run db:generate`. Pass `--json` (or `STACK_JSON=1`) to `check`, `build`, `dev`, `deploy`, or `db` for structured JSON diagnostics. Before handing off, run `bun run test`, `bun run build`, `blood check`, and `blood lint`.
+`bun run init <dir>`, `bun run dev`, `bun run build`, `bun run check`, `bun run test`, `bun run deploy`, `bun run db:diff`, `bun run db:generate`. Pass `--dir <path>` to target a standalone scaffolded app, and `--json` (or `STACK_JSON=1`) to `init`, `check`, `build`, `dev`, `deploy`, or `db` for structured JSON diagnostics. Before handing off, run `bun run test`, `bun run build`, `blood check`, and `blood lint`.
 
-`bun run dev` watches `app/`, `stack/`, and `host/`, rebuilds WASM, and restarts the host while keeping the Rivet engine alive so actor state persists across reloads.
+`bun run init <dir>` (`bun cli/stack.ts init <dir> [--name <pkg>] [--force]`) scaffolds a standalone blood-stack app with `package.blood`, `app/actors/`, `app/routes/`, `app/db/schema.blood`, `app/db/migrations/`, `app/env.blood`, and `app/middleware.blood` ready for `bun cli/stack.ts dev --dir <dir>` and `build --dir <dir>`.
 
-`bun run deploy` validates env separation, builds production WASM, checks auth and target config, writes `gen/deploy/rivet-runner.json`, `gen/deploy/Dockerfile`, and `gen/deploy/deploy.json`, optionally builds/pushes the container image (`--target docker`, `--image` / `STACK_IMAGE`), deploys to Railway (`--target railway` via `RAILWAY_API_TOKEN` + `RAILWAY_PROJECT_ID`) or Rivet Cloud managed pools (`--target rivet-managed` via `RIVET_CLOUD_TOKEN` + `RIVET_CLOUD_PROJECT`), registers the Rivet serverless runner against the live URL, and runs a live `/health`, web asset, and `/api/sync` WebSocket smoke check (pass `--dry-run` to validate and emit artifacts without external calls, `--skip-smoke` to skip the post-deploy check).
+`bun run dev` watches `app/`, `stack/`, and `host/`, rebuilds WASM, and restarts the host while keeping the Rivet engine alive so actor state persists across reloads. It also exposes the local dev dashboard at `/_stack` (and JSON endpoints under `/_stack/api/*`).
+
+`bun run deploy` validates env separation, builds production WASM, checks auth and target config, writes `gen/deploy/rivet-runner.json`, `gen/deploy/Dockerfile`, and `gen/deploy/deploy.json` (plus `gen/deploy/worker.ts` and `gen/deploy/wrangler.jsonc` for Cloudflare), deploys to Cloudflare Containers / Workers (`--target cloudflare`, auto-detected when `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` are set, via `wrangler`), optionally builds/pushes a container image (`--target docker`, `--image` / `STACK_IMAGE`), or deploys to Railway (`--target railway`) or Rivet Cloud managed pools (`--target rivet-managed`), registers the Rivet serverless runner against the live URL, and runs a live `/health`, web asset, and `/api/sync` WebSocket smoke check (pass `--dry-run` to validate and emit artifacts without external calls, `--skip-smoke` to skip the post-deploy check).
 
 ## Actors
 
@@ -89,8 +93,10 @@ Dynamic routes live under `app/routes/` using bracket segments such as `app/rout
 | scheduling | `ctx.scheduler.run_after(delay_ms, actor, key, action)` + `app/crons.blood` | SQLite `_stack_scheduled_jobs` + Rivet actor alarms (`c.schedule.after`) and file-based recurring crons | cron expression syntax |
 | http actions | `action_<name>(mut ctx: stack.ActionContext[, args])` | outbound `ctx.http.fetch` / `get` / `post` outside deterministic mutations, with `ctx.actors` and `ctx.storage` via `POST /api/action/{actor}/{key}/{action}` | |
 | storage | `ctx.storage` + `/api/storage` | local disk (`.stack-storage/` / `STACK_STORAGE_DIR`) in dev, S3/R2-compatible (`STACK_S3_BUCKET` / `S3_BUCKET`) in prod | signed direct-upload URLs |
-| deploy | `bun run deploy` (`cli/deploy.ts`) | production validation, Docker build/push, Railway and Rivet Cloud managed-pool deploys, Rivet runner registration, live `/health` + `/api/sync` smoke checks, `--dry-run` and `--json` | |
-| web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, `cx.image(url, w, h, alt)` image rendering, `cx.scrollable` / `scrollable_xy` containers with clip masks and wheel/touch scroll sync, clipboard copy/paste on web + native inputs, mobile touch tap/scroll gestures, IME composition/text input, semantic `#a11y-tree` mirror | rich text editing |
+| deploy | `bun run deploy` (`cli/deploy.ts`) | production validation, Cloudflare Containers/Workers (`wrangler`) deploy, Docker build/push, Railway and Rivet Cloud managed-pool deploys, Rivet runner registration, live `/health` + `/api/sync` smoke checks, `--dry-run` and `--json` | |
+| web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, `cx.image(url, w, h, alt)` image rendering on web and native BloodUI, `cx.scrollable` / `scrollable_xy` containers with clip masks and wheel/touch scroll sync, clipboard copy/paste on web + native inputs, mobile touch tap/scroll gestures, IME composition/text input, semantic `#a11y-tree` mirror | rich text editing |
+| dashboard | `/_stack` + `/_stack/api/*` (`host/dashboard.ts`, `web/dashboard.html`) | live actors, routes, migrations, SQLite table browser + read-only query runner per actor key, scheduled jobs + crons, active `/api/sync` subscriptions/read-sets/invalidations/mutations; disabled in `STACK_PROD=1` unless `STACK_DASHBOARD=1` with admin auth | |
+| scaffolding | `bun run init <dir>` (`cli/init.ts`) | scaffolds standalone blood-stack app directory runnable via `dev --dir` and `build --dir` | |
 | diagnostics | compiler, WASM, and HTTP host | structured JSON `Diagnostic` across `blood check --json`, WASM responses, deploy checks, and Rivet/HTTP errors | |
 
 Rules:

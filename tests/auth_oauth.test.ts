@@ -15,7 +15,7 @@ import {
   verifyPassword,
 } from '../host/auth'
 
-const ports = { engine: 6448, runner: 6449, gateway: 8796 }
+const ports = { engine: 6454, runner: 6455, gateway: 8802 }
 const authSecret = 'oauth-e2e-session-secret-0123456789'
 
 let mockOAuth: ReturnType<typeof Bun.serve>

@@ -12,14 +12,15 @@ import {
   parseSchemaSource,
 } from './db'
 import { runDeployPipeline, type DeployResult } from './deploy'
+import { scaffoldProject } from './init'
 
-export { checkActorSql, checkProjectSql, diffSchemaMigrations, generateDbBlood, generateMigrationFile, loadSchemaFile, parseSchemaSource }
+export { checkActorSql, checkProjectSql, diffSchemaMigrations, generateDbBlood, generateMigrationFile, loadSchemaFile, parseSchemaSource, scaffoldProject }
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 let root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
 
 export function setProjectRoot(dir?: string) {
-  root = dir ? resolve(frameworkRoot, dir) : frameworkRoot
+  root = dir ? resolve(process.cwd(), dir) : frameworkRoot
 }
 
 export type Diagnostic = {
@@ -762,9 +763,9 @@ async function runDev(jsonMode: boolean) {
   const hostExtra: Record<string, string> = jsonMode ? { STACK_DEV: '1', STACK_JSON: '1' } : { STACK_DEV: '1' }
   let current = await startHost(ports, hostExtra)
   if (jsonMode) {
-    console.log(JSON.stringify({ ok: true, stage: 'ready', url: current.url }))
+    console.log(JSON.stringify({ ok: true, stage: 'ready', url: current.url, dashboardUrl: `${current.url}/_stack` }))
   } else {
-    console.log(`web:    ${current.url}\nnative: bun run build && STACK_URL=${current.url} ./gen/native\nwatching app/, stack/, host/, web/ for changes...`)
+    console.log(`web:       ${current.url}\ndashboard: ${current.url}/_stack\nnative:    bun run build && STACK_URL=${current.url} ./gen/native\nwatching app/, stack/, host/, web/ for changes...`)
   }
   let rebuilding = false
   let pending: 'wasm' | 'host' | null = null
@@ -932,16 +933,58 @@ async function main(args: string[]) {
   if (dirIdx !== -1 && args[dirIdx + 1]) {
     setProjectRoot(args[dirIdx + 1])
   }
+  const nameIdx = args.indexOf('--name')
+  const explicitName = nameIdx !== -1 ? args[nameIdx + 1] : undefined
+  const forceFlag = args.includes('--force')
   const jsonMode = args.includes('--json') || process.env.STACK_JSON === '1'
   const positional: string[] = []
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--dir') {
+    if (args[i] === '--dir' || args[i] === '--name') {
       i++
       continue
     }
     if (!args[i].startsWith('-')) positional.push(args[i])
   }
   const command = positional[0]
+  if (command === 'init') {
+    const target = positional[1]
+    if (!target) {
+      const diag: Diagnostic = {
+        source: 'cli',
+        severity: 'error',
+        code: 'missing_target_dir',
+        message: 'usage: stack init <dir> [--name <package>] [--force] [--json]',
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'init', diagnostics: [diag] }))
+      else console.error(diag.message)
+      process.exit(2)
+    }
+    const result = scaffoldProject({
+      targetDir: target,
+      frameworkRoot,
+      packageName: explicitName,
+      force: forceFlag,
+    })
+    if (!result.ok) {
+      const diag: Diagnostic = {
+        source: 'cli',
+        severity: 'error',
+        code: 'init_target_not_empty',
+        message: result.error ?? 'failed to scaffold project',
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'init', diagnostics: [diag] }))
+      else console.error(`[cli:init_target_not_empty] ${diag.message}`)
+      process.exit(1)
+    }
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: true, stage: 'init', dir: result.dir, packageName: result.packageName, files: result.files }))
+    } else {
+      const displayTarget = /[\s"'$`\\]/.test(target) ? JSON.stringify(target) : target
+      console.log(`scaffolded blood-stack app "${result.packageName}" in ${result.dir}`)
+      console.log(`next:\n  bun cli/stack.ts dev --dir ${displayTarget}\n  bun cli/stack.ts build --dir ${displayTarget}`)
+    }
+    return
+  }
   generate()
   if (command === 'check') {
     const sqlDiags = checkProjectSql(root)
@@ -1068,7 +1111,7 @@ async function main(args: string[]) {
     }
     await sh(['bun', 'test', './tests/'])
   } else {
-    console.error('usage: stack <dev|build|check|test|deploy|db> [--json] [--dry-run]')
+    console.error('usage: stack <init|dev|build|check|test|deploy|db> [--dir <path>] [--json] [--dry-run]')
     process.exit(2)
   }
 }
