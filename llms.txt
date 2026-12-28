@@ -23,7 +23,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - `bun run check` (runs compile-time SQL checking + `blood check` + env separation; add `-- --json` for structured JSON diagnostics)
 - `bun run db:diff` / `bun run db:generate` (diff `app/db/schema.blood` against `app/db/migrations/*.sql` and emit the next `NNNN_<name>.sql`)
 - `bun run test`
-- `bun run deploy` (validate prod config, emit `gen/deploy/`, register Rivet Cloud runner; supports `--dry-run`, `--allow-local`, `--allow-anonymous`)
+- `bun run deploy` (validate prod config, emit `gen/deploy/`, build/push Docker image, deploy to Railway or Rivet Cloud managed pools, register Rivet runner, and run live `/health` + `/api/sync` smoke check; supports `--target <rivet|docker|railway|rivet-managed>`, `--image <repo:tag>`, `--dry-run`, `--no-push`, `--no-build-image`, `--skip-smoke`, `--allow-local`, `--allow-anonymous`, `--json`)
 
 ## HTTP API
 
