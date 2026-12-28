@@ -160,6 +160,7 @@ describe('local dev dashboard (/_stack)', () => {
       'SELECT 1; DELETE FROM counter_events',
       'PRAGMA query_only = OFF',
       'PRAGMA optimize',
+      'PRAGMA "wal_checkpoint"(table_info)',
       'SELECT credential AS tok FROM _stack_scheduled_jobs',
       'SELECT * FROM "_stack_scheduled_jobs"',
     ]) {
