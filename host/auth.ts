@@ -273,8 +273,17 @@ export function loadOAuthProviders(getEnv: (key: string) => string): Map<string,
 }
 
 export function sanitizeReturnTo(raw: string | null): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return '/'
-  return raw
+  if (!raw) return '/'
+  if (/[\x00-\x1f\x7f]/.test(raw)) return '/'
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return '/'
+  try {
+    const parsed = new URL(raw, 'http://stack.local')
+    if (parsed.origin !== 'http://stack.local') return '/'
+    if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) return '/'
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  } catch {
+    return '/'
+  }
 }
 
 export type OAuthStatePayload = {

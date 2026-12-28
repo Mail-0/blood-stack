@@ -167,6 +167,8 @@ test('OAuth state signing, PKCE S256, return_to sanitization, and provider loadi
   expect(sanitizeReturnTo('https://evil.example/phish')).toBe('/')
   expect(sanitizeReturnTo('//evil.example')).toBe('/')
   expect(sanitizeReturnTo('/\\evil')).toBe('/')
+  expect(sanitizeReturnTo('/\t/evil.example')).toBe('/')
+  expect(sanitizeReturnTo('/\n/evil.example')).toBe('/')
 
   const envMap: Record<string, string> = {
     STACK_OAUTH_GITHUB_CLIENT_ID: 'gid',
