@@ -411,12 +411,13 @@ const HTTP_ACTION_TIMEOUT_MS = Number(process.env.STACK_HTTP_TIMEOUT_MS ?? 15_00
 const STORAGE_MAX_BYTES = Number(process.env.STACK_STORAGE_MAX_BYTES ?? 10 * 1024 * 1024)
 const STORAGE_PUBLIC_URL = (process.env.STACK_STORAGE_PUBLIC_URL ?? '').replace(/\/+$/, '')
 
-type StoredBlobMeta = { id: string; contentType: string; size: number; createdAt: number }
+type StoredBlobMeta = { id: string; contentType: string; size: number; createdAt: number; owner?: string }
 
 interface StorageBackend {
   mode: 'local' | 's3'
-  put(contentType: string, bytes: Uint8Array): Promise<{ id: string; url: string; contentType: string; size: number }>
+  put(contentType: string, bytes: Uint8Array, owner?: string): Promise<{ id: string; url: string; contentType: string; size: number }>
   get(id: string): Promise<{ bytes: Uint8Array; contentType: string; size: number } | null>
+  getMeta(id: string): Promise<StoredBlobMeta | null>
   getUrl(id: string): Promise<{ url: string; contentType: string; size: number } | null>
   delete(id: string): Promise<boolean>
 }
@@ -435,13 +436,13 @@ function createLocalStorageBackend(dir: string): StorageBackend {
   const metaPath = (id: string) => join(dir, `${id}.meta.json`)
   return {
     mode: 'local',
-    async put(contentType: string, bytes: Uint8Array) {
+    async put(contentType: string, bytes: Uint8Array, owner = '') {
       if (bytes.byteLength > STORAGE_MAX_BYTES) {
         throw new Error(`blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`)
       }
       const id = randomBytes(16).toString('hex')
       const ct = contentType || 'application/octet-stream'
-      const meta: StoredBlobMeta = { id, contentType: ct, size: bytes.byteLength, createdAt: Date.now() }
+      const meta: StoredBlobMeta = { id, contentType: ct, size: bytes.byteLength, createdAt: Date.now(), owner }
       mkdirSync(dir, { recursive: true })
       writeFileSync(dataPath(id), bytes)
       writeFileSync(metaPath(id), JSON.stringify(meta))
@@ -455,6 +456,12 @@ function createLocalStorageBackend(dir: string): StorageBackend {
       const meta = JSON.parse(readFileSync(mp, 'utf8')) as StoredBlobMeta
       const bytes = new Uint8Array(readFileSync(dp))
       return { bytes, contentType: meta.contentType || 'application/octet-stream', size: bytes.byteLength }
+    },
+    async getMeta(id: string) {
+      if (!isValidBlobId(id)) return null
+      const mp = metaPath(id)
+      if (!existsSync(mp)) return null
+      return JSON.parse(readFileSync(mp, 'utf8')) as StoredBlobMeta
     },
     async getUrl(id: string) {
       if (!isValidBlobId(id)) return null
@@ -494,13 +501,13 @@ function createS3StorageBackend(): StorageBackend {
   const metaKey = (id: string) => (prefix ? `${prefix}/${id}.meta.json` : `${id}.meta.json`)
   return {
     mode: 's3',
-    async put(contentType: string, bytes: Uint8Array) {
+    async put(contentType: string, bytes: Uint8Array, owner = '') {
       if (bytes.byteLength > STORAGE_MAX_BYTES) {
         throw new Error(`blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`)
       }
       const id = randomBytes(16).toString('hex')
       const ct = contentType || 'application/octet-stream'
-      const meta: StoredBlobMeta = { id, contentType: ct, size: bytes.byteLength, createdAt: Date.now() }
+      const meta: StoredBlobMeta = { id, contentType: ct, size: bytes.byteLength, createdAt: Date.now(), owner }
       await s3.file(objectKey(id)).write(bytes, { type: ct })
       await s3.file(metaKey(id)).write(JSON.stringify(meta), { type: 'application/json' })
       return { id, url: blobPublicUrl(id), contentType: ct, size: bytes.byteLength }
@@ -517,6 +524,12 @@ function createS3StorageBackend(): StorageBackend {
         if (meta.contentType) contentType = meta.contentType
       }
       return { bytes, contentType, size: bytes.byteLength }
+    },
+    async getMeta(id: string) {
+      if (!isValidBlobId(id)) return null
+      const mf = s3.file(metaKey(id))
+      if (!(await mf.exists())) return null
+      return (await mf.json()) as StoredBlobMeta
     },
     async getUrl(id: string) {
       if (!isValidBlobId(id)) return null
@@ -1788,7 +1801,8 @@ Bun.serve<WsData, never>({
         )
       }
       try {
-        const stored = await storageBackend.put(contentType, bytes)
+        const owner = verifySession(credential)?.user_id ?? ''
+        const stored = await storageBackend.put(contentType, bytes, owner)
         return Response.json(
           { id: stored.id, url: stored.url, content_type: stored.contentType, size: stored.size },
           { status: 201 },
@@ -1842,6 +1856,16 @@ Bun.serve<WsData, never>({
         if (checkActor) {
           const check = await dispatch(checkActor, '__auth', '', credential)
           if (!check.ok) return check
+        }
+        const session = verifySession(credential)
+        if (session && !session.roles.includes('admin')) {
+          const meta = await storageBackend.getMeta(id)
+          if (!meta) {
+            return errorResponse(404, makeDiag('host', 'storage_not_found', `blob not found: ${id}`))
+          }
+          if (!meta.owner || meta.owner !== session.user_id) {
+            return errorResponse(403, makeDiag('host', 'forbidden', 'only the blob owner or an admin can delete this blob'))
+          }
         }
         const existed = await storageBackend.delete(id)
         if (!existed) {
