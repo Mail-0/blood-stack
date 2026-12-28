@@ -4,6 +4,7 @@ import { startEngine, startHost } from '../cli/stack'
 import {
   authenticateUser,
   createPkcePair,
+  exchangeOAuthCodeForUser,
   hashPassword,
   isPasswordHash,
   loadConfiguredUsers,
@@ -181,6 +182,57 @@ test('OAuth state signing, PKCE S256, return_to sanitization, and provider loadi
   }
   const providers = loadOAuthProviders((k) => envMap[k] ?? '')
   expect([...providers.keys()].sort()).toEqual(['github', 'google', 'oidc'])
+})
+
+test('OIDC token exchange uses HTTP Basic auth when provider advertises client_secret_basic only', async () => {
+  const basicAuthFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.endsWith('/.well-known/openid-configuration')) {
+      return new Response(
+        JSON.stringify({
+          authorization_endpoint: 'https://basic-idp.test/auth',
+          token_endpoint: 'https://basic-idp.test/token',
+          userinfo_endpoint: 'https://basic-idp.test/userinfo',
+          token_endpoint_auth_methods_supported: ['client_secret_basic'],
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (url === 'https://basic-idp.test/token') {
+      const headers = new Headers(init?.headers)
+      const expected = `Basic ${Buffer.from('cid%2B1:csec%2F2').toString('base64')}`
+      expect(headers.get('authorization')).toBe(expected)
+      const body = new URLSearchParams(String(init?.body ?? ''))
+      expect(body.get('client_secret')).toBeNull()
+      return new Response(JSON.stringify({ access_token: 'tok-basic' }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url === 'https://basic-idp.test/userinfo') {
+      return new Response(JSON.stringify({ sub: 'basic-42', preferred_username: 'basicuser' }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }) as typeof fetch
+
+  const basicUser = await exchangeOAuthCodeForUser(
+    {
+      name: 'oidc',
+      kind: 'oidc',
+      clientId: 'cid+1',
+      clientSecret: 'csec/2',
+      issuer: 'https://basic-idp.test',
+      scopes: 'openid profile',
+    },
+    'basic-code',
+    'http://127.0.0.1/api/auth/oauth/oidc/callback',
+    'verifier-1',
+    ['user'],
+    basicAuthFetch,
+  )
+  expect(basicUser.id).toBe('oidc:basic-42')
+  expect(basicUser.username).toBe('basicuser')
 })
 
 test('E2E: hashed argon2id, scrypt, and legacy plaintext STACK_USERS login via /api/auth/login', async () => {

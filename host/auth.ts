@@ -38,6 +38,7 @@ type OidcDiscovery = {
   authorization_endpoint: string
   token_endpoint: string
   userinfo_endpoint?: string
+  token_endpoint_auth_methods_supported?: string[]
 }
 
 const discoveryCache = new Map<string, OidcDiscovery>()
@@ -338,7 +339,7 @@ export function createPkcePair(): { verifier: string; challenge: string } {
 async function resolveProviderEndpoints(
   provider: OAuthProviderConfig,
   fetchImpl: typeof fetch,
-): Promise<{ authUrl: string; tokenUrl: string; userUrl?: string }> {
+): Promise<{ authUrl: string; tokenUrl: string; userUrl?: string; tokenAuthMethods?: string[] }> {
   if (provider.authUrl && provider.tokenUrl) {
     return { authUrl: provider.authUrl, tokenUrl: provider.tokenUrl, userUrl: provider.userUrl }
   }
@@ -363,6 +364,7 @@ async function resolveProviderEndpoints(
     authUrl: provider.authUrl ?? doc.authorization_endpoint,
     tokenUrl: provider.tokenUrl ?? doc.token_endpoint,
     userUrl: provider.userUrl ?? doc.userinfo_endpoint,
+    tokenAuthMethods: doc.token_endpoint_auth_methods_supported,
   }
 }
 
@@ -403,23 +405,39 @@ export async function exchangeOAuthCodeForUser(
   defaultRoles: string[],
   fetchImpl: typeof fetch = fetch,
 ): Promise<SessionSubject> {
-  const { tokenUrl, userUrl } = await resolveProviderEndpoints(provider, fetchImpl)
+  const { tokenUrl, userUrl, tokenAuthMethods } = await resolveProviderEndpoints(provider, fetchImpl)
+  const useBasicAuth =
+    provider.kind === 'oidc' &&
+    Array.isArray(tokenAuthMethods) &&
+    tokenAuthMethods.includes('client_secret_basic') &&
+    !tokenAuthMethods.includes('client_secret_post')
+
   const form = new URLSearchParams({
     grant_type: 'authorization_code',
     code,
     redirect_uri: redirectUri,
-    client_id: provider.clientId,
-    client_secret: provider.clientSecret,
   })
+  if (!useBasicAuth) {
+    form.set('client_id', provider.clientId)
+    form.set('client_secret', provider.clientSecret)
+  }
   if (codeVerifier) form.set('code_verifier', codeVerifier)
+
+  const tokenHeaders: Record<string, string> = {
+    accept: 'application/json',
+    'content-type': 'application/x-www-form-urlencoded',
+    'user-agent': 'blood-stack',
+  }
+  if (useBasicAuth) {
+    const basic = Buffer.from(
+      `${encodeURIComponent(provider.clientId)}:${encodeURIComponent(provider.clientSecret)}`,
+    ).toString('base64')
+    tokenHeaders.authorization = `Basic ${basic}`
+  }
 
   const tokenRes = await fetchImpl(tokenUrl, {
     method: 'POST',
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/x-www-form-urlencoded',
-      'user-agent': 'blood-stack',
-    },
+    headers: tokenHeaders,
     body: form.toString(),
   })
   if (!tokenRes.ok) {
