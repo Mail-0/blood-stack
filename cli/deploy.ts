@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
+import { signSession } from '../host/auth'
 import type { Diagnostic } from './stack'
 
 const root = resolve(import.meta.dir, '..')
@@ -728,6 +729,7 @@ async function registerRivetRunner(opts: {
 export async function runSmokeCheck(opts: {
   runnerUrl: string
   authToken?: string
+  authSecret?: string
   users?: ConfiguredUser[]
   hasSessionAuth?: boolean
   manifest?: Manifest
@@ -812,6 +814,12 @@ export async function runSmokeCheck(opts: {
         diagnostic: makeDiag('smoke_auth_failed', `smoke login failed: ${err instanceof Error ? err.message : String(err)}`),
       }
     }
+  } else if (!wsToken && opts.hasSessionAuth && opts.authSecret) {
+    const firstUser = opts.users?.[0]
+    const subject = firstUser
+      ? { id: firstUser.id ?? firstUser.username, username: firstUser.username, roles: firstUser.roles ?? ['user'] }
+      : { id: 'smoke', username: 'smoke', roles: ['dev'], provider: 'smoke' }
+    wsToken = signSession(subject, opts.authSecret, 60_000).token
   }
 
   const wsBase = baseUrl.replace(/^http:\/\//, 'ws://').replace(/^https:\/\//, 'wss://')
@@ -1294,6 +1302,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
       const smokeRes = await runSmokeCheck({
         runnerUrl: smokeUrl,
         authToken: effectiveToken,
+        authSecret: effectiveSecret,
         users: configuredUsers,
         hasSessionAuth,
         manifest,
