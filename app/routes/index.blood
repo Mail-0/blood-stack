@@ -82,6 +82,7 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
     let filter = cx.local<str>("filter", "all")
     let count = api.counter.count(mut cx, key)
     let recent = api.counter.recent(mut cx, key, actors.counter.RecentArgs { limit, filter: filter.clone() })
+    let badge = api.counter.badge(mut cx, key)
     let audit = api.audit.total(mut cx, key)
 
     let nav = bloodui.div().flex().flex_row().gap(8.0)
@@ -114,6 +115,10 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
         .child(bloodui.text(count_label))
         .child(bloodui.text(audit_label))
         .child(actions)
+
+    if badge is .Ready(url) && url != "" {
+        root = root.child(cx.image(url, 64.0, 64.0, "Counter badge"))
+    }
 
     if recent is .Ready(rows) {
         for row in rows {

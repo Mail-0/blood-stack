@@ -29,7 +29,7 @@ priv fn labels(response: stack.ClientResponse) -> str {
 
 test "the index route declares multi-actor reactive queries and renders cached data" {
     let first = render([], [], "")
-    assert first.ok && first.wanted.len() == 3 && first.mutations.is_empty() && first.navigate == ""
+    assert first.ok && first.wanted.len() == 4 && first.mutations.is_empty() && first.navigate == ""
     assert labels(first).contains("Count: ...")
 
     let recent_args = std.json.encode(actors.counter.RecentArgs { limit: 4, filter: "all" })
