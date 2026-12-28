@@ -139,12 +139,29 @@ describe('local dev dashboard (/_stack)', () => {
     expect(selectRes.columns).toEqual(['action', 'count'])
     expect(selectRes.rows[0].action).toBe('add:7')
 
+    const explainRes = await fetch(`${BASE}/_stack/api/db/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actor: 'counter', key, sql: 'EXPLAIN UPDATE counter_events SET count = 0' }),
+    })
+    expect(explainRes.status).toBe(200)
+
+    const bracketRes = await fetch(`${BASE}/_stack/api/db/query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actor: 'counter', key, sql: 'SELECT action AS [delete] FROM counter_events' }),
+    })
+    expect(bracketRes.status).toBe(200)
+
     for (const badSql of [
       "INSERT INTO counter_events (action, count, user) VALUES ('x', 1, 'a')",
       'DELETE FROM counter_events',
       'DROP TABLE counter_events',
       'SELECT 1; DELETE FROM counter_events',
       'PRAGMA query_only = OFF',
+      'PRAGMA optimize',
+      'SELECT credential AS tok FROM _stack_scheduled_jobs',
+      'SELECT * FROM "_stack_scheduled_jobs"',
     ]) {
       const badRes = await fetch(`${BASE}/_stack/api/db/query`, {
         method: 'POST',
