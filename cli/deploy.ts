@@ -226,19 +226,22 @@ function collectContainerEnv(env: Env): Record<string, string> {
   return out
 }
 
+let cachedEnvKey: string | undefined
 let cachedInstanceName: string | undefined
 
 async function instanceNameForEnv(env: Env): Promise<string> {
-  if (cachedInstanceName) return cachedInstanceName
   const containerEnv = collectContainerEnv(env)
   const sorted = Object.keys(containerEnv)
     .sort()
     .map((k) => [k, containerEnv[k]])
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(sorted)))
+  const envKey = JSON.stringify(sorted)
+  if (cachedInstanceName && cachedEnvKey === envKey) return cachedInstanceName
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(envKey))
   const hex = Array.from(new Uint8Array(digest))
     .slice(0, 6)
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('')
+  cachedEnvKey = envKey
   cachedInstanceName = \`v-\${hex}\`
   return cachedInstanceName
 }
