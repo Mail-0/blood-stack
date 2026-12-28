@@ -216,7 +216,7 @@ function removePending(id) {
   return true
 }
 
-const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRequested = false) =>
+const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRequested = false, pasteText = '') =>
   render({
     path,
     key,
@@ -226,6 +226,7 @@ const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRe
     pressed,
     viewport: [viewportWidth, viewportHeight],
     text_input: textInput,
+    paste_text: pasteText,
     scroll,
     copy_requested: copyRequested,
     auth: currentAuth,
@@ -514,8 +515,8 @@ async function writeClipboardText(text) {
   } catch {}
 }
 
-async function input(click, pressed, textInput = '', scroll = [], copyRequested = false) {
-  const res = run(currentPath, click, pressed, textInput, scroll, copyRequested)
+async function input(click, pressed, textInput = '', scroll = [], copyRequested = false, pasteText = '') {
+  const res = run(currentPath, click, pressed, textInput, scroll, copyRequested, pasteText)
   if (!res.ok) return
   if (typeof res.clipboard_copy === 'string') {
     void writeClipboardText(res.clipboard_copy)
@@ -654,7 +655,7 @@ window.addEventListener('paste', (event) => {
   const pasted = event.clipboardData?.getData('text/plain') ?? ''
   if (!pasted) return
   event.preventDefault()
-  void input([], '', pasted)
+  void input([], '', '', [], false, pasted)
 })
 
 window.addEventListener('copy', (event) => {

@@ -95,13 +95,29 @@ test "clipboard paste and copy operate on the focused text input" {
             local: initial_local,
             click: [],
             pressed: "",
-            text_input: " world",
+            paste_text: " world",
         },
         input_view,
         no_keys,
     )
     assert pasted.ok
     assert pasted.local_changed
+
+    let unfocused_paste = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            click: [],
+            pressed: "",
+            paste_text: "c",
+        },
+        input_view,
+        routes.audit.keymap,
+    )
+    assert unfocused_paste.ok
+    assert unfocused_paste.mutations.is_empty()
 
     let copied = stack.run_route(
         stack.ClientRequest {

@@ -845,6 +845,7 @@ pub struct ClientRequest {
     pub pressed: str
     pub viewport: Vec<f32> = []
     pub text_input: str = ""
+    pub paste_text: str = ""
     pub scroll: Vec<f32> = []
     pub copy_requested: bool = false
     pub auth: Option<Auth> = .None
@@ -972,6 +973,9 @@ priv fn paint(
         }
         if req.copy_requested {
             let _ = apply_clipboard_copy(mut cx.app)
+        }
+        if req.paste_text != "" {
+            let _ = apply_clipboard_paste(mut cx.app, req.paste_text)
         }
         let text_handled = if req.pressed != "" || req.text_input != "" {
             apply_text_input(mut cx.app, req.pressed, req.text_input)
