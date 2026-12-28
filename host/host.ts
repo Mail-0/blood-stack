@@ -378,6 +378,12 @@ const allowedOrigins = (process.env.STACK_ALLOWED_ORIGINS ?? '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean)
+if (process.env.STACK_RUNNER_URL) {
+  try {
+    const runnerOrigin = new URL(process.env.STACK_RUNNER_URL).origin
+    if (!allowedOrigins.includes(runnerOrigin)) allowedOrigins.push(runnerOrigin)
+  } catch {}
+}
 
 if (isProd && token === 'admin' && process.env.STACK_DEV !== '1') {
   throw new Error('refusing to start in production mode with default dev Rivet token')
