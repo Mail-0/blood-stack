@@ -982,7 +982,7 @@ async function main(args: string[]) {
       console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
     }
   } else if (command === 'db') {
-    const sub = args.filter((a) => !a.startsWith('-'))[1]
+    const sub = positional[1]
     const loaded = loadSchemaFile(root)
     if (!loaded.schema) {
       const diag: Diagnostic = {
@@ -1015,7 +1015,7 @@ async function main(args: string[]) {
         }
       }
     } else if (sub === 'generate') {
-      const slug = args.filter((a) => !a.startsWith('-'))[2] ?? 'schema_update'
+      const slug = positional[2] ?? 'schema_update'
       const result = generateMigrationFile(loaded.schema, migrationsDir, slug)
       const hasErrors = result.diagnostics.some((d) => d.severity === 'error')
       if (result.created) generate()
