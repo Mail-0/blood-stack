@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import type { Diagnostic } from './stack'
@@ -898,8 +898,9 @@ async function deployToCloudflare(opts: {
     if (v !== '') secretPayload[k] = v
   }
 
-  const secretsFilePath = join(tmpdir(), `blood-stack-cf-secrets-${process.pid}-${Date.now()}.json`)
-  writeFileSync(secretsFilePath, JSON.stringify(secretPayload), { mode: 0o600 })
+  const secretsDir = mkdtempSync(join(tmpdir(), 'blood-stack-cf-'))
+  const secretsFilePath = join(secretsDir, 'secrets.json')
+  writeFileSync(secretsFilePath, JSON.stringify(secretPayload), { mode: 0o600, flag: 'wx' })
 
   const wranglerBin = process.env.STACK_WRANGLER_BIN
     ? [process.env.STACK_WRANGLER_BIN]
@@ -943,7 +944,7 @@ async function deployToCloudflare(opts: {
     return { ok: true, runnerUrl: effectiveRunnerUrl }
   } finally {
     try {
-      rmSync(secretsFilePath, { force: true })
+      rmSync(secretsDir, { recursive: true, force: true })
     } catch {}
   }
 }
