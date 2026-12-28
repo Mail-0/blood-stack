@@ -46,8 +46,10 @@ resizeCanvas()
 
 const params = new URLSearchParams(location.search)
 const key = params.get('key') ?? 'main'
-const token = params.get('token') ?? ''
-const headers = token ? { authorization: `Bearer ${token}` } : {}
+let token = params.get('token') ?? ''
+function authHeaders() {
+  return token ? { authorization: `Bearer ${token}` } : {}
+}
 
 let render = await loadWasm(await (await fetch('/client.wasm')).arrayBuffer(), 'stack_client')
 let currentPath = location.pathname
@@ -69,7 +71,7 @@ function setLocalEntry(k, value) {
 
 async function fetchAuthMe() {
   try {
-    const res = await fetch('/api/auth/me', { credentials: 'same-origin', headers })
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin', headers: authHeaders() })
     if (!res.ok) {
       currentAuth = null
       return
@@ -132,14 +134,23 @@ async function handleAuthAction(action) {
   }
   if (action === 'Logout' || (action && typeof action === 'object' && 'Logout' in action)) {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: authHeaders() })
     } catch {}
+    token = ''
+    if (params.has('token')) {
+      params.delete('token')
+      const qs = params.toString()
+      history.replaceState(null, '', qs ? `${currentPath}?${qs}` : currentPath)
+    }
     currentAuth = null
     setLocalEntry('auth_error', '')
     setLocalEntry('__focus', '')
     serverCache.clear()
     pendingOptimistic.length = 0
-    connectSync()
+    disconnectSync()
+    await fetchAuthMe()
+    if (currentAuth) connectSync()
+    else status.textContent = 'signed out'
     show()
   }
 }
@@ -310,7 +321,7 @@ async function postMutation(call, pending) {
     const response = await fetch(url, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { ...headers, 'content-type': 'application/json' },
+      headers: { ...authHeaders(), 'content-type': 'application/json' },
       body: `{"action":${call.action}}`,
     })
     if (!response.ok) {
@@ -335,6 +346,17 @@ async function postMutation(call, pending) {
   }
 }
 
+function disconnectSync() {
+  syncGen++
+  if (socket) {
+    const prev = socket
+    socket = null
+    prev.onclose = null
+    prev.close()
+  }
+  activeSubs.clear()
+}
+
 function connectSync(gen = ++syncGen) {
   if (socket) {
     const prev = socket
@@ -343,6 +365,7 @@ function connectSync(gen = ++syncGen) {
     prev.close()
   }
   activeSubs.clear()
+  if (!currentAuth && !token) return
   const wsProto = location.protocol === 'https:' ? 'wss' : 'ws'
   const wsQuery = token ? `?token=${encodeURIComponent(token)}` : ''
   const ws = new WebSocket(`${wsProto}://${location.host}/api/sync${wsQuery}`)
@@ -492,4 +515,5 @@ window.addEventListener('popstate', () => navigateTo(location.pathname))
 
 await fetchAuthMe()
 show()
-connectSync()
+if (currentAuth || token) connectSync()
+else status.textContent = 'signed out'
