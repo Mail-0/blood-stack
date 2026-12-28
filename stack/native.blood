@@ -183,10 +183,18 @@ pub fn open_sync(cfg: NativeConfig) -> Option<SyncSession> needs { http.Client, 
     .Some(SyncSession { live, cache: [], pending: [], local: [], active: [], token: cfg.token.clone(), auth })
 }
 
+priv fn abort_opt_ws(move conn: Option<http.WsConn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move conn {
+        .Some(ws) => ws.abort()
+        .None => ()
+    }
+}
+
 priv fn reconnect_sync(mut session: SyncSession, base: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     if session.auth is .None && session.token == "" {
-        if session.live is .Some(prev) { prev.abort() }
+        let old = move session.live
         session.live = .None
+        abort_opt_ws(move old)
         session.active.clear()
         return false
     }
@@ -195,15 +203,16 @@ priv fn reconnect_sync(mut session: SyncSession, base: str) -> bool needs { std.
         http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
     }
     let .Some(live) = move reopened else { return false }
-    if session.live is .Some(prev) { prev.abort() }
+    let old = move session.live
     session.live = .Some(move live)
+    abort_opt_ws(move old)
     session.active.clear()
     true
 }
 
 pub fn close_sync(move session: SyncSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let SyncSession { live, .. } = move session
-    if live is .Some(conn) { conn.abort() }
+    abort_opt_ws(move live)
 }
 
 priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -219,11 +228,19 @@ priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> b
     }
     if add.is_empty() && remove.is_empty() { return true }
     let payload = std.json.encode(SyncModify { op: "modify", add, remove })
-    let sent: Option<()> = match session.live {
-        .Some(mut conn) => try {
-            conn.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+    let live = move session.live
+    let sent: Option<()> = match move live {
+        .Some(conn) => {
+            let res: Option<()> = try {
+                conn.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+            }
+            session.live = .Some(move conn)
+            res
         }
-        .None => .None
+        .None => {
+            session.live = .None
+            .None
+        }
     }
     if sent is .None { return false }
     session.active = wanted.clone()
@@ -276,9 +293,17 @@ priv enum PollOutcome {
 }
 
 priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let update: Result<Option<http.WsEvent>, http.WsConnError> = match session.live {
-        .Some(mut conn) => try { conn.next_event(std.sys.Clock.now() + 1_000_000)? }
-        .None => return .Closed
+    let live = move session.live
+    let update: Result<Option<http.WsEvent>, http.WsConnError> = match move live {
+        .Some(conn) => {
+            let res: Result<Option<http.WsEvent>, http.WsConnError> = try { conn.next_event(std.sys.Clock.now() + 1_000_000)? }
+            session.live = .Some(move conn)
+            res
+        }
+        .None => {
+            session.live = .None
+            return .Closed
+        }
     }
     match update {
         .Ok(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }

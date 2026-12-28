@@ -106,7 +106,7 @@ priv fn submit_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
 
 priv fn page_offset(mut app: bloodui.App) -> u64 {
     let page = stack.get_local<i64>(mut app, "notes_page", 0)
-    if page <= 0 { 0 } else { (page as u64) * 6 }
+    if page <= 0 { 0 } else { page.to_u64() * 6 }
 }
 
 priv fn prev_page(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
@@ -359,9 +359,9 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
                 root = root.child(bloodui.text("No notes yet. Add one above.").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x9ca3af)))
             } else {
                 let raw_page = cx.local<i64>("notes_page", 0)
-                let total_pages: i64 = (((rows.len() - 1) / 6) + 1) as i64
+                let total_pages: i64 = (((rows.len() - 1) / 6) + 1).to_i64()
                 let page: i64 = if raw_page < 0 { 0 } else if raw_page >= total_pages { total_pages - 1 } else { raw_page }
-                let start: u64 = (page as u64) * 6
+                let start: u64 = page.to_u64() * 6
                 let rem: u64 = rows.len() - start
                 let shown: u64 = if rem > 6 { 6 } else { rem }
                 for i in 0..shown {
