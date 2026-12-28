@@ -64,7 +64,6 @@ function requestImage(url) {
   let entry = imageCache.get(url)
   if (entry) return entry
   const img = new Image()
-  img.crossOrigin = 'anonymous'
   entry = { status: 'loading', img }
   imageCache.set(url, entry)
   img.onload = () => {
