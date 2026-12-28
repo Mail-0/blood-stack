@@ -95,7 +95,6 @@ const secretStore = loadSecretStore()
 const resolvedEnv = Object.fromEntries(
   manifest.envKeys.map((key) => [key, process.env[key] ?? secretStore[key] ?? '']),
 )
-const env = JSON.stringify(resolvedEnv)
 
 const isProd = process.env.STACK_PROD === '1' || process.env.NODE_ENV === 'production'
 const getHostEnv = (key: string) => process.env[key] ?? secretStore[key] ?? ''
@@ -108,6 +107,10 @@ const oauthDefaultRoles = (getHostEnv('STACK_OAUTH_DEFAULT_ROLES') || 'user')
 const sessionSecret =
   resolvedEnv.STACK_AUTH_SECRET ||
   ((configuredUsers.length > 0 || oauthProviders.size > 0) && !isProd ? randomBytes(32).toString('hex') : '')
+if (!resolvedEnv.STACK_AUTH_SECRET && sessionSecret) {
+  resolvedEnv.STACK_AUTH_SECRET = sessionSecret
+}
+const env = JSON.stringify(resolvedEnv)
 const SESSION_TTL_MS = Number(process.env.STACK_SESSION_TTL_MS ?? 24 * 60 * 60 * 1000)
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000
 const revokedSessions = new Map<string, number>()
