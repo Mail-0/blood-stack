@@ -1307,11 +1307,6 @@ const stackActor = (name: string) =>
             throw new UserError(validated.error, { code: 'invalid_request' })
           }
           const startedAt = Date.now()
-          let queryOnlySet = false
-          try {
-            await c.db.execute('PRAGMA query_only = ON')
-            queryOnlySet = true
-          } catch {}
           try {
             const rawRows = (await c.db.execute(validated.sql, ...(Array.isArray(params) ? params : []))) as Record<
               string,
@@ -1328,10 +1323,6 @@ const stackActor = (name: string) =>
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             throw new UserError(msg, { code: 'db_query_failed' })
-          } finally {
-            if (queryOnlySet) {
-              await c.db.execute('PRAGMA query_only = OFF').catch(() => {})
-            }
           }
         },
       }),

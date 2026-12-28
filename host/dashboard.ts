@@ -48,6 +48,19 @@ const MUTATING_KEYWORDS = new Set([
 
 const ALLOWED_FIRST_KEYWORDS = new Set(['SELECT', 'WITH', 'EXPLAIN', 'PRAGMA'])
 
+const READ_ONLY_PRAGMAS = new Set([
+  'TABLE_INFO',
+  'TABLE_XINFO',
+  'INDEX_LIST',
+  'INDEX_INFO',
+  'INDEX_XINFO',
+  'FOREIGN_KEY_LIST',
+  'DATABASE_LIST',
+  'COMPILE_OPTIONS',
+  'INTEGRITY_CHECK',
+  'QUICK_CHECK',
+])
+
 function stripSqlStringsAndComments(sql: string): string {
   let out = ''
   let inSingle = false
@@ -204,8 +217,14 @@ export function validateReadOnlySql(
   if (!ALLOWED_FIRST_KEYWORDS.has(first)) {
     return { ok: false, error: `read-only query must start with SELECT, WITH, EXPLAIN, or PRAGMA (got ${first})` }
   }
-  if (first === 'PRAGMA' && cleaned.includes('=')) {
-    return { ok: false, error: 'PRAGMA assignments are not allowed in read-only queries' }
+  if (first === 'PRAGMA') {
+    if (cleaned.includes('=')) {
+      return { ok: false, error: 'PRAGMA assignments are not allowed in read-only queries' }
+    }
+    const pragmaName = words[1] === 'MAIN' || words[1] === 'TEMP' ? words[2] : words[1]
+    if (!pragmaName || !READ_ONLY_PRAGMAS.has(pragmaName)) {
+      return { ok: false, error: `PRAGMA ${pragmaName ?? ''} is not allowed in read-only queries` }
+    }
   }
   for (let i = 0; i < words.length; i++) {
     const word = words[i]
