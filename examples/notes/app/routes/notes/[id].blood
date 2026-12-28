@@ -207,12 +207,13 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
         .Ready(.Some(row)) => {
             let pin_tag = if row.pinned == 1 { "Pinned" } else { "Unpinned" }
             let pin_btn_label = if row.pinned == 1 { "Unpin" } else { "Pin" }
-            let editor_w: f32 = if cx.viewport_width > 560.0 {
+            let max_narrow: f32 = cx.viewport_width * 0.85
+            let editor_w: f32 = if max_narrow > 520.0 {
                 520.0
-            } else if cx.viewport_width > 64.0 {
-                cx.viewport_width - 32.0
+            } else if max_narrow > 160.0 {
+                max_narrow
             } else {
-                240.0
+                160.0
             }
             root = root
                 .child(bloodui.text("Title: ${row.title}").font_size(bloodui.px(16.0)).text_color(bloodui.rgb(0xf8fafc)))
