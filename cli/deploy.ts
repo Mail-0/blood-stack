@@ -573,6 +573,10 @@ async function deployToRivetManaged(opts: {
         ),
       }
     }
+    if (endpointNamespace !== engineNamespace) {
+      parsed.username = engineNamespace
+      endpoint = parsed.toString().replace(/\/$/, '')
+    }
     origin = parsed.origin
     runnerToken = decodeURIComponent(parsed.password)
   } else {
