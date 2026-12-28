@@ -122,6 +122,65 @@ function stripSqlStringsAndComments(sql: string): string {
   return out
 }
 
+function stripSqlCommentsAndSingleQuotes(sql: string): string {
+  let out = ''
+  let inSingle = false
+  let inLineComment = false
+  let inBlockComment = false
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    const next = sql[i + 1]
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false
+        out += ' '
+      }
+      continue
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false
+        out += ' '
+        i++
+      }
+      continue
+    }
+
+    if (inSingle) {
+      if (ch === "'") {
+        if (next === "'") i++
+        else inSingle = false
+      }
+      continue
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true
+      i++
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      i++
+      continue
+    }
+
+    if (ch === "'") {
+      inSingle = true
+      out += ' '
+      continue
+    }
+
+    out += ch
+  }
+
+  return out
+}
+
 export function validateReadOnlySql(
   sql: string,
   splitStatements: (input: string) => string[],
@@ -133,6 +192,9 @@ export function validateReadOnlySql(
     return { ok: false, error: 'only a single read-only SQL statement is allowed' }
   }
   const stmt = statements[0]
+  if (/\b_stack_scheduled_jobs\b/i.test(stripSqlCommentsAndSingleQuotes(stmt))) {
+    return { ok: false, error: 'direct SQL queries against _stack_scheduled_jobs are not allowed; use the Jobs tab or Table Browser' }
+  }
   const cleaned = stripSqlStringsAndComments(stmt)
   const words = cleaned.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)?.map((w) => w.toUpperCase()) ?? []
   if (words.length === 0) {
