@@ -778,10 +778,20 @@ function isActorKeyReservedInAnotherDatacenter(err: unknown): boolean {
   return /already reserved in the datacenter/i.test(msg)
 }
 
+function isActorNotFound(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return /not found|actor_not_found|does not exist/i.test(msg)
+}
+
 async function withActorHandle<T>(name: string, key: string, fn: (handle: any) => Promise<T>): Promise<T> {
   const actorId = `${name}:${key}`
   if (remoteActorKeys.has(actorId)) {
-    return await fn(client[name].get([key]))
+    try {
+      return await fn(client[name].get([key]))
+    } catch (err) {
+      if (!isActorNotFound(err)) throw err
+      remoteActorKeys.delete(actorId)
+    }
   }
   try {
     return await fn(client[name].getOrCreate([key]))
