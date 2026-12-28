@@ -30,9 +30,9 @@ pub fn init() -> State {
 
 pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
     match action {
-        .Record { note_id, actor_user, summary } => {
+        .Record { note_id, actor_user: _, summary } => {
             if summary.trim() == "" { return .Ok(false) }
-            let who = if actor_user == "" { ctx.auth.user.clone() } else { actor_user.clone() }
+            let who = ctx.auth.user.clone()
             ctx.db.exec(
                 "INSERT INTO activity_entries (note_id, actor_user, summary) VALUES (?, ?, ?)",
                 [note_id.clone(), who, summary.clone()],
