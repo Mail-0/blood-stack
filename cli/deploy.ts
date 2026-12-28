@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
+import { signSession } from '../host/auth'
 import type { Diagnostic } from './stack'
 
 const root = resolve(import.meta.dir, '..')
@@ -49,7 +50,8 @@ type Manifest = {
 type ConfiguredUser = {
   id?: string
   username: string
-  password: string
+  password?: string
+  password_hash?: string
   roles?: string[]
 }
 
@@ -111,18 +113,29 @@ function parseUsers(raw: string): ConfiguredUser[] {
   try {
     const parsed = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (u): u is ConfiguredUser =>
-        Boolean(u) &&
-        typeof u === 'object' &&
-        typeof (u as ConfiguredUser).username === 'string' &&
-        Boolean((u as ConfiguredUser).username) &&
-        typeof (u as ConfiguredUser).password === 'string' &&
-        Boolean((u as ConfiguredUser).password),
-    )
+    return parsed.filter((u): u is ConfiguredUser => {
+      if (!u || typeof u !== 'object') return false
+      const rec = u as ConfiguredUser
+      const hasSecret =
+        (typeof rec.password_hash === 'string' && Boolean(rec.password_hash)) ||
+        (typeof rec.password === 'string' && Boolean(rec.password))
+      return typeof rec.username === 'string' && Boolean(rec.username) && hasSecret
+    })
   } catch {
     return []
   }
+}
+
+function hasConfiguredOAuth(getEnv: (key: string) => string): boolean {
+  return (
+    Boolean(getEnv('STACK_OAUTH_GITHUB_CLIENT_ID') && getEnv('STACK_OAUTH_GITHUB_CLIENT_SECRET')) ||
+    Boolean(getEnv('STACK_OAUTH_GOOGLE_CLIENT_ID') && getEnv('STACK_OAUTH_GOOGLE_CLIENT_SECRET')) ||
+    Boolean(
+      getEnv('STACK_OAUTH_OIDC_ISSUER') &&
+        getEnv('STACK_OAUTH_OIDC_CLIENT_ID') &&
+        getEnv('STACK_OAUTH_OIDC_CLIENT_SECRET'),
+    )
+  )
 }
 
 export function resolveDeployTarget(args: string[]): { target: DeployTarget | null; error?: Diagnostic } {
@@ -1139,6 +1152,7 @@ async function registerRivetRunner(opts: {
 export async function runSmokeCheck(opts: {
   runnerUrl: string
   authToken?: string
+  authSecret?: string
   users?: ConfiguredUser[]
   hasSessionAuth?: boolean
   manifest?: Manifest
@@ -1195,8 +1209,15 @@ export async function runSmokeCheck(opts: {
 
   let wsToken = opts.authToken ?? ''
   let wsCookie = ''
-  if (!wsToken && opts.hasSessionAuth && opts.users && opts.users.length > 0) {
-    const firstUser = opts.users[0]
+  const plaintextUser = opts.users?.find(
+    (u) =>
+      u.password &&
+      !u.password.startsWith('$argon2') &&
+      !u.password.startsWith('$2') &&
+      !u.password.startsWith('scrypt$'),
+  )
+  if (!wsToken && opts.hasSessionAuth && plaintextUser) {
+    const firstUser = plaintextUser
     try {
       const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
@@ -1219,6 +1240,12 @@ export async function runSmokeCheck(opts: {
         diagnostic: makeDiag('smoke_auth_failed', `smoke login failed: ${err instanceof Error ? err.message : String(err)}`),
       }
     }
+  } else if (!wsToken && opts.hasSessionAuth && opts.authSecret) {
+    const firstUser = opts.users?.[0]
+    const subject = firstUser
+      ? { id: firstUser.id ?? firstUser.username, username: firstUser.username, roles: firstUser.roles ?? ['user'] }
+      : { id: 'smoke', username: 'smoke', roles: ['dev'], provider: 'smoke' }
+    wsToken = signSession(subject, opts.authSecret, 60_000).token
   }
 
   const wsBase = baseUrl.replace(/^http:\/\//, 'ws://').replace(/^https:\/\//, 'wss://')
@@ -1481,12 +1508,13 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   const effectiveUsersRaw = effectiveEnv('STACK_USERS')
   const configuredUsers = parseUsers(effectiveUsersRaw)
   const hasSessionAuth = Boolean(effectiveSecret) && configuredUsers.length > 0
-  const hasAuth = Boolean(effectiveToken) || hasSessionAuth
+  const hasOAuthAuth = Boolean(effectiveSecret) && hasConfiguredOAuth(effectiveEnv)
+  const hasAuth = Boolean(effectiveToken) || hasSessionAuth || hasOAuthAuth
   if (!hasAuth && !allowAnonymous) {
     diagnostics.push(
       makeDiag(
         'missing_auth_config',
-        'configure STACK_AUTH_TOKEN or both STACK_AUTH_SECRET and non-empty STACK_USERS (via env or secret store) before deploying, or pass --allow-anonymous',
+        'configure STACK_AUTH_TOKEN, STACK_AUTH_SECRET with STACK_USERS, or STACK_AUTH_SECRET with an OAuth/OIDC provider before deploying, or pass --allow-anonymous',
       ),
     )
   }
@@ -1606,6 +1634,34 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   if (effectiveToken) runtimeEnv.STACK_AUTH_TOKEN = effectiveToken
   if (effectiveSecret) runtimeEnv.STACK_AUTH_SECRET = effectiveSecret
   if (effectiveUsersRaw) runtimeEnv.STACK_USERS = effectiveUsersRaw
+  const oauthEnvKeys = [
+    'STACK_OAUTH_GITHUB_CLIENT_ID',
+    'STACK_OAUTH_GITHUB_CLIENT_SECRET',
+    'STACK_OAUTH_GITHUB_AUTH_URL',
+    'STACK_OAUTH_GITHUB_TOKEN_URL',
+    'STACK_OAUTH_GITHUB_USER_URL',
+    'STACK_OAUTH_GITHUB_SCOPES',
+    'STACK_OAUTH_GOOGLE_CLIENT_ID',
+    'STACK_OAUTH_GOOGLE_CLIENT_SECRET',
+    'STACK_OAUTH_GOOGLE_AUTH_URL',
+    'STACK_OAUTH_GOOGLE_TOKEN_URL',
+    'STACK_OAUTH_GOOGLE_USER_URL',
+    'STACK_OAUTH_GOOGLE_SCOPES',
+    'STACK_OAUTH_OIDC_ISSUER',
+    'STACK_OAUTH_OIDC_CLIENT_ID',
+    'STACK_OAUTH_OIDC_CLIENT_SECRET',
+    'STACK_OAUTH_OIDC_NAME',
+    'STACK_OAUTH_OIDC_AUTH_URL',
+    'STACK_OAUTH_OIDC_TOKEN_URL',
+    'STACK_OAUTH_OIDC_USER_URL',
+    'STACK_OAUTH_OIDC_SCOPES',
+    'STACK_OAUTH_REDIRECT_BASE',
+    'STACK_OAUTH_DEFAULT_ROLES',
+  ]
+  for (const key of oauthEnvKeys) {
+    const val = effectiveEnv(key)
+    if (val) runtimeEnv[key] = val
+  }
 
   let smoke: SmokeResult | undefined
 
@@ -1786,6 +1842,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
       const smokeRes = await runSmokeCheck({
         runnerUrl: smokeUrl,
         authToken: effectiveToken,
+        authSecret: effectiveSecret,
         users: configuredUsers,
         hasSessionAuth,
         manifest,

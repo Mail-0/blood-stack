@@ -1,0 +1,163 @@
+namespace tests.ui_parity
+
+priv fn scroll_view(mut cx: stack.ViewContext) -> bloodui.Div {
+    let rows = bloodui.div()
+        .flex()
+        .flex_col()
+        .child(bloodui.div().size(.Px(200.0), .Px(40.0)).child(bloodui.text("row-0")))
+        .child(bloodui.div().size(.Px(200.0), .Px(40.0)).child(bloodui.text("row-1")))
+        .child(bloodui.div().size(.Px(200.0), .Px(40.0)).child(bloodui.text("row-2")))
+        .child(bloodui.div().size(.Px(200.0), .Px(40.0)).child(bloodui.text("row-3")))
+    bloodui.div()
+        .size(.Px(320.0), .Px(240.0))
+        .child(cx.scrollable("list", 200.0, 80.0, 160.0, move rows))
+}
+
+priv fn no_keys(_: str, _: str) -> Option<stack.MutationCall> { .None }
+
+priv fn find_label_y(draw: stack.Draw, needle: str) -> Option<f32> {
+    for label in draw.texts {
+        if label.text.contains(needle) {
+            return .Some(label.y)
+        }
+    }
+    .None
+}
+
+test "scrollable container emits clip mask, updates offset on scroll, and clamps to content bounds" {
+    let first = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            click: [],
+            pressed: "",
+            scroll: [50.0, 40.0, 0.0, 50.0],
+        },
+        scroll_view,
+        no_keys,
+    )
+    assert first.ok
+    assert first.local_changed
+    let y0 = find_label_y(first.draw, "row-0") ?? -999.0
+    assert first.draw.texts.any { t => t.clip.len() == 4 && t.clip[2] == 200.0 && t.clip[3] == 80.0 }
+
+    let second = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: first.local.clone(),
+            click: [],
+            pressed: "",
+            scroll: [50.0, 40.0, 0.0, 500.0],
+        },
+        scroll_view,
+        no_keys,
+    )
+    assert second.ok
+    let y1 = find_label_y(second.draw, "row-1") ?? -999.0
+    assert y1 < y0 + 40.0
+
+    let third = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: second.local.clone(),
+            click: [],
+            pressed: "",
+        },
+        scroll_view,
+        no_keys,
+    )
+    assert third.ok
+    let y2 = find_label_y(third.draw, "row-2") ?? -999.0
+    assert y2 == y0
+}
+
+priv fn input_view(mut cx: stack.ViewContext) -> bloodui.Div {
+    let val = cx.local<str>("note", "")
+    bloodui.div().size(.Px(320.0), .Px(240.0)).child(bloodui.text("note:$val"))
+}
+
+test "clipboard paste and copy operate on the focused text input" {
+    let initial_local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "__focus", value: std.json.encode("note") },
+        stack.LocalEntry { key: "note", value: std.json.encode("hello") },
+    ]
+    let pasted = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: initial_local,
+            click: [],
+            pressed: "",
+            paste_text: " world",
+        },
+        input_view,
+        no_keys,
+    )
+    assert pasted.ok
+    assert pasted.local_changed
+
+    let unfocused_paste = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            click: [],
+            pressed: "",
+            paste_text: "c",
+        },
+        input_view,
+        routes.audit.keymap,
+    )
+    assert unfocused_paste.ok
+    assert unfocused_paste.mutations.is_empty()
+
+    let copied = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: pasted.local.clone(),
+            click: [],
+            pressed: "",
+            copy_requested: true,
+        },
+        input_view,
+        no_keys,
+    )
+    assert copied.ok
+    assert copied.clipboard_copy is .Some(text) && text == "hello world"
+
+    let pw_local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "__focus", value: std.json.encode("login_password") },
+        stack.LocalEntry { key: "login_password", value: std.json.encode("top-secret") },
+    ]
+    let pw_copied = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: pw_local,
+            click: [],
+            pressed: "",
+            copy_requested: true,
+        },
+        input_view,
+        no_keys,
+    )
+    assert pw_copied.ok
+    assert pw_copied.clipboard_copy is .None
+}
+
+test "AuthAction.OAuth serializes and deserializes cleanly" {
+    let encoded = std.json.encode(stack.AuthAction.OAuth { provider: "github" })
+    let decoded: Option<stack.AuthAction> = try { std.json.decode<stack.AuthAction>(encoded)? }
+    assert decoded is .Some(.OAuth { provider }) && provider == "github"
+}

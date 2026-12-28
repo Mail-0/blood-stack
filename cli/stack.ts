@@ -233,8 +233,11 @@ export function generate() {
           tables: Object.fromEntries(
             loadedSchema.schema.tables.map((t) => [t.name, t.columns.map((c) => c.name)]),
           ),
+          ftsTables: Object.fromEntries(
+            loadedSchema.schema.ftsTables.map((f) => [f.name, { columns: f.columns, contentTable: f.contentTable }]),
+          ),
         }
-      : { tables: {} }
+      : { tables: {}, ftsTables: {} }
   const actionsManifest = Object.fromEntries(actors.map((a) => [a, actorActions[a].map((q) => q.name)]))
   const hasCrons = existsSync(join(root, 'app/crons.blood'))
   mkdirSync(join(root, 'gen'), { recursive: true })

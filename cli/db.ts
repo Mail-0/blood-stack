@@ -38,8 +38,17 @@ export type TableDef = {
   indexes: IndexDef[]
 }
 
+export type FtsTableDef = {
+  name: string
+  columns: string[]
+  contentTable: string
+  contentRowid: string
+  tokenize: string
+}
+
 export type SchemaDef = {
   tables: TableDef[]
+  ftsTables: FtsTableDef[]
 }
 
 export type ExtractedSqlCall = {
@@ -280,7 +289,7 @@ export function parseSchemaSource(
       line: 1,
       column: 1,
     })
-    return { schema: { tables: [] }, diagnostics }
+    return { schema: { tables: [], ftsTables: [] }, diagnostics }
   }
   if (closeBrace === -1) {
     diagnostics.push({
@@ -291,7 +300,7 @@ export function parseSchemaSource(
       file,
       ...lineColAt(src, openBrace),
     })
-    return { schema: { tables: [] }, diagnostics }
+    return { schema: { tables: [], ftsTables: [] }, diagnostics }
   }
 
   const schemaFields = parseStructFields(src.slice(openBrace + 1, closeBrace))
@@ -304,7 +313,7 @@ export function parseSchemaSource(
       message: `tables must be a literal [...] list`,
       file,
     })
-    return { schema: { tables: [] }, diagnostics }
+    return { schema: { tables: [], ftsTables: [] }, diagnostics }
   }
 
   for (const item of tableItems) {
@@ -510,7 +519,150 @@ export function parseSchemaSource(
     tables.push({ name: tableName, columns, indexes })
   }
 
-  return { schema: { tables }, diagnostics }
+  const ftsTables: FtsTableDef[] = []
+  const tableColsByName = new Map<string, Set<string>>(
+    tables.map((t) => [t.name, new Set(t.columns.map((c) => c.name))]),
+  )
+  const rawFtsItems = parseListItems(schemaFields.fts_tables)
+  if (rawFtsItems === null) {
+    diagnostics.push({
+      source: 'db',
+      severity: 'error',
+      code: 'schema_non_literal_list',
+      message: `fts_tables must be a literal [...] list`,
+      file,
+    })
+  } else {
+    for (const ftsItem of rawFtsItems) {
+      const ftsBody = extractStructBody(ftsItem, ['stack.FtsTable', 'FtsTable'])
+      if (ftsBody === null) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_invalid_fts_table',
+          message: `expected stack.FtsTable { ... } entry, got: ${ftsItem.slice(0, 60)}`,
+          file,
+        })
+        continue
+      }
+      const ff = parseStructFields(ftsBody)
+      const ftsName = ff.name ? parseStringLiteral(ff.name) : null
+      if (!ftsName || !IDENT_RE.test(ftsName)) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_invalid_fts_name',
+          message: `invalid FTS5 table name: ${ff.name ?? '(missing)'}`,
+          file,
+        })
+        continue
+      }
+      if (seenTables.has(ftsName)) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_duplicate_table',
+          message: `duplicate table/FTS declaration: ${ftsName}`,
+          file,
+        })
+        continue
+      }
+      seenTables.add(ftsName)
+
+      const contentTable = ff.content_table ? (parseStringLiteral(ff.content_table) ?? '') : ''
+      const contentRowid = ff.content_rowid ? (parseStringLiteral(ff.content_rowid) ?? 'id') : 'id'
+      const tokenize = ff.tokenize ? (parseStringLiteral(ff.tokenize) ?? '') : ''
+
+      if (contentTable && !tableColsByName.has(contentTable)) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_unknown_fts_content_table',
+          message: `FTS5 table ${ftsName} references unknown content_table ${contentTable}`,
+          file,
+        })
+        continue
+      }
+      if (contentTable && contentRowid !== 'rowid' && !tableColsByName.get(contentTable)!.has(contentRowid)) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_unknown_fts_rowid',
+          message: `FTS5 table ${ftsName} references unknown content_rowid ${contentRowid} on ${contentTable}`,
+          file,
+        })
+        continue
+      }
+
+      const rawFtsCols = parseListItems(ff.columns)
+      if (rawFtsCols === null) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_non_literal_list',
+          message: `columns on FTS5 table ${ftsName} must be a literal [...] list`,
+          file,
+        })
+        continue
+      }
+      const ftsCols: string[] = []
+      const seenFtsCols = new Set<string>()
+      for (const rawCol of rawFtsCols) {
+        const parsedCol = parseStringLiteral(rawCol)
+        if (!parsedCol || !IDENT_RE.test(parsedCol)) {
+          diagnostics.push({
+            source: 'db',
+            severity: 'error',
+            code: 'schema_invalid_fts_column',
+            message: `invalid column in FTS5 table ${ftsName}: ${parsedCol ?? rawCol}`,
+            file,
+          })
+          continue
+        }
+        if (seenFtsCols.has(parsedCol)) {
+          diagnostics.push({
+            source: 'db',
+            severity: 'error',
+            code: 'schema_duplicate_column',
+            message: `duplicate column ${parsedCol} in FTS5 table ${ftsName}`,
+            file,
+          })
+          continue
+        }
+        if (contentTable && !tableColsByName.get(contentTable)!.has(parsedCol)) {
+          diagnostics.push({
+            source: 'db',
+            severity: 'error',
+            code: 'schema_unknown_fts_column',
+            message: `FTS5 table ${ftsName} references unknown column ${parsedCol} on content_table ${contentTable}`,
+            file,
+          })
+          continue
+        }
+        seenFtsCols.add(parsedCol)
+        ftsCols.push(parsedCol)
+      }
+      if (ftsCols.length === 0) {
+        diagnostics.push({
+          source: 'db',
+          severity: 'error',
+          code: 'schema_empty_fts_columns',
+          message: `FTS5 table ${ftsName} must specify at least one column`,
+          file,
+        })
+        continue
+      }
+      ftsTables.push({
+        name: ftsName,
+        columns: ftsCols,
+        contentTable,
+        contentRowid: contentRowid || 'id',
+        tokenize,
+      })
+    }
+  }
+
+  return { schema: { tables, ftsTables }, diagnostics }
 }
 
 export function loadSchemaFile(root: string): { schema: SchemaDef | null; diagnostics: DbDiagnostic[] } {
@@ -560,6 +712,32 @@ export function indexToCreateSql(tableName: string, idx: IndexDef): string {
   return `${prefix} ${idx.name} ON ${tableName} (${idx.columns.join(', ')});`
 }
 
+export function ftsTableToCreateSql(fts: FtsTableDef): string {
+  const args = [...fts.columns]
+  if (fts.contentTable) {
+    const rowid = fts.contentRowid || 'id'
+    args.push(`content='${fts.contentTable}'`)
+    args.push(`content_rowid='${rowid}'`)
+  }
+  if (fts.tokenize) {
+    args.push(`tokenize='${fts.tokenize}'`)
+  }
+  return `CREATE VIRTUAL TABLE IF NOT EXISTS ${fts.name} USING fts5(${args.join(', ')});`
+}
+
+export function ftsTableToTriggerSqls(fts: FtsTableDef): string[] {
+  if (!fts.contentTable) return []
+  const rowid = fts.contentRowid || 'id'
+  const cols = fts.columns.join(', ')
+  const newCols = fts.columns.map((c) => `new.${c}`).join(', ')
+  const oldCols = fts.columns.map((c) => `old.${c}`).join(', ')
+  return [
+    `CREATE TRIGGER IF NOT EXISTS ${fts.name}_ai AFTER INSERT ON ${fts.contentTable} BEGIN\n    INSERT INTO ${fts.name}(rowid, ${cols}) VALUES (new.${rowid}, ${newCols});\nEND;`,
+    `CREATE TRIGGER IF NOT EXISTS ${fts.name}_ad AFTER DELETE ON ${fts.contentTable} BEGIN\n    INSERT INTO ${fts.name}(${fts.name}, rowid, ${cols}) VALUES ('delete', old.${rowid}, ${oldCols});\nEND;`,
+    `CREATE TRIGGER IF NOT EXISTS ${fts.name}_au AFTER UPDATE ON ${fts.contentTable} BEGIN\n    INSERT INTO ${fts.name}(${fts.name}, rowid, ${cols}) VALUES ('delete', old.${rowid}, ${oldCols});\n    INSERT INTO ${fts.name}(rowid, ${cols}) VALUES (new.${rowid}, ${newCols});\nEND;`,
+  ]
+}
+
 export function schemaToDdl(schema: SchemaDef): string[] {
   const stmts: string[] = []
   for (const table of schema.tables) {
@@ -567,6 +745,10 @@ export function schemaToDdl(schema: SchemaDef): string[] {
     for (const idx of table.indexes) {
       stmts.push(indexToCreateSql(table.name, idx))
     }
+  }
+  for (const fts of schema.ftsTables ?? []) {
+    stmts.push(ftsTableToCreateSql(fts))
+    stmts.push(...ftsTableToTriggerSqls(fts))
   }
   return stmts
 }
@@ -592,9 +774,35 @@ function normalizeDefaultSql(raw: string | null | undefined): string | null {
   return s || null
 }
 
+function parseLiveFtsSql(name: string, sql: string): FtsTableDef | null {
+  const match = sql.match(/^CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?[a-zA-Z_][a-zA-Z0-9_]*["`\]]?\s+USING\s+fts5\s*\(([\s\S]*)\)\s*$/i)
+  if (!match) return null
+  const parts = splitTopLevelCommas(match[1])
+  const columns: string[] = []
+  let contentTable = ''
+  let contentRowid = 'id'
+  let tokenize = ''
+  for (const part of parts) {
+    const eq = part.indexOf('=')
+    if (eq === -1) {
+      const col = part.trim().split(/\s+/)[0]?.replace(/^["`[]|["`\]]$/g, '').toLowerCase()
+      if (col) columns.push(col)
+      continue
+    }
+    const key = part.slice(0, eq).trim().toLowerCase()
+    const val = part.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '')
+    if (key === 'content') contentTable = val.toLowerCase()
+    else if (key === 'content_rowid') contentRowid = val.toLowerCase()
+    else if (key === 'tokenize') tokenize = val
+  }
+  return { name, columns, contentTable, contentRowid, tokenize }
+}
+
 export function inspectMigrationsSchema(migrationsDir: string): {
   tables: Map<string, Map<string, LiveColumnInfo>>
   indexes: Map<string, LiveIndexInfo>
+  ftsTables: Map<string, FtsTableDef>
+  triggers: Set<string>
 } {
   const db = new Database(':memory:')
   try {
@@ -609,11 +817,28 @@ export function inspectMigrationsSchema(migrationsDir: string): {
     }
 
     const tables = new Map<string, Map<string, LiveColumnInfo>>()
+    const ftsTables = new Map<string, FtsTableDef>()
+    const ftsShadowTables = new Set<string>()
     const tableRows = db
-      .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_stack_%'")
-      .all() as { name: string }[]
+      .query("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_stack_%'")
+      .all() as { name: string; sql: string | null }[]
+
+    for (const row of tableRows) {
+      if (row.sql) {
+        const parsedFts = parseLiveFtsSql(row.name, row.sql)
+        if (parsedFts) {
+          const key = row.name.toLowerCase()
+          ftsTables.set(key, parsedFts)
+          for (const suffix of ['_data', '_idx', '_content', '_docsize', '_config']) {
+            ftsShadowTables.add(`${key}${suffix}`)
+          }
+        }
+      }
+    }
 
     for (const { name } of tableRows) {
+      const key = name.toLowerCase()
+      if (ftsTables.has(key) || ftsShadowTables.has(key)) continue
       const cols = (
         db.query(`PRAGMA table_xinfo("${name}")`).all() as (LiveColumnInfo & { hidden?: number })[]
       ).filter((c) => c.hidden !== 1)
@@ -626,7 +851,7 @@ export function inspectMigrationsSchema(migrationsDir: string): {
         }
       }
       tables.set(
-        name.toLowerCase(),
+        key,
         new Map(cols.map((c) => [c.name.toLowerCase(), { ...c, unique: uniqueCols.has(c.name.toLowerCase()) }])),
       )
     }
@@ -637,6 +862,7 @@ export function inspectMigrationsSchema(migrationsDir: string): {
       .all() as { name: string; tbl_name: string; sql: string }[]
 
     for (const row of idxRows) {
+      if (ftsShadowTables.has(row.tbl_name.toLowerCase())) continue
       const info = db.query(`PRAGMA index_info("${row.name}")`).all() as { seqno: number; name: string | null }[]
       info.sort((a, b) => a.seqno - b.seqno)
       const expression = info.some((c) => !c.name)
@@ -649,7 +875,15 @@ export function inspectMigrationsSchema(migrationsDir: string): {
       })
     }
 
-    return { tables, indexes }
+    const triggers = new Set<string>()
+    const trigRows = db
+      .query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name NOT LIKE '_stack_%'")
+      .all() as { name: string }[]
+    for (const row of trigRows) {
+      triggers.add(row.name.toLowerCase())
+    }
+
+    return { tables, indexes, ftsTables, triggers }
   } finally {
     db.close()
   }
@@ -792,6 +1026,46 @@ export function diffSchemaMigrations(
     }
   }
 
+  const declaredFts = new Set<string>()
+  for (const fts of schema.ftsTables ?? []) {
+    const ftsKey = fts.name.toLowerCase()
+    declaredFts.add(ftsKey)
+    const existing = live.ftsTables.get(ftsKey)
+    if (!existing) {
+      statements.push(ftsTableToCreateSql(fts))
+      statements.push(...ftsTableToTriggerSqls(fts))
+      if (fts.contentTable) {
+        statements.push(`INSERT INTO ${fts.name}(${fts.name}) VALUES ('rebuild');`)
+      }
+      continue
+    }
+    const wantedCols = fts.columns.map((c) => c.toLowerCase())
+    const colsChanged =
+      existing.columns.length !== wantedCols.length ||
+      existing.columns.some((c, i) => c !== wantedCols[i])
+    const contentChanged =
+      existing.contentTable !== fts.contentTable.toLowerCase() ||
+      (fts.contentTable !== '' && existing.contentRowid !== (fts.contentRowid || 'id').toLowerCase())
+    const tokenizeChanged = existing.tokenize !== fts.tokenize
+    if (colsChanged || contentChanged || tokenizeChanged) {
+      diagnostics.push({
+        source: 'db',
+        severity: 'warning',
+        code: 'schema_fts_changed',
+        message: `FTS5 table ${fts.name} definition changed; manual rebuild migration required`,
+        file: 'app/db/schema.blood',
+      })
+    } else if (fts.contentTable) {
+      const expectedTriggers = ftsTableToTriggerSqls(fts)
+      const trigNames = [`${ftsKey}_ai`, `${ftsKey}_ad`, `${ftsKey}_au`]
+      for (let i = 0; i < trigNames.length; i++) {
+        if (!live.triggers.has(trigNames[i])) {
+          statements.push(expectedTriggers[i])
+        }
+      }
+    }
+  }
+
   for (const liveTable of live.tables.keys()) {
     if (!declaredTables.has(liveTable)) {
       diagnostics.push({
@@ -799,6 +1073,18 @@ export function diffSchemaMigrations(
         severity: 'warning',
         code: 'schema_table_removed',
         message: `table ${liveTable} exists in migrations but not in app/db/schema.blood; add an explicit migration to drop it`,
+        file: 'app/db/schema.blood',
+      })
+    }
+  }
+
+  for (const liveFts of live.ftsTables.keys()) {
+    if (!declaredFts.has(liveFts)) {
+      diagnostics.push({
+        source: 'db',
+        severity: 'warning',
+        code: 'schema_table_removed',
+        message: `FTS5 table ${liveFts} exists in migrations but not in app/db/schema.blood; add an explicit migration to drop it`,
         file: 'app/db/schema.blood',
       })
     }
@@ -967,6 +1253,55 @@ pub fn list_${table.name}(mut db: stack.ReadDb, limit: i64) -> Result<Vec<${rowN
 }${pkHelpers}`)
   }
 
+  for (const fts of schema.ftsTables ?? []) {
+    const pascal = toPascalCase(fts.name)
+    const rowName = `${pascal}SearchRow`
+    const colFields = fts.columns.map((c) => `    pub ${c}: str`).join('\n')
+    const colListSql = fts.columns.join(', ')
+    const colLiterals = fts.columns.map((c) => `"${c}"`).join(', ')
+    const standaloneHelpers =
+      fts.contentTable === ''
+        ? `
+
+@derive(std.Json)
+pub struct New${pascal} {
+${colFields}
+}
+
+pub fn insert_${fts.name}(mut db: stack.Db, row: New${pascal}) {
+    db.exec(
+        "INSERT INTO ${fts.name} (${colListSql}) VALUES (${fts.columns.map(() => '?').join(', ')})",
+        [${fts.columns.map((c) => `row.${c}.clone()`).join(', ')}],
+    )
+}
+
+pub fn delete_${fts.name}_by_rowid(mut db: stack.Db, rowid: i64) {
+    db.exec(
+        "DELETE FROM ${fts.name} WHERE rowid = ?",
+        ["$rowid"],
+    )
+}`
+        : ''
+
+    sections.push(`@derive(std.Json)
+pub struct ${rowName} {
+    pub rowid: i64
+    pub rank: f64
+${colFields}
+}
+
+pub fn ${fts.name}_table() -> str { "${fts.name}" }
+
+pub fn ${fts.name}_columns() -> Vec<str> { [${colLiterals}] }
+
+pub fn search_${fts.name}(mut db: stack.ReadDb, query: str, limit: i64) -> Result<Vec<${rowName}>, stack.Yield> {
+    db.query<${rowName}>(
+        "SELECT rowid, bm25(${fts.name}) AS rank, ${colListSql} FROM ${fts.name} WHERE ${fts.name} MATCH ? ORDER BY rank LIMIT ?",
+        [query.clone(), "$limit"],
+    )
+}${standaloneHelpers}`)
+  }
+
   return `${sections.join('\n\n')}\n`
 }
 
@@ -1016,6 +1351,7 @@ export function extractSqlCallsFromBlood(src: string): ExtractedSqlCall[] {
 }
 
 function classifySqliteError(message: string): string {
+  if (/unable to use function MATCH/i.test(message)) return 'sql_invalid_fts_match'
   if (/no such table:/i.test(message)) return 'sql_unknown_table'
   if (/no such column:/i.test(message) || /has no column named/i.test(message)) return 'sql_unknown_column'
   if (/\d+\s+values for\s+\d+\s+columns/i.test(message)) return 'sql_column_count_mismatch'
@@ -1057,6 +1393,24 @@ export function checkActorSql(
           const stmt = db.prepare(call.sql)
           const expected = stmt.paramsCount
           stmt.finalize()
+          if (/\bMATCH\b/i.test(call.sql)) {
+            const ftsNames = new Set(schema.ftsTables.map((f) => f.name.toLowerCase()))
+            const referenced = [...call.sql.matchAll(/\b(?:FROM|JOIN)\s+["'`[]?([A-Za-z_][A-Za-z0-9_]*)["'`\]]?/gi)].map(
+              (m) => m[1]!.toLowerCase(),
+            )
+            if (!referenced.some((t) => ftsNames.has(t))) {
+              diagnostics.push({
+                source: 'db',
+                severity: 'error',
+                code: 'sql_invalid_fts_match',
+                message: `MATCH requires an FTS5 virtual table declared in fts_tables`,
+                file,
+                line: call.line,
+                column: call.column,
+                actor,
+              })
+            }
+          }
           if (call.hasLiteralParams && call.paramCount !== expected) {
             diagnostics.push({
               source: 'db',

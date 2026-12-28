@@ -193,6 +193,10 @@ async function handleAuthAction(action) {
     if (currentAuth) connectSync()
     else status.textContent = 'signed out'
     show()
+    return
+  }
+  if (action && typeof action === 'object' && 'OAuth' in action && action.OAuth?.provider) {
+    window.location.assign(`/api/auth/oauth/${encodeURIComponent(action.OAuth.provider)}`)
   }
 }
 
@@ -212,7 +216,7 @@ function removePending(id) {
   return true
 }
 
-const run = (path, click = [], pressed = '', textInput = '') =>
+const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRequested = false, pasteText = '') =>
   render({
     path,
     key,
@@ -222,6 +226,9 @@ const run = (path, click = [], pressed = '', textInput = '') =>
     pressed,
     viewport: [viewportWidth, viewportHeight],
     text_input: textInput,
+    paste_text: pasteText,
+    scroll,
+    copy_requested: copyRequested,
     auth: currentAuth,
   })
 
@@ -292,48 +299,67 @@ function syncA11yTree(quads, texts, images = []) {
   }
 }
 
+function withClip(clip, drawFn) {
+  if (Array.isArray(clip) && clip.length === 4) {
+    context.save()
+    context.beginPath()
+    context.rect(clip[0], clip[1], clip[2], clip[3])
+    context.clip()
+    drawFn()
+    context.restore()
+  } else {
+    drawFn()
+  }
+}
+
 function paint({ quads, texts, images = [] }) {
   context.setTransform(dpr, 0, 0, dpr, 0, 0)
   context.clearRect(0, 0, viewportWidth, viewportHeight)
   for (const quad of quads) {
-    const opacity = typeof quad.opacity === 'number' ? quad.opacity : 1
-    const radius = typeof quad.radius === 'number' ? quad.radius : 0
-    if (Array.isArray(quad.color) && quad.color.length === 4) {
-      context.fillStyle = rgba(quad.color, opacity)
-      if (radius > 0) {
-        drawRoundedRect(quad.x, quad.y, quad.w, quad.h, radius)
-        context.fill()
-      } else {
-        context.fillRect(quad.x, quad.y, quad.w, quad.h)
+    withClip(quad.clip, () => {
+      const opacity = typeof quad.opacity === 'number' ? quad.opacity : 1
+      const radius = typeof quad.radius === 'number' ? quad.radius : 0
+      if (Array.isArray(quad.color) && quad.color.length === 4) {
+        context.fillStyle = rgba(quad.color, opacity)
+        if (radius > 0) {
+          drawRoundedRect(quad.x, quad.y, quad.w, quad.h, radius)
+          context.fill()
+        } else {
+          context.fillRect(quad.x, quad.y, quad.w, quad.h)
+        }
       }
-    }
-    if (quad.border_width > 0 && Array.isArray(quad.border_color) && quad.border_color.length === 4) {
-      context.strokeStyle = rgba(quad.border_color, opacity)
-      context.lineWidth = quad.border_width
-      const inset = quad.border_width / 2
-      if (radius > 0) {
-        drawRoundedRect(quad.x + inset, quad.y + inset, quad.w - quad.border_width, quad.h - quad.border_width, radius)
-        context.stroke()
-      } else {
-        context.strokeRect(quad.x + inset, quad.y + inset, quad.w - quad.border_width, quad.h - quad.border_width)
+      if (quad.border_width > 0 && Array.isArray(quad.border_color) && quad.border_color.length === 4) {
+        context.strokeStyle = rgba(quad.border_color, opacity)
+        context.lineWidth = quad.border_width
+        const inset = quad.border_width / 2
+        if (radius > 0) {
+          drawRoundedRect(quad.x + inset, quad.y + inset, quad.w - quad.border_width, quad.h - quad.border_width, radius)
+          context.stroke()
+        } else {
+          context.strokeRect(quad.x + inset, quad.y + inset, quad.w - quad.border_width, quad.h - quad.border_width)
+        }
       }
-    }
+    })
   }
   for (const im of images) {
-    const entry = requestImage(im.url)
-    if (entry.status === 'loaded') {
-      drawFittedImage(entry.img, im)
-    } else {
-      context.fillStyle = entry.status === 'error' ? 'rgba(180, 60, 60, 0.25)' : 'rgba(128, 128, 128, 0.15)'
-      context.fillRect(im.x, im.y, im.w, im.h)
-    }
+    withClip(im.clip, () => {
+      const entry = requestImage(im.url)
+      if (entry.status === 'loaded') {
+        drawFittedImage(entry.img, im)
+      } else {
+        context.fillStyle = entry.status === 'error' ? 'rgba(180, 60, 60, 0.25)' : 'rgba(128, 128, 128, 0.15)'
+        context.fillRect(im.x, im.y, im.w, im.h)
+      }
+    })
   }
   context.textBaseline = 'top'
   for (const label of texts) {
-    const opacity = typeof label.opacity === 'number' ? label.opacity : 1
-    context.fillStyle = rgba(label.color, opacity)
-    context.font = `${label.size}px system-ui, sans-serif`
-    context.fillText(label.text, label.x, label.y)
+    withClip(label.clip, () => {
+      const opacity = typeof label.opacity === 'number' ? label.opacity : 1
+      context.fillStyle = rgba(label.color, opacity)
+      context.font = `${label.size}px system-ui, sans-serif`
+      context.fillText(label.text, label.x, label.y)
+    })
   }
   canvas.dataset.text = texts.map((label) => label.text).join(' | ')
   canvas.dataset.images = images.map((im) => im.url).join(' | ')
@@ -480,9 +506,21 @@ function navigateTo(path) {
   show()
 }
 
-async function input(click, pressed, textInput = '') {
-  const res = run(currentPath, click, pressed, textInput)
+async function writeClipboardText(text) {
+  if (typeof text !== 'string') return
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+    }
+  } catch {}
+}
+
+async function input(click, pressed, textInput = '', scroll = [], copyRequested = false, pasteText = '') {
+  const res = run(currentPath, click, pressed, textInput, scroll, copyRequested, pasteText)
   if (!res.ok) return
+  if (typeof res.clipboard_copy === 'string') {
+    void writeClipboardText(res.clipboard_copy)
+  }
   if (res.local_changed) {
     localState = res.local ?? []
     show()
@@ -515,15 +553,134 @@ async function input(click, pressed, textInput = '') {
   }
 }
 
+let activeTouch = null
+let lastTouchEndAt = 0
+
 canvas.addEventListener('click', (event) => {
+  if (Date.now() - lastTouchEndAt < 400) return
   const rect = canvas.getBoundingClientRect()
   if (imeInput) imeInput.focus({ preventScroll: true })
   void input([event.clientX - rect.left, event.clientY - rect.top], '', '')
 })
 
+canvas.addEventListener(
+  'wheel',
+  (event) => {
+    const rect = canvas.getBoundingClientRect()
+    const x = event.clientX - rect.left
+    const y = event.clientY - rect.top
+    if (event.deltaX !== 0 || event.deltaY !== 0) {
+      event.preventDefault()
+      void input([], '', '', [x, y, event.deltaX, event.deltaY])
+    }
+  },
+  { passive: false },
+)
+
+canvas.addEventListener(
+  'touchstart',
+  (event) => {
+    if (event.touches.length !== 1) {
+      activeTouch = null
+      return
+    }
+    const t = event.touches[0]
+    const rect = canvas.getBoundingClientRect()
+    activeTouch = {
+      id: t.identifier,
+      startX: t.clientX - rect.left,
+      startY: t.clientY - rect.top,
+      lastX: t.clientX - rect.left,
+      lastY: t.clientY - rect.top,
+      moved: false,
+    }
+  },
+  { passive: true },
+)
+
+canvas.addEventListener(
+  'touchmove',
+  (event) => {
+    if (!activeTouch) return
+    const t = [...event.touches].find((item) => item.identifier === activeTouch.id)
+    if (!t) return
+    const rect = canvas.getBoundingClientRect()
+    const curX = t.clientX - rect.left
+    const curY = t.clientY - rect.top
+    const totalDx = curX - activeTouch.startX
+    const totalDy = curY - activeTouch.startY
+    if (!activeTouch.moved && Math.hypot(totalDx, totalDy) > 6) {
+      activeTouch.moved = true
+    }
+    if (activeTouch.moved) {
+      event.preventDefault()
+      const dx = activeTouch.lastX - curX
+      const dy = activeTouch.lastY - curY
+      activeTouch.lastX = curX
+      activeTouch.lastY = curY
+      if (dx !== 0 || dy !== 0) {
+        void input([], '', '', [curX, curY, dx, dy])
+      }
+    }
+  },
+  { passive: false },
+)
+
+canvas.addEventListener(
+  'touchend',
+  (event) => {
+    if (!activeTouch) return
+    const t = [...event.changedTouches].find((item) => item.identifier === activeTouch.id)
+    if (!t) return
+    const wasMoved = activeTouch.moved
+    const rect = canvas.getBoundingClientRect()
+    const endX = t.clientX - rect.left
+    const endY = t.clientY - rect.top
+    activeTouch = null
+    lastTouchEndAt = Date.now()
+    if (!wasMoved) {
+      event.preventDefault()
+      if (imeInput) imeInput.focus({ preventScroll: true })
+      void input([endX, endY], '', '')
+    }
+  },
+  { passive: false },
+)
+
+canvas.addEventListener('touchcancel', () => {
+  activeTouch = null
+})
+
+window.addEventListener('paste', (event) => {
+  const pasted = event.clipboardData?.getData('text/plain') ?? ''
+  if (!pasted) return
+  event.preventDefault()
+  void input([], '', '', [], false, pasted)
+})
+
+window.addEventListener('copy', (event) => {
+  const res = run(currentPath, [], '', '', [], true)
+  if (res.ok && typeof res.clipboard_copy === 'string') {
+    event.preventDefault()
+    if (event.clipboardData) {
+      event.clipboardData.setData('text/plain', res.clipboard_copy)
+    } else {
+      void writeClipboardText(res.clipboard_copy)
+    }
+  }
+})
+
 const keys = { ArrowUp: 'up', ArrowDown: 'down' }
 window.addEventListener('keydown', (event) => {
-  if (event.ctrlKey || event.metaKey || event.altKey) return
+  if (event.ctrlKey || event.metaKey) {
+    const lower = event.key.toLowerCase()
+    if (lower === 'c') {
+      void input([], '', '', [], true)
+      return
+    }
+    return
+  }
+  if (event.altKey) return
   if (event.isComposing || isComposing) return
   if (document.activeElement === imeInput && event.key.length === 1) return
   void input([], keys[event.key] ?? event.key, '')

@@ -46,6 +46,31 @@ pub enum QueryState<T> {
 pub enum AuthAction {
     Login { username: str, password: str }
     Logout
+    OAuth { provider: str }
+}
+
+@derive(std.Json, Copy)
+pub struct ScrollOffset {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub struct ScrollRegion {
+    pub id: str
+    pub width: f32
+    pub height: f32
+    pub content_width: f32
+    pub content_height: f32
+    pub offset_x: f32
+    pub offset_y: f32
+}
+
+pub struct ScrollRegionsGlobal {
+    pub regions: Vec<ScrollRegion>
+}
+
+impl bloodui.Global for ScrollRegionsGlobal {
+    fn key() -> str { "stack.scroll_regions" }
 }
 
 pub struct ImageSlot {
@@ -64,9 +89,74 @@ pub struct ViewContext {
     pub local: Vec<LocalEntry>
     pub wanted: Vec<QuerySub>
     pub images: Vec<ImageSlot> = []
+    pub scroll_regions: Vec<ScrollRegion> = []
     pub viewport_width: f32 = 420.0
     pub viewport_height: f32 = 280.0
     pub auth: Option<Auth> = .None
+}
+
+pub fn ViewContext.scroll_offset(cx: ViewContext, id: str) -> ScrollOffset {
+    cx.local<ScrollOffset>("__scroll:$id", ScrollOffset {})
+}
+
+pub fn ViewContext.scroll_x(cx: ViewContext, id: str) -> f32 {
+    cx.scroll_offset(id).x
+}
+
+pub fn ViewContext.scroll_y(cx: ViewContext, id: str) -> f32 {
+    cx.scroll_offset(id).y
+}
+
+pub fn ViewContext.scrollable_xy(
+    mut cx: ViewContext,
+    move id: str,
+    width: f32,
+    height: f32,
+    content_width: f32,
+    content_height: f32,
+    move child: bloodui.Div,
+) -> bloodui.Div {
+    let off = cx.scroll_offset(id)
+    let max_x = std.num.max(0.0, content_width - width)
+    let max_y = std.num.max(0.0, content_height - height)
+    let ox = std.num.clamp(off.x, 0.0, max_x)
+    let oy = std.num.clamp(off.y, 0.0, max_y)
+    cx.scroll_regions.push(ScrollRegion {
+        id: id.clone(),
+        width,
+        height,
+        content_width,
+        content_height,
+        offset_x: ox,
+        offset_y: oy,
+    })
+    let inner_w = std.num.max(width, content_width)
+    let inner_h = std.num.max(height, content_height)
+    bloodui.div()
+        .id(bloodui.ElementId.new("scroll:$id"))
+        .relative()
+        .size(.Px(width), .Px(height))
+        .flex_shrink_0()
+        .overflow_scroll()
+        .child(
+            bloodui.div()
+                .absolute()
+                .left(.Px(-ox))
+                .top(.Px(-oy))
+                .size(.Px(inner_w), .Px(inner_h))
+                .child(move child),
+        )
+}
+
+pub fn ViewContext.scrollable(
+    mut cx: ViewContext,
+    move id: str,
+    width: f32,
+    height: f32,
+    content_height: f32,
+    move child: bloodui.Div,
+) -> bloodui.Div {
+    cx.scrollable_xy(id, width, height, width, content_height, move child)
 }
 
 pub fn ViewContext.image(
@@ -364,6 +454,7 @@ pub struct Outbox {
     pub navigate: Option<str>
     pub local_changed: bool
     pub auth_action: Option<AuthAction> = .None
+    pub clipboard_copy: Option<str> = .None
 }
 
 impl bloodui.Global for Outbox {
@@ -460,6 +551,68 @@ pub fn logout(mut app: bloodui.App) -> bool {
     sent is .Ok(_)
 }
 
+pub fn oauth_login(mut app: bloodui.App, move provider: str) -> bool {
+    let sent = try {
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.auth_action = .Some(AuthAction.OAuth { provider: provider.clone() })
+        } })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn copy_to_clipboard(mut app: bloodui.App, move text: str) -> bool {
+    let sent = try {
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.clipboard_copy = .Some(text.clone())
+        } })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn apply_clipboard_copy(mut app: bloodui.App) -> bool {
+    let field = focused_input(mut app)
+    if field == "" || field.contains("password") { return false }
+    let value = get_local<str>(mut app, field, "")
+    copy_to_clipboard(mut app, value)
+}
+
+pub fn apply_clipboard_paste(mut app: bloodui.App, text: str) -> bool {
+    if text == "" { return false }
+    apply_text_input(mut app, "", text)
+}
+
+pub fn apply_scroll(mut app: bloodui.App, regions: Vec<ScrollRegion>, target_id: str, dx: f32, dy: f32) -> bool {
+    if regions.is_empty() || (dx == 0.0 && dy == 0.0) { return false }
+    let chosen: Option<ScrollRegion> = .None
+    if target_id != "" {
+        for item in regions {
+            if item.id == target_id {
+                chosen = .Some(item.clone())
+                break
+            }
+        }
+    }
+    if chosen is .None {
+        for item in regions {
+            let can_y = dy != 0.0 && item.content_height > item.height
+            let can_x = dx != 0.0 && item.content_width > item.width
+            if can_y || can_x {
+                chosen = .Some(item.clone())
+                break
+            }
+        }
+    }
+    let .Some(target) = move chosen else { return false }
+    let key = "__scroll:${target.id}"
+    let cur = get_local<ScrollOffset>(mut app, key.clone(), ScrollOffset { x: target.offset_x, y: target.offset_y })
+    let max_x = std.num.max(0.0, target.content_width - target.width)
+    let max_y = std.num.max(0.0, target.content_height - target.height)
+    let nx = std.num.clamp(cur.x + dx, 0.0, max_x)
+    let ny = std.num.clamp(cur.y + dy, 0.0, max_y)
+    if nx == cur.x && ny == cur.y { return false }
+    set_local<ScrollOffset>(mut app, key, ScrollOffset { x: nx, y: ny })
+}
+
 pub fn focus_input(mut app: bloodui.App, move field: str) -> bool {
     set_local<str>(mut app, "__focus", field)
 }
@@ -522,6 +675,7 @@ pub struct Box {
     pub border_width: f32 = 0.0
     pub border_color: Vec<f32> = []
     pub opacity: f32 = 1.0
+    pub clip: Vec<f32> = []
 }
 
 @derive(std.Json)
@@ -532,6 +686,7 @@ pub struct Label {
     pub text: str
     pub color: Vec<f32>
     pub opacity: f32 = 1.0
+    pub clip: Vec<f32> = []
 }
 
 @derive(std.Json)
@@ -543,6 +698,7 @@ pub struct ImageDraw {
     pub url: str
     pub alt: str
     pub fit: str
+    pub clip: Vec<f32> = []
 }
 
 @derive(std.Json)
@@ -593,6 +749,15 @@ priv fn draw_list_with_images(
     draw
 }
 
+priv fn mask_rect(mask: Option<bloodui.ContentMask>) -> Vec<f32> {
+    if mask is .Some(m) {
+        let origin = m.bounds.origin()
+        let extent = m.bounds.size()
+        return [origin.x.value, origin.y.value, extent.width.value, extent.height.value]
+    }
+    []
+}
+
 pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>, images: Vec<ImageSlot>) -> Draw {
     let draw = Draw { quads: [], texts: [], images: [] }
     for batch in batches {
@@ -622,6 +787,7 @@ pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>, images: Vec<Image
                         border_width: bw,
                         border_color: bc,
                         opacity: quad.opacity,
+                        clip: mask_rect(quad.content_mask),
                     })
                 }
             }
@@ -635,6 +801,7 @@ pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>, images: Vec<Image
                     text: run.text.clone(),
                     color: [run.color.r, run.color.g, run.color.b, run.color.a],
                     opacity: run.opacity,
+                    clip: mask_rect(run.content_mask),
                 })
             }
             _ => ()
@@ -656,6 +823,7 @@ pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>, images: Vec<Image
                                 url: slot.url.clone(),
                                 alt: slot.alt.clone(),
                                 fit: slot.fit.clone(),
+                                clip: mask_rect(sprite.content_mask),
                             })
                         }
                     }
@@ -677,6 +845,9 @@ pub struct ClientRequest {
     pub pressed: str
     pub viewport: Vec<f32> = []
     pub text_input: str = ""
+    pub paste_text: str = ""
+    pub scroll: Vec<f32> = []
+    pub copy_requested: bool = false
     pub auth: Option<Auth> = .None
 }
 
@@ -692,6 +863,7 @@ pub struct ClientResponse {
     pub draw: Draw
     pub diagnostic: Option<Diagnostic>
     pub auth_action: Option<AuthAction> = .None
+    pub clipboard_copy: Option<str> = .None
 }
 
 pub fn client_refuse(move error: str) -> ClientResponse {
@@ -735,6 +907,7 @@ priv struct PaintResult {
     pub local_changed: bool
     pub nav: str
     pub auth_action: Option<AuthAction>
+    pub clipboard_copy: Option<str>
     pub draw: Draw
 }
 
@@ -754,7 +927,7 @@ priv fn paint(
         cx.app.set_global(RouteParams { entries: params.clone() })?
         cx.app.set_global(LocalState { entries: req.local.clone() })?
         cx.app.set_global(QueryCacheGlobal { entries: req.cache.clone() })?
-        cx.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false, auth_action: .None })?
+        cx.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false, auth_action: .None, clipboard_copy: .None })?
         let window = cx.open_window(window_options_sized(vp_w, vp_h))?
         cx.update_window(window) { win => win.set_native_text(true) }?
         let view_cx = ViewContext {
@@ -764,12 +937,15 @@ priv fn paint(
             local: req.local.clone(),
             wanted: [],
             images: [],
+            scroll_regions: [],
             viewport_width: vp_w,
             viewport_height: vp_h,
             auth: req.auth.clone(),
         }
         let root_div = view(mut view_cx)
         let image_slots = view_cx.images.clone()
+        let scroll_regions = view_cx.scroll_regions.clone()
+        cx.app.set_global(ScrollRegionsGlobal { regions: scroll_regions.clone() })?
         cx.update_window(window, |mut w| {
             for slot in image_slots {
                 w.register_sprite(
@@ -785,6 +961,22 @@ priv fn paint(
         if req.click.len() == 2 {
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
+        if req.scroll.len() == 4 {
+            let _ = cx.simulate_scroll(
+                window,
+                bloodui.ScrollWheelEvent {
+                    position: bloodui.point(bloodui.px(req.scroll[0]), bloodui.px(req.scroll[1])),
+                    delta: bloodui.point(bloodui.px(req.scroll[2]), bloodui.px(req.scroll[3])),
+                },
+            )?
+            let _ = apply_scroll(mut cx.app, scroll_regions, "", req.scroll[2], req.scroll[3])
+        }
+        if req.copy_requested {
+            let _ = apply_clipboard_copy(mut cx.app)
+        }
+        if req.paste_text != "" {
+            let _ = apply_clipboard_paste(mut cx.app, req.paste_text)
+        }
         let text_handled = if req.pressed != "" || req.text_input != "" {
             apply_text_input(mut cx.app, req.pressed, req.text_input)
         } else {
@@ -794,11 +986,13 @@ priv fn paint(
         let nav = ""
         let local_changed = false
         let auth_action: Option<AuthAction> = .None
+        let clipboard_copy: Option<str> = .None
         cx.app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for item in outbox.mutations { mutations.push(item.clone()) }
             if outbox.navigate is .Some(target) { nav = target.clone() }
             local_changed = outbox.local_changed
             if outbox.auth_action is .Some(act) { auth_action = .Some(act.clone()) }
+            if outbox.clipboard_copy is .Some(text) { clipboard_copy = .Some(text.clone()) }
         } })?
         let local_entries: Vec<LocalEntry> = []
         cx.app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
@@ -824,6 +1018,7 @@ priv fn paint(
             local_changed,
             nav,
             auth_action,
+            clipboard_copy,
             draw: final_draw,
         }
     }
@@ -851,6 +1046,7 @@ pub fn run_route_with_params(
         draw: result.draw,
         diagnostic: .None,
         auth_action: result.auth_action,
+        clipboard_copy: result.clipboard_copy,
     }
 }
 

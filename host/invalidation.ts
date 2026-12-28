@@ -1,4 +1,4 @@
-export type PredicateOp = '=' | '!=' | '<' | '<=' | '>' | '>=' | 'LIKE' | 'IN' | 'IS_NULL' | 'IS_NOT_NULL'
+export type PredicateOp = '=' | '!=' | '<' | '<=' | '>' | '>=' | 'LIKE' | 'IN' | 'IS_NULL' | 'IS_NOT_NULL' | 'MATCH'
 
 export type ColumnPredicate = {
   column: string
@@ -342,6 +342,16 @@ function parseAtomPredicate(raw: string, bound: Map<string, string>): ColumnPred
     return { column: col, op: 'IN', values }
   }
 
+  const matchPred = expr.match(/^([a-zA-Z_"`[\].0-9]+)\s+MATCH\s+(.+)$/i)
+  if (matchPred) {
+    const col = cleanColumnName(matchPred[1])
+    const val = parseValueToken(matchPred[2], bound)
+    if (col && val.ok && val.value !== null) {
+      return { column: col, op: 'MATCH', value: val.value }
+    }
+    return null
+  }
+
   const likeMatch = expr.match(/^([a-zA-Z_"`[\].0-9]+)\s+LIKE\s+(.+)$/i)
   if (likeMatch) {
     const col = cleanColumnName(likeMatch[1])
@@ -614,10 +624,13 @@ export function valueMatchesPredicate(val: string | null, pred: ColumnPredicate)
       return matchLike(val, pred.value ?? '')
     case 'IN':
       return (pred.values ?? []).some((v) => compareValues(val, v) === 0)
+    case 'MATCH':
+      return true
   }
 }
 
 function predicatesAreDisjoint(a: ColumnPredicate, b: ColumnPredicate): boolean {
+  if (a.op === 'MATCH' || b.op === 'MATCH') return false
   if (a.column !== b.column) return false
   if ((a.op === 'IS_NULL' && b.op === 'IS_NOT_NULL') || (a.op === 'IS_NOT_NULL' && b.op === 'IS_NULL')) return true
   if (a.op === 'IS_NULL' && b.op !== 'IS_NULL') return true
@@ -657,10 +670,16 @@ function groupsCanOverlap(groupA: ColumnPredicate[], groupB: ColumnPredicate[]):
   return true
 }
 
-function readAffectedByWrite(read: ReadAccess, write: WriteEffect): boolean {
+function readAffectedByWrite(
+  read: ReadAccess,
+  write: WriteEffect,
+  ftsContentMap: Record<string, string> = {},
+): boolean {
   if (read.table === '*' || write.table === '*') return true
+  const backingTable = ftsContentMap[read.table]
+  if (backingTable && backingTable === write.table) return true
   if (read.table !== write.table) return false
-  if (read.orGroups.some((g) => g.length === 0)) return true
+  if (read.orGroups.some((g) => g.length === 0 || g.some((p) => p.op === 'MATCH'))) return true
 
   if (write.kind === 'unknown') return true
 
@@ -706,11 +725,18 @@ export function isQueryAffectedByWrites(
   reads: ReadAccess[],
   writes: WriteEffect[] | undefined,
   fallbackTables: string[] = [],
+  ftsContentMap: Record<string, string> = {},
 ): boolean {
   if (reads.length === 0) return false
   if (writes && writes.length > 0) {
-    return writes.some((w) => reads.some((r) => readAffectedByWrite(r, w)))
+    return writes.some((w) => reads.some((r) => readAffectedByWrite(r, w, ftsContentMap)))
   }
   if (fallbackTables.length === 0) return false
-  return reads.some((r) => r.table === '*' || fallbackTables.includes('*') || fallbackTables.includes(r.table))
+  return reads.some(
+    (r) =>
+      r.table === '*' ||
+      fallbackTables.includes('*') ||
+      fallbackTables.includes(r.table) ||
+      (ftsContentMap[r.table] !== undefined && fallbackTables.includes(ftsContentMap[r.table])),
+  )
 }

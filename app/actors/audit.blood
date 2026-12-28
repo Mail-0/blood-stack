@@ -15,6 +15,12 @@ pub struct ListArgs {
 }
 
 @derive(std.Json)
+pub struct SearchArgs {
+    pub query: str
+    pub limit: i64
+}
+
+@derive(std.Json)
 pub struct State {
     pub total: i64
 }
@@ -65,4 +71,9 @@ pub fn query_entries(mut ctx: stack.QueryContext<State>, args: ListArgs) -> Resu
         "SELECT id, source_actor, source_key, summary, user FROM audit_entries ORDER BY id DESC LIMIT ?",
         ["$limit"],
     )
+}
+
+pub fn query_search(mut ctx: stack.QueryContext<State>, args: SearchArgs) -> Result<Vec<db.tables.AuditEntriesFtsSearchRow>, stack.Yield> {
+    let limit = if args.limit <= 0 { 10 } else { args.limit }
+    db.tables.search_audit_entries_fts(mut ctx.db, args.query, limit)
 }

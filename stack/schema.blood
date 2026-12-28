@@ -90,8 +90,54 @@ pub fn Table.create_sql(table: Table) -> str {
 }
 
 @derive(std.Json)
+pub struct FtsTable {
+    pub name: str
+    pub columns: Vec<str>
+    pub content_table: str = ""
+    pub content_rowid: str = "id"
+    pub tokenize: str = ""
+}
+
+pub fn FtsTable.create_sql(fts: FtsTable) -> str {
+    let args: Vec<str> = []
+    for i in 0..fts.columns.len() {
+        args.push(fts.columns[i].clone())
+    }
+    if fts.content_table != "" {
+        let rowid = if fts.content_rowid != "" { fts.content_rowid.clone() } else { "id" }
+        args.push("content='${fts.content_table}'")
+        args.push("content_rowid='$rowid'")
+    }
+    if fts.tokenize != "" {
+        args.push("tokenize='${fts.tokenize}'")
+    }
+    "CREATE VIRTUAL TABLE IF NOT EXISTS ${fts.name} USING fts5(${join_parts(args, ", ")})"
+}
+
+pub fn FtsTable.trigger_sqls(fts: FtsTable) -> Vec<str> {
+    if fts.content_table == "" {
+        return []
+    }
+    let rowid = if fts.content_rowid != "" { fts.content_rowid.clone() } else { "id" }
+    let cols = join_parts(fts.columns, ", ")
+    let new_parts: Vec<str> = []
+    let old_parts: Vec<str> = []
+    for i in 0..fts.columns.len() {
+        new_parts.push("new.${fts.columns[i]}")
+        old_parts.push("old.${fts.columns[i]}")
+    }
+    let new_cols = join_parts(new_parts, ", ")
+    let old_cols = join_parts(old_parts, ", ")
+    let insert_trig = "CREATE TRIGGER IF NOT EXISTS ${fts.name}_ai AFTER INSERT ON ${fts.content_table} BEGIN\n    INSERT INTO ${fts.name}(rowid, $cols) VALUES (new.$rowid, $new_cols);\nEND"
+    let delete_trig = "CREATE TRIGGER IF NOT EXISTS ${fts.name}_ad AFTER DELETE ON ${fts.content_table} BEGIN\n    INSERT INTO ${fts.name}(${fts.name}, rowid, $cols) VALUES ('delete', old.$rowid, $old_cols);\nEND"
+    let update_trig = "CREATE TRIGGER IF NOT EXISTS ${fts.name}_au AFTER UPDATE ON ${fts.content_table} BEGIN\n    INSERT INTO ${fts.name}(${fts.name}, rowid, $cols) VALUES ('delete', old.$rowid, $old_cols);\n    INSERT INTO ${fts.name}(rowid, $cols) VALUES (new.$rowid, $new_cols);\nEND"
+    [insert_trig, delete_trig, update_trig]
+}
+
+@derive(std.Json)
 pub struct Schema {
     pub tables: Vec<Table>
+    pub fts_tables: Vec<FtsTable> = []
 }
 
 pub fn schema_ddl(schema: Schema) -> Vec<str> {
@@ -101,6 +147,14 @@ pub fn schema_ddl(schema: Schema) -> Vec<str> {
         out.push(tbl.create_sql())
         for j in 0..tbl.indexes.len() {
             out.push(tbl.indexes[j].create_sql(tbl.name))
+        }
+    }
+    for i in 0..schema.fts_tables.len() {
+        let fts = schema.fts_tables[i]
+        out.push(fts.create_sql())
+        let triggers = fts.trigger_sqls()
+        for j in 0..triggers.len() {
+            out.push(triggers[j].clone())
         }
     }
     out

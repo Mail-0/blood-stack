@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { isIP } from 'node:net'
@@ -7,6 +7,22 @@ import { actor, setup, UserError } from 'rivetkit'
 import { createClient } from 'rivetkit/client'
 import { db } from 'rivetkit/db'
 import { loadWasm } from '../web/abi.js'
+import {
+  authenticateUser,
+  buildOAuthAuthorizeUrl,
+  createPkcePair,
+  exchangeOAuthCodeForUser,
+  loadConfiguredUsers,
+  loadOAuthProviders,
+  safeEqual,
+  sanitizeReturnTo,
+  signOAuthState,
+  signSession as signSessionToken,
+  verifyOAuthState,
+  verifySession as verifySessionToken,
+  type SessionClaims,
+  type SessionSubject,
+} from './auth'
 import {
   extractReadAccess,
   extractWriteEffects,
@@ -25,10 +41,18 @@ const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8'
   envKeys: string[]
   queries?: Record<string, string[]>
   queryMeta?: Record<string, Record<string, { readsState: boolean }>>
-  schema?: { tables?: Record<string, string[]> }
+  schema?: {
+    tables?: Record<string, string[]>
+    ftsTables?: Record<string, { columns: string[]; contentTable: string }>
+  }
   actions?: Record<string, string[]>
   hasCrons?: boolean
 }
+const ftsContentMap: Record<string, string> = Object.fromEntries(
+  Object.entries(manifest.schema?.ftsTables ?? {})
+    .filter(([, meta]) => Boolean(meta.contentTable))
+    .map(([ftsName, meta]) => [ftsName.toLowerCase(), meta.contentTable.toLowerCase()]),
+)
 const reduce = await loadWasm(readFileSync(join(root, 'gen/server.wasm')), 'stack_server')
 
 function loadSecretStore(): Record<string, string> {
@@ -72,38 +96,26 @@ const secretStore = loadSecretStore()
 const resolvedEnv = Object.fromEntries(
   manifest.envKeys.map((key) => [key, process.env[key] ?? secretStore[key] ?? '']),
 )
-const env = JSON.stringify(resolvedEnv)
-
-type ConfiguredUser = { id: string; username: string; password: string; roles: string[] }
-type SessionClaims = { user: string; user_id: string; roles: string[]; session_id: string }
-
-function loadConfiguredUsers(): ConfiguredUser[] {
-  const raw = resolvedEnv.STACK_USERS
-  if (!raw) return []
-  try {
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (u): u is ConfiguredUser =>
-        typeof u === 'object' &&
-        u !== null &&
-        typeof (u as ConfiguredUser).id === 'string' &&
-        typeof (u as ConfiguredUser).username === 'string' &&
-        typeof (u as ConfiguredUser).password === 'string' &&
-        Array.isArray((u as ConfiguredUser).roles),
-    )
-  } catch {
-    return []
-  }
-}
 
 const isProd = process.env.STACK_PROD === '1' || process.env.NODE_ENV === 'production'
 const dashboardEnabled = process.env.STACK_DASHBOARD === '0' ? false : !isProd || process.env.STACK_DASHBOARD === '1'
 const dashboard = new DashboardTracker()
-const configuredUsers = loadConfiguredUsers()
+const getHostEnv = (key: string) => process.env[key] ?? secretStore[key] ?? ''
+const configuredUsers = loadConfiguredUsers(resolvedEnv.STACK_USERS)
+const oauthProviders = loadOAuthProviders(getHostEnv)
+const oauthDefaultRoles = (getHostEnv('STACK_OAUTH_DEFAULT_ROLES') || 'user')
+  .split(',')
+  .map((r) => r.trim())
+  .filter(Boolean)
 const sessionSecret =
-  resolvedEnv.STACK_AUTH_SECRET || (configuredUsers.length > 0 && !isProd ? randomBytes(32).toString('hex') : '')
+  resolvedEnv.STACK_AUTH_SECRET ||
+  ((configuredUsers.length > 0 || oauthProviders.size > 0) && !isProd ? randomBytes(32).toString('hex') : '')
+if (!resolvedEnv.STACK_AUTH_SECRET && sessionSecret) {
+  resolvedEnv.STACK_AUTH_SECRET = sessionSecret
+}
+const env = JSON.stringify(resolvedEnv)
 const SESSION_TTL_MS = Number(process.env.STACK_SESSION_TTL_MS ?? 24 * 60 * 60 * 1000)
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000
 const revokedSessions = new Map<string, number>()
 const LOGIN_MAX_ATTEMPTS = Number(process.env.STACK_LOGIN_MAX_ATTEMPTS ?? 5)
 const LOGIN_WINDOW_MS = Number(process.env.STACK_LOGIN_WINDOW_MS ?? 60_000)
@@ -141,54 +153,12 @@ function recordFailedLogin(key: string) {
   }
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a)
-  const bufB = Buffer.from(b)
-  if (bufA.length !== bufB.length) return false
-  return timingSafeEqual(bufA, bufB)
-}
-
-function signSession(user: ConfiguredUser): { token: string; claims: SessionClaims } {
-  const sid = randomBytes(16).toString('hex')
-  const exp = Date.now() + SESSION_TTL_MS
-  const payload = Buffer.from(
-    JSON.stringify({ sid, sub: user.id, user: user.username, roles: user.roles, exp }),
-  ).toString('base64url')
-  const body = `v1.${payload}`
-  const sig = createHmac('sha256', sessionSecret).update(body).digest('base64url')
-  return {
-    token: `${body}.${sig}`,
-    claims: { user: user.username, user_id: user.id, roles: user.roles, session_id: sid },
-  }
+function signSession(subject: SessionSubject): { token: string; claims: SessionClaims } {
+  return signSessionToken(subject, sessionSecret, SESSION_TTL_MS)
 }
 
 function verifySession(credential: string): SessionClaims | null {
-  if (!sessionSecret || !credential.startsWith('v1.')) return null
-  const parts = credential.split('.')
-  if (parts.length !== 3) return null
-  const body = `${parts[0]}.${parts[1]}`
-  const expected = createHmac('sha256', sessionSecret).update(body).digest('base64url')
-  if (!safeEqual(parts[2], expected)) return null
-  try {
-    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
-      sid?: string
-      sub?: string
-      user?: string
-      roles?: string[]
-      exp?: number
-    }
-    if (!parsed.sid || !parsed.sub || !parsed.user || !Array.isArray(parsed.roles)) return null
-    if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null
-    if (revokedSessions.has(parsed.sid)) return null
-    if (configuredUsers.length > 0) {
-      const current = configuredUsers.find((u) => u.id === parsed.sub && u.username === parsed.user)
-      if (!current) return null
-      return { user: current.username, user_id: current.id, roles: [...current.roles], session_id: parsed.sid }
-    }
-    return { user: parsed.user, user_id: parsed.sub, roles: parsed.roles, session_id: parsed.sid }
-  } catch {
-    return null
-  }
+  return verifySessionToken(credential, sessionSecret, revokedSessions, configuredUsers)
 }
 
 function parseCookie(header: string | null, name: string): string {
@@ -212,6 +182,11 @@ function extractCredential(request: Request, url: URL): string {
 function sessionCookieHeader(value: string, maxAgeSeconds: number): string {
   const secure = isProd ? '; Secure' : ''
   return `stack_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${secure}`
+}
+
+function oauthStateCookieHeader(value: string, maxAgeSeconds: number): string {
+  const secure = isProd ? '; Secure' : ''
+  return `stack_oauth_state=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/api/auth/oauth; Max-Age=${maxAgeSeconds}${secure}`
 }
 
 type Diagnostic = {
@@ -1546,6 +1521,9 @@ function internalCronCredential(): string {
     const admin = configuredUsers.find((u) => u.roles.includes('admin')) ?? configuredUsers[0]
     return signSession(admin).token
   }
+  if (sessionSecret) {
+    return signSession({ id: 'cron', username: 'cron', roles: ['admin', 'dev'], provider: 'cron' }).token
+  }
   return ''
 }
 
@@ -1689,7 +1667,7 @@ function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSock
       const isPrimary = active.sub.actor === actorName && active.sub.key === actorKey
       if (isPrimary) {
         const stateHit = event.stateChanged && active.readsState
-        const dbHit = isQueryAffectedByWrites(active.reads, event.writes, event.tables)
+        const dbHit = isQueryAffectedByWrites(active.reads, event.writes, event.tables, ftsContentMap)
         if (stateHit || dbHit) {
           data.dirty.add(id)
           invalidated = true
@@ -2201,6 +2179,131 @@ Bun.serve<WsData, never>({
       return handleDashboardRequest(request, url, credential)
     }
 
+    if (url.pathname === '/api/auth/providers') {
+      if (request.method !== 'GET') {
+        return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+      }
+      return Response.json({ providers: [...oauthProviders.keys()] })
+    }
+
+    const oauthStartMatch = url.pathname.match(/^\/api\/auth\/oauth\/([^/]+)$/)
+    if (oauthStartMatch) {
+      if (request.method !== 'GET') {
+        return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+      }
+      const providerName = decodeURIComponent(oauthStartMatch[1]).toLowerCase()
+      const provider = oauthProviders.get(providerName)
+      if (!provider) {
+        return errorResponse(404, makeDiag('host', 'oauth_provider_not_configured', `OAuth provider "${providerName}" is not configured`))
+      }
+      if (!sessionSecret) {
+        return errorResponse(400, makeDiag('host', 'auth_not_configured', 'STACK_AUTH_SECRET must be configured for OAuth login'))
+      }
+      const nonce = randomBytes(16).toString('hex')
+      const pkce = createPkcePair()
+      const returnTo = sanitizeReturnTo(url.searchParams.get('return_to'))
+      const state = signOAuthState(
+        { nonce, provider: providerName, returnTo, exp: Date.now() + OAUTH_STATE_TTL_MS },
+        sessionSecret,
+      )
+      const redirectBase = (
+        getHostEnv('STACK_OAUTH_REDIRECT_BASE') ||
+        getHostEnv('STACK_RUNNER_URL') ||
+        url.origin
+      ).replace(/\/+$/, '')
+      const redirectUri = `${redirectBase}/api/auth/oauth/${encodeURIComponent(providerName)}/callback`
+      try {
+        const authorizeUrl = await buildOAuthAuthorizeUrl(provider, redirectUri, state, pkce.challenge)
+        const cookieVal = Buffer.from(JSON.stringify({ nonce, verifier: pkce.verifier })).toString('base64url')
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: authorizeUrl,
+            'set-cookie': oauthStateCookieHeader(cookieVal, Math.floor(OAUTH_STATE_TTL_MS / 1000)),
+          },
+        })
+      } catch (err) {
+        return errorResponse(502, makeDiag('host', 'oauth_error', err instanceof Error ? err.message : String(err)))
+      }
+    }
+
+    const oauthCallbackMatch = url.pathname.match(/^\/api\/auth\/oauth\/([^/]+)\/callback$/)
+    if (oauthCallbackMatch) {
+      if (request.method !== 'GET') {
+        return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+      }
+      const providerName = decodeURIComponent(oauthCallbackMatch[1]).toLowerCase()
+      const provider = oauthProviders.get(providerName)
+      if (!provider) {
+        return errorResponse(404, makeDiag('host', 'oauth_provider_not_configured', `OAuth provider "${providerName}" is not configured`))
+      }
+      if (!sessionSecret) {
+        return errorResponse(400, makeDiag('host', 'auth_not_configured', 'STACK_AUTH_SECRET must be configured for OAuth login'))
+      }
+      const oauthError = url.searchParams.get('error')
+      if (oauthError) {
+        const desc = url.searchParams.get('error_description') ?? oauthError
+        return errorResponse(401, makeDiag('host', 'oauth_denied', `OAuth login denied: ${desc}`))
+      }
+      const code = url.searchParams.get('code') ?? ''
+      const rawState = url.searchParams.get('state') ?? ''
+      if (!code || !rawState) {
+        return errorResponse(400, makeDiag('host', 'invalid_request', 'missing OAuth code or state'))
+      }
+      const parsedState = verifyOAuthState(rawState, sessionSecret)
+      if (!parsedState || parsedState.provider !== providerName) {
+        return errorResponse(400, makeDiag('host', 'invalid_oauth_state', 'invalid or expired OAuth state'))
+      }
+      const rawCookie = parseCookie(request.headers.get('cookie'), 'stack_oauth_state')
+      let cookieNonce = ''
+      let codeVerifier = ''
+      if (rawCookie) {
+        try {
+          const parsedCookie = JSON.parse(Buffer.from(rawCookie, 'base64url').toString('utf8')) as {
+            nonce?: string
+            verifier?: string
+          }
+          cookieNonce = parsedCookie.nonce ?? ''
+          codeVerifier = parsedCookie.verifier ?? ''
+        } catch {
+          cookieNonce = ''
+        }
+      }
+      if (!cookieNonce || !safeEqual(cookieNonce, parsedState.nonce)) {
+        return errorResponse(400, makeDiag('host', 'invalid_oauth_state', 'OAuth state cookie mismatch'))
+      }
+      const redirectBase = (
+        getHostEnv('STACK_OAUTH_REDIRECT_BASE') ||
+        getHostEnv('STACK_RUNNER_URL') ||
+        url.origin
+      ).replace(/\/+$/, '')
+      const redirectUri = `${redirectBase}/api/auth/oauth/${encodeURIComponent(providerName)}/callback`
+      try {
+        const subject = await exchangeOAuthCodeForUser(
+          provider,
+          code,
+          redirectUri,
+          codeVerifier,
+          oauthDefaultRoles,
+        )
+        const { token: sessionToken, claims } = signSession(subject)
+        const headers = new Headers()
+        headers.append('set-cookie', sessionCookieHeader(sessionToken, Math.floor(SESSION_TTL_MS / 1000)))
+        headers.append('set-cookie', oauthStateCookieHeader('', 0))
+        if (url.searchParams.get('format') === 'json') {
+          headers.set('content-type', 'application/json')
+          return new Response(JSON.stringify({ authenticated: true, ...claims, token: sessionToken }), {
+            status: 200,
+            headers,
+          })
+        }
+        headers.set('location', parsedState.returnTo)
+        return new Response(null, { status: 302, headers })
+      } catch (err) {
+        return errorResponse(502, makeDiag('host', 'oauth_exchange_failed', err instanceof Error ? err.message : String(err)))
+      }
+    }
+
     if (url.pathname === '/api/auth/login') {
       if (request.method !== 'POST') {
         return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
@@ -2216,7 +2319,7 @@ Bun.serve<WsData, never>({
       if (isLoginRateLimited(clientIp)) {
         return errorResponse(429, makeDiag('host', 'rate_limited', 'too many failed login attempts, try again later'))
       }
-      const matched = configuredUsers.find((u) => u.username === body.username && safeEqual(u.password, body.password!))
+      const matched = await authenticateUser(configuredUsers, body.username, body.password)
       if (!matched) {
         recordFailedLogin(clientIp)
         return errorResponse(401, makeDiag('host', 'unauthorized', 'invalid username or password'))
@@ -2254,7 +2357,7 @@ Bun.serve<WsData, never>({
           session_id: '',
         })
       }
-      if (!resolvedEnv.STACK_AUTH_TOKEN && !resolvedEnv.STACK_AUTH_SECRET && !resolvedEnv.STACK_USERS) {
+      if (!resolvedEnv.STACK_AUTH_TOKEN && !resolvedEnv.STACK_AUTH_SECRET && !resolvedEnv.STACK_USERS && oauthProviders.size === 0) {
         return Response.json({
           authenticated: false,
           user: 'anonymous',
