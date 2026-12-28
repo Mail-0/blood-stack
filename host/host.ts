@@ -1836,11 +1836,16 @@ function isPageRoute(pathname: string): boolean {
   return patterns.some((pattern) => matchRoutePattern(pattern, pathname))
 }
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1'
+}
+
 function authorizeDashboard(credential: string): Response | null {
   if (!dashboardEnabled) {
     return errorResponse(404, makeDiag('host', 'not_found', 'dashboard is disabled in production'))
   }
-  if (!isProd) return null
+  if (!isProd && isLoopbackHost(hostname)) return null
   if (resolvedEnv.STACK_AUTH_TOKEN && credential && safeEqual(credential, resolvedEnv.STACK_AUTH_TOKEN)) {
     return null
   }
