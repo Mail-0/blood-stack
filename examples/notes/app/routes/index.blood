@@ -107,8 +107,9 @@ priv fn open_row_at(mut app: bloodui.App, idx: u64) -> bool {
     let rows = current_rows(mut app)
     if idx >= rows.len() { return false }
     let id = rows[idx].id.clone()
-    let _ = stack.set_local<str>(mut app, "edit_title", rows[idx].title.clone())
-    let _ = stack.set_local<str>(mut app, "edit_body", rows[idx].body.clone())
+    let _ = stack.set_local<str>(mut app, "edit_title:$id", rows[idx].title.clone())
+    let _ = stack.set_local<str>(mut app, "edit_body:$id", rows[idx].body.clone())
+    let _ = stack.set_local<i64>(mut app, "edit_rev:$id", rows[idx].revision)
     let _ = stack.blur_input(mut app)
     stack.navigate(mut app, "/notes/$id")
 }

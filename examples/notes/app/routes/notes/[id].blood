@@ -1,10 +1,7 @@
 namespace routes.note_detail
 
-pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
-    match key {
-        "p" => .Some(api.board.action(actor_key, actors.board.Action.TogglePin { id: actor_key.clone() }))
-        _ => .None
-    }
+pub fn keymap(_: str, _: str) -> Option<stack.MutationCall> {
+    .None
 }
 
 priv fn read_current_note(mut app: bloodui.App, board_key: str, note_id: str) -> Option<actors.board.NoteRow> {
@@ -19,20 +16,40 @@ priv fn read_current_note(mut app: bloodui.App, board_key: str, note_id: str) ->
     .None
 }
 
+priv fn title_key(id: str) -> str { "edit_title:$id" }
+priv fn body_key(id: str) -> str { "edit_body:$id" }
+priv fn rev_key(id: str) -> str { "edit_rev:$id" }
+
+priv fn ensure_base_rev(mut app: bloodui.App, board_key: str, id: str) {
+    let rk = rev_key(id)
+    if stack.get_local<i64>(mut app, rk, 0) == 0 {
+        if read_current_note(mut app, board_key, id) is .Some(row) {
+            let _ = stack.set_local<i64>(mut app, rk, row.revision)
+        }
+    }
+}
+
 priv fn focus_edit_title(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
-    stack.focus_input(mut app, "edit_title")
+    let board_key = stack.route_key(mut app)
+    let id = stack.route_param_or(mut app, "id", "")
+    ensure_base_rev(mut app, board_key, id)
+    stack.focus_input(mut app, title_key(id))
 }
 
 priv fn focus_edit_body(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
-    stack.focus_input(mut app, "edit_body")
+    let board_key = stack.route_key(mut app)
+    let id = stack.route_param_or(mut app, "id", "")
+    ensure_base_rev(mut app, board_key, id)
+    stack.focus_input(mut app, body_key(id))
 }
 
 priv fn load_from_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let board_key = stack.route_key(mut app)
     let id = stack.route_param_or(mut app, "id", "")
     if read_current_note(mut app, board_key, id) is .Some(row) {
-        let _ = stack.set_local<str>(mut app, "edit_title", row.title)
-        return stack.set_local<str>(mut app, "edit_body", row.body)
+        let _ = stack.set_local<str>(mut app, title_key(id), row.title)
+        let _ = stack.set_local<str>(mut app, body_key(id), row.body)
+        return stack.set_local<i64>(mut app, rev_key(id), row.revision)
     }
     false
 }
@@ -54,11 +71,12 @@ priv fn patch_detail_save(mut store: stack.OptimisticStore, key: str) {
 priv fn save_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let board_key = stack.route_key(mut app)
     let id = stack.route_param_or(mut app, "id", "")
-    let title = stack.get_local<str>(mut app, "edit_title", "")
-    let body = stack.get_local<str>(mut app, "edit_body", "")
+    let title = stack.get_local<str>(mut app, title_key(id), "")
+    let body = stack.get_local<str>(mut app, body_key(id), "")
+    let base_rev = stack.get_local<i64>(mut app, rev_key(id), 0)
     let store = stack.optimistic_store(mut app)
     let note_args = actors.board.NoteArgs { id: id.clone() }
-    let expected_revision: i64 = if api.board.read_note(store, board_key, note_args.clone()) is .Some(.Some(row)) {
+    let cached_rev: i64 = if api.board.read_note(store, board_key, note_args) is .Some(.Some(row)) {
         let next_row: Option<actors.board.NoteRow> = .Some(actors.board.NoteRow {
             id: row.id.clone(),
             title: title.clone(),
@@ -72,6 +90,10 @@ priv fn save_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
         row.revision
     } else {
         0
+    }
+    let expected_revision = if base_rev > 0 { base_rev } else { cached_rev }
+    if expected_revision > 0 && expected_revision == cached_rev {
+        let _ = stack.set_local<i64>(mut app, rev_key(id), expected_revision + 1)
     }
     patch_detail_save(mut store, board_key)
     let stack.OptimisticStore { patches, .. } = move store
@@ -157,8 +179,8 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
     let board_key = cx.key.clone()
     let id = cx.param_or("id", "")
     let note = api.board.note(mut cx, board_key, actors.board.NoteArgs { id: id.clone() })
-    let edit_title = cx.local<str>("edit_title", "")
-    let edit_body = cx.local<str>("edit_body", "")
+    let edit_title = cx.local<str>(title_key(id), "")
+    let edit_body = cx.local<str>(body_key(id), "")
 
     let nav = bloodui.div().flex().flex_row().items_center().gap(8.0)
         .child(button("nav-home", "Back", 68.0, 0x374151, go_home))
@@ -191,8 +213,8 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
                 .child(bloodui.text("Author: ${row.author} | Updated by: ${row.updated_by} | Rev: ${row.revision} | $pin_tag").font_size(bloodui.px(12.0)).text_color(bloodui.rgb(0x94a3b8)))
                 .child(
                     bloodui.div().flex().flex_row().gap(8.0)
-                        .child(input_box("input-edit-title", "Edit Title", edit_title, cx.is_focused("edit_title"), 200.0, focus_edit_title))
-                        .child(input_box("input-edit-body", "Edit Body", edit_body, cx.is_focused("edit_body"), 240.0, focus_edit_body)),
+                        .child(input_box("input-edit-title", "Edit Title", edit_title, cx.is_focused(title_key(id)), 200.0, focus_edit_title))
+                        .child(input_box("input-edit-body", "Edit Body", edit_body, cx.is_focused(body_key(id)), 240.0, focus_edit_body)),
                 )
                 .child(
                     bloodui.div().flex().flex_row().gap(8.0)

@@ -110,8 +110,9 @@ test "dynamic note detail route binds :id param, renders note, and emits optimis
     ]
     let params: Vec<stack.RouteParam> = [stack.RouteParam { key: "id", value: "welcome" }]
     let local: Vec<stack.LocalEntry> = [
-        stack.LocalEntry { key: "edit_title", value: std.json.encode("Welcome v4") },
-        stack.LocalEntry { key: "edit_body", value: std.json.encode("Updated body") },
+        stack.LocalEntry { key: "edit_title:welcome", value: std.json.encode("Welcome v4") },
+        stack.LocalEntry { key: "edit_body:welcome", value: std.json.encode("Updated body") },
+        stack.LocalEntry { key: "edit_rev:welcome", value: std.json.encode(3) },
     ]
     let first = stack.run_route_with_params(
         stack.ClientRequest {
