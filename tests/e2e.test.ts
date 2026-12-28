@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createClient } from 'rivetkit/client'
-import { runBloodCheck, runDeploy, startEngine, startHost, verifyEnvSeparation } from '../cli/stack'
+import { checkProjectSql, runBloodCheck, runDeploy, startEngine, startHost, verifyEnvSeparation } from '../cli/stack'
 import { loadWasm } from '../web/abi.js'
 
 const root = resolve(import.meta.dir, '..')
@@ -425,11 +425,100 @@ test('the client bundle renders multi-query routes, emits wanted subs and typed 
   expect(missing.diagnostic.code).toBe('not_found')
 })
 
-test('cli blood check returns structured diagnostics result', async () => {
+test('cli blood check and SQL schema check return empty diagnostics on valid project', async () => {
+  expect(checkProjectSql(root)).toEqual([])
   const checked = await runBloodCheck(false)
   expect(checked.ok).toBe(true)
   expect(checked.diagnostics).toEqual([])
 })
+
+test('row-level /api/sync invalidation only reruns queries whose predicate matches the write', async () => {
+  const isoKey = `row-inv-${Date.now()}`
+  const ws = new WebSocket(`${host.url.replace('http', 'ws')}/api/sync?token=${secret}`)
+  const messages: Array<{ op: string; version: number; updates: Array<{ id: string; data: string; error: string }> }> = []
+  let wake: (() => void) | null = null
+  ws.onmessage = (event) => {
+    messages.push(JSON.parse(String(event.data)))
+    wake?.()
+    wake = null
+  }
+  const waitFor = async (predicate: () => boolean, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for row-level sync transition')
+      await new Promise<void>((resolve) => {
+        wake = resolve
+        setTimeout(resolve, 100)
+      })
+    }
+  }
+  await new Promise((done) => (ws.onopen = done))
+
+  const latest = new Map<string, string>()
+  const apply = () => {
+    while (messages.length > 0) {
+      const msg = messages.shift()!
+      if (msg.op === 'transition') {
+        for (const u of msg.updates) latest.set(u.id, u.data)
+      }
+    }
+  }
+
+  const addArgs = JSON.stringify({ limit: 5, filter: 'add' })
+  const subArgs = JSON.stringify({ limit: 5, filter: 'sub' })
+  const addSub = { id: `counter/${isoKey}/recent/${addArgs}`, actor: 'counter', key: isoKey, query: 'recent', args: addArgs }
+  const subSub = { id: `counter/${isoKey}/recent/${subArgs}`, actor: 'counter', key: isoKey, query: 'recent', args: subArgs }
+
+  ws.send(JSON.stringify({ op: 'modify', add: [addSub, subSub], remove: [] }))
+  await waitFor(() => {
+    apply()
+    return latest.has(addSub.id) && latest.has(subSub.id)
+  })
+  await Bun.sleep(200)
+
+  const rivet = createClient({ endpoint: `http://127.0.0.1:${ports.engine}`, token: 'admin', namespace: 'default' }) as any
+  const handle = rivet.counter.getOrCreate([isoKey])
+  const beforeAdd = (await handle.inspectQueryCount('recent', addArgs)) as number
+  const beforeSub = (await handle.inspectQueryCount('recent', subArgs)) as number
+
+  const addRes = await fetch(`${host.url}/api/actors/counter/${isoKey}`, {
+    method: 'POST',
+    headers: authorized,
+    body: JSON.stringify({ action: { Add: { by: 3 } } }),
+  })
+  expect(addRes.status).toBe(200)
+
+  await waitFor(() => {
+    apply()
+    return JSON.parse(latest.get(addSub.id) ?? '[]').length === 1
+  })
+  await Bun.sleep(200)
+
+  const afterAdd_addCount = (await handle.inspectQueryCount('recent', addArgs)) as number
+  const afterAdd_subCount = (await handle.inspectQueryCount('recent', subArgs)) as number
+  expect(afterAdd_addCount).toBe(beforeAdd + 1)
+  expect(afterAdd_subCount).toBe(beforeSub)
+
+  const subRes = await fetch(`${host.url}/api/actors/counter/${isoKey}`, {
+    method: 'POST',
+    headers: authorized,
+    body: JSON.stringify({ action: { Add: { by: -1 } } }),
+  })
+  expect(subRes.status).toBe(200)
+
+  await waitFor(() => {
+    apply()
+    return JSON.parse(latest.get(subSub.id) ?? '[]').length === 1
+  })
+  await Bun.sleep(200)
+
+  const afterSub_addCount = (await handle.inspectQueryCount('recent', addArgs)) as number
+  const afterSub_subCount = (await handle.inspectQueryCount('recent', subArgs)) as number
+  expect(afterSub_addCount).toBe(afterAdd_addCount)
+  expect(afterSub_subCount).toBe(beforeSub + 1)
+
+  ws.close()
+}, 30_000)
 
 test('scheduled jobs execute after delay_ms and crons.blood ticks recurring jobs', async () => {
   const schedKey = `sched-${Date.now()}`

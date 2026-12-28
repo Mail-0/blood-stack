@@ -2,6 +2,18 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
+import {
+  checkActorSql,
+  checkProjectSql,
+  diffSchemaMigrations,
+  generateDbBlood,
+  generateMigrationFile,
+  loadSchemaFile,
+  parseSchemaSource,
+} from './db'
+import { runDeployPipeline, type DeployResult } from './deploy'
+
+export { checkActorSql, checkProjectSql, diffSchemaMigrations, generateDbBlood, generateMigrationFile, loadSchemaFile, parseSchemaSource }
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 let root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
@@ -47,6 +59,7 @@ type QueryDef = {
   name: string
   argType: string | null
   returnType: string
+  readsState: boolean
 }
 
 const BUILTIN_TYPES = new Set(['Vec', 'Option', 'Result', 'Map', 'Set'])
@@ -59,6 +72,42 @@ function qualifyType(raw: string, actor: string): string {
   })
 }
 
+function detectQueryReadsState(src: string, bodyStart: number, ctxParamName: string): boolean {
+  const openBrace = src.indexOf('{', bodyStart)
+  if (openBrace === -1) return true
+  let depth = 0
+  let closeBrace = -1
+  let inString = false
+  for (let i = openBrace; i < src.length; i++) {
+    const ch = src[i]
+    if (inString) {
+      if (ch === '\\') i++
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '{') depth++
+    else if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        closeBrace = i
+        break
+      }
+    }
+  }
+  if (closeBrace === -1) return true
+  const body = src.slice(openBrace + 1, closeBrace)
+  const identRe = new RegExp(`\\b${ctxParamName}\\b(?:\\.([a-zA-Z_][a-zA-Z0-9_]*))?`, 'g')
+  for (const m of body.matchAll(identRe)) {
+    const field = m[1]
+    if (!field || field === 'state') return true
+  }
+  return false
+}
+
 function parseActorQueries(actor: string): QueryDef[] {
   const src = readFileSync(join(root, `app/actors/${actor}.blood`), 'utf8')
   const out: QueryDef[] = []
@@ -69,12 +118,15 @@ function parseActorQueries(actor: string): QueryDef[] {
       .split(',')
       .map((p) => p.trim())
       .filter((p) => p.length > 0)
+    const firstParamMatch = params[0]?.match(/^(?:mut\s+)?([a-z_][a-z0-9_]*)\s*:/)
+    const ctxName = firstParamMatch?.[1] ?? 'ctx'
     let argType: string | null = null
     if (params.length >= 2) {
       const colon = params[1].indexOf(':')
       if (colon !== -1) argType = qualifyType(params[1].slice(colon + 1), actor)
     }
-    out.push({ name, argType, returnType: qualifyType(rawReturn, actor) })
+    const readsState = detectQueryReadsState(src, (match.index ?? 0) + match[0].length, ctxName)
+    out.push({ name, argType, returnType: qualifyType(rawReturn, actor), readsState })
   }
   return out
 }
@@ -170,6 +222,18 @@ export function generate() {
   const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
   const actorActions = Object.fromEntries(actors.map((a) => [a, parseActorActions(a)]))
   const queriesManifest = Object.fromEntries(actors.map((a) => [a, actorQueries[a].map((q) => q.name)]))
+  const queryMeta = Object.fromEntries(
+    actors.map((a) => [a, Object.fromEntries(actorQueries[a].map((q) => [q.name, { readsState: q.readsState }]))]),
+  )
+  const loadedSchema = loadSchemaFile(root)
+  const schemaManifest =
+    loadedSchema.schema && loadedSchema.diagnostics.length === 0
+      ? {
+          tables: Object.fromEntries(
+            loadedSchema.schema.tables.map((t) => [t.name, t.columns.map((c) => c.name)]),
+          ),
+        }
+      : { tables: {} }
   const actionsManifest = Object.fromEntries(actors.map((a) => [a, actorActions[a].map((q) => q.name)]))
   const hasCrons = existsSync(join(root, 'app/crons.blood'))
   mkdirSync(join(root, 'gen'), { recursive: true })
@@ -186,11 +250,14 @@ export function generate() {
   writeFileSync(
     join(root, 'gen/manifest.json'),
     JSON.stringify(
-      { actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest, actions: actionsManifest, hasCrons },
+      { actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest, queryMeta, schema: schemaManifest, actions: actionsManifest, hasCrons },
       null,
       2,
     ),
   )
+  if (loadedSchema.schema && loadedSchema.diagnostics.length === 0) {
+    writeFileSync(join(root, 'gen/db.blood'), generateDbBlood(loadedSchema.schema))
+  }
   for (const actor of actors) {
     const queries = actorQueries[actor]
     const queryFns = queries
@@ -270,6 +337,30 @@ ${arms}${arms ? '\n' : ''}            _ => stack.refuse_diag("unknown_action", "
         }`
     })
     .join('\n')
+  const hasSchema = existsSync(join(root, 'app/db/schema.blood'))
+  const schemaArm = hasSchema
+    ? `    if req.actor == "__schema" {
+        return stack.Response {
+            ok: true,
+            error: "",
+            state: std.json.encode(stack.schema_ddl(db.schema())),
+            writes: [],
+            pending_query: .None,
+            pending_call: .None,
+            diagnostic: .None,
+        }
+    }`
+    : `    if req.actor == "__schema" {
+        return stack.Response {
+            ok: true,
+            error: "",
+            state: "[]",
+            writes: [],
+            pending_query: .None,
+            pending_call: .None,
+            diagnostic: .None,
+        }
+    }`
   const cronsArm = hasCrons
     ? `    if req.actor == "__crons" {
         return stack.run_crons(crons.register)
@@ -304,6 +395,7 @@ ${actionDispatchArms}
 }
 
 priv fn dispatch(req: stack.Request) -> stack.Response {
+${schemaArm}
 ${cronsArm}
     if req.action_name != "" {
         return dispatch_action(req)
@@ -513,7 +605,7 @@ export function normalizeBloodDiagnostics(rawStdout: string, rawStderr: string):
   return out
 }
 
-export async function runBloodCheck(jsonMode: boolean): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+export async function runBloodCheck(jsonMode: boolean, quiet = false): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
   const proc = Bun.spawn(['blood', 'check', '--json'], {
     cwd: root,
     env: bloodEnv(),
@@ -526,12 +618,14 @@ export async function runBloodCheck(jsonMode: boolean): Promise<{ ok: boolean; d
     proc.exited,
   ])
   const diagnostics = code === 0 ? [] : normalizeBloodDiagnostics(stdout, stderr)
-  if (jsonMode) {
-    console.log(JSON.stringify({ ok: code === 0, stage: 'check', diagnostics }))
-  } else if (code !== 0) {
-    for (const d of diagnostics) {
-      const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
-      console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+  if (!quiet) {
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: code === 0, stage: 'check', diagnostics }))
+    } else if (code !== 0) {
+      for (const d of diagnostics) {
+        const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+        console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+      }
     }
   }
   return { ok: code === 0, diagnostics }
@@ -546,6 +640,7 @@ async function runBloodBuildTarget(
   stage: string,
   args: string[],
   jsonMode = false,
+  quiet = false,
 ): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
   const proc = Bun.spawn(
     ['blood', 'build', ...args, ...(jsonMode ? ['--json'] : [])],
@@ -558,31 +653,34 @@ async function runBloodBuildTarget(
   ])
   if (code !== 0) {
     const diagnostics = normalizeBloodDiagnostics(stdout, stderr)
-    if (jsonMode) {
-      console.log(JSON.stringify({ ok: false, stage, diagnostics }))
-    } else {
-      if (stderr) process.stderr.write(stderr)
-      if (stdout) process.stdout.write(stdout)
+    if (!quiet) {
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: false, stage, diagnostics }))
+      } else {
+        if (stderr) process.stderr.write(stderr)
+        if (stdout) process.stdout.write(stdout)
+      }
     }
     return { ok: false, diagnostics }
   }
-  if (!jsonMode) {
+  if (!jsonMode && !quiet) {
     if (stdout) process.stdout.write(stdout)
     if (stderr) process.stderr.write(stderr)
   }
   return { ok: true, diagnostics: [] }
 }
 
-async function buildWasm(jsonMode = false, emitSuccess = true): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
+async function buildWasm(jsonMode = false, emitSuccess = true, quiet = false): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
   for (const side of ['server', 'client']) {
     const result = await runBloodBuildTarget(
       `build:${side}`,
       [`gen.${side}`, '--target', 'wasm32', '--emit', 'cdylib', '-o', `gen/${side}.wasm`],
       jsonMode,
+      quiet,
     )
     if (!result.ok) return result
   }
-  if (jsonMode && emitSuccess) {
+  if (jsonMode && emitSuccess && !quiet) {
     console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
   }
   return { ok: true, diagnostics: [] }
@@ -649,6 +747,12 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
 
 async function runDev(jsonMode: boolean) {
   const ports = { engine: 6420, runner: 6421, gateway: 8787 }
+  const sqlDiags = checkProjectSql(root)
+  if (sqlDiags.length > 0) {
+    if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sqlDiags }))
+    else for (const d of sqlDiags) console.error(`[${d.source}:${d.code}] ${d.file ? `${d.file}:${d.line ?? 0}: ` : ''}${d.message}`)
+    throw new Error('initial sql check failed')
+  }
   const initial = await buildWasm(jsonMode)
   if (!initial.ok) throw new Error('initial wasm build failed')
   await startEngine('blood-stack-dev', ports.engine)
@@ -672,6 +776,12 @@ async function runDev(jsonMode: boolean) {
     try {
       if (kind === 'wasm') {
         generate()
+        const sqlDiags = checkProjectSql(root)
+        if (sqlDiags.length > 0) {
+          if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sqlDiags }))
+          else for (const d of sqlDiags) console.error(`[${d.source}:${d.code}] ${d.file ? `${d.file}:${d.line ?? 0}: ` : ''}${d.message}`)
+          return
+        }
         const checked = await runBloodCheck(jsonMode)
         if (!checked.ok) return
         const built = await buildWasm(jsonMode)
@@ -804,271 +914,14 @@ export function verifyEnvSeparation(checkWasm = false): Diagnostic[] {
   return diagnostics
 }
 
-export async function runDeploy(args: string[], jsonMode: boolean): Promise<{ ok: boolean; diagnostics: Diagnostic[] }> {
-  const dryRun = args.includes('--dry-run')
-  const allowLocal = args.includes('--allow-local')
-  const allowAnonymous = args.includes('--allow-anonymous')
-  const diagnostics: Diagnostic[] = []
-
-  const checked = await runBloodCheck(false)
-  if (!checked.ok) {
-    diagnostics.push(...checked.diagnostics)
-  }
-
-  const built = await buildWasm(false, false)
-  if (!built.ok) {
-    diagnostics.push(...built.diagnostics)
-  }
-
-  diagnostics.push(...verifyEnvSeparation(true))
-
-  const rawEndpoint = process.env.RIVET_ENDPOINT ?? ''
-  let parsedEndpoint: URL | null = null
-  if (!rawEndpoint) {
-    diagnostics.push({
-      source: 'cli',
-      severity: 'error',
-      code: 'missing_rivet_endpoint',
-      message: 'RIVET_ENDPOINT must be set for deploy (e.g. https://<namespace>:<token>@api.rivet.gg)',
-    })
-  } else {
-    try {
-      parsedEndpoint = new URL(rawEndpoint)
-      const isLocal = parsedEndpoint.hostname === '127.0.0.1' || parsedEndpoint.hostname === 'localhost'
-      if (isLocal && !allowLocal) {
-        diagnostics.push({
-          source: 'cli',
-          severity: 'error',
-          code: 'local_rivet_endpoint',
-          message: 'RIVET_ENDPOINT points to localhost; pass --allow-local to override',
-        })
-      }
-      if (decodeURIComponent(parsedEndpoint.password) === 'admin' && !allowLocal) {
-        diagnostics.push({
-          source: 'cli',
-          severity: 'error',
-          code: 'default_rivet_token',
-          message: 'RIVET_ENDPOINT uses the default dev token; configure a production Rivet Cloud token',
-        })
-      }
-    } catch {
-      diagnostics.push({
-        source: 'cli',
-        severity: 'error',
-        code: 'invalid_rivet_endpoint',
-        message: 'RIVET_ENDPOINT is not a valid URL',
-      })
-    }
-  }
-
-  const runnerUrl = process.env.STACK_RUNNER_URL ?? ''
-  if (!runnerUrl) {
-    diagnostics.push({
-      source: 'cli',
-      severity: 'error',
-      code: 'missing_runner_url',
-      message: 'STACK_RUNNER_URL must be set to the public URL of your host (e.g. https://app.example.com)',
-    })
-  } else if (!runnerUrl.startsWith('https://') && !allowLocal) {
-    diagnostics.push({
-      source: 'cli',
-      severity: 'error',
-      code: 'insecure_runner_url',
-      message: 'STACK_RUNNER_URL must use https:// in production (pass --allow-local to override)',
-    })
-  }
-
-  const deploySecrets: Record<string, string> = {}
-  const secretsDir = process.env.STACK_SECRETS_DIR
-  if (secretsDir && existsSync(secretsDir)) {
-    for (const entry of readdirSync(secretsDir)) {
-      if (!/^[A-Z0-9_]+$/.test(entry)) continue
-      const full = join(secretsDir, entry)
-      if (!statSync(full).isFile()) continue
-      deploySecrets[entry] = readFileSync(full, 'utf8').trim()
-    }
-  }
-  const secretsFile = process.env.STACK_SECRETS_FILE
-  if (secretsFile && existsSync(secretsFile)) {
-    const raw = readFileSync(secretsFile, 'utf8').trim()
-    if (raw.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(raw) as Record<string, unknown>
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === 'string') deploySecrets[k] = v
-        }
-      } catch {}
-    } else {
-      for (const line of raw.split('\n')) {
-        const trimmed = line.trim()
-        if (!trimmed || trimmed.startsWith('#')) continue
-        const eq = trimmed.indexOf('=')
-        if (eq === -1) continue
-        const k = trimmed.slice(0, eq).trim()
-        const v = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '')
-        if (k) deploySecrets[k] = v
-      }
-    }
-  }
-  const effectiveToken = process.env.STACK_AUTH_TOKEN || deploySecrets.STACK_AUTH_TOKEN || ''
-  const effectiveSecret = process.env.STACK_AUTH_SECRET || deploySecrets.STACK_AUTH_SECRET || ''
-  const effectiveUsersRaw = process.env.STACK_USERS || deploySecrets.STACK_USERS || ''
-  let hasValidUsers = false
-  if (effectiveUsersRaw) {
-    try {
-      const parsedUsers = JSON.parse(effectiveUsersRaw)
-      hasValidUsers =
-        Array.isArray(parsedUsers) &&
-        parsedUsers.some(
-          (u) =>
-            u &&
-            typeof u === 'object' &&
-            typeof (u as { username?: unknown }).username === 'string' &&
-            Boolean((u as { username: string }).username) &&
-            typeof (u as { password?: unknown }).password === 'string' &&
-            Boolean((u as { password: string }).password),
-        )
-    } catch {}
-  }
-  const hasAuth = Boolean(effectiveToken) || (Boolean(effectiveSecret) && hasValidUsers)
-  if (!hasAuth && !allowAnonymous) {
-    diagnostics.push({
-      source: 'cli',
-      severity: 'error',
-      code: 'missing_auth_config',
-      message:
-        'configure STACK_AUTH_TOKEN or both STACK_AUTH_SECRET and non-empty STACK_USERS (via env or secret store) before deploying, or pass --allow-anonymous',
-    })
-  }
-
-  if (diagnostics.length > 0) {
-    if (jsonMode) {
-      console.log(JSON.stringify({ ok: false, stage: 'deploy', dryRun, diagnostics }))
-    } else {
-      for (const d of diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
-    }
-    return { ok: false, diagnostics }
-  }
-
-  const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as {
-    actors: string[]
-    routes: string[]
-    routePatterns: string[]
-    migrations: string[]
-  }
-  const namespace = decodeURIComponent(parsedEndpoint!.username) || 'default'
-  const token = decodeURIComponent(parsedEndpoint!.password)
-  const origin = parsedEndpoint!.origin
-  const maxConcurrent = Number(process.env.STACK_MAX_CONCURRENT_ACTORS ?? 100)
-  const minRunners = Number(process.env.STACK_MIN_RUNNERS ?? 1)
-  const maxRunners = Number(process.env.STACK_MAX_RUNNERS ?? 10)
-  const runnerHeaders = process.env.STACK_RUNNER_HEADERS
-    ? (JSON.parse(process.env.STACK_RUNNER_HEADERS) as Record<string, string>)
-    : {}
-  const serverless = {
-    url: `${runnerUrl.replace(/\/$/, '')}/api/rivet`,
-    headers: runnerHeaders,
-    request_lifespan: 900,
-    drain_grace_period: 60,
-    max_concurrent_actors: maxConcurrent,
-    slots_per_runner: maxConcurrent,
-    min_runners: minRunners,
-    max_runners: maxRunners,
-    runners_margin: 0,
-  }
-
-  const deployDir = join(root, 'gen/deploy')
-  mkdirSync(deployDir, { recursive: true })
-  const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/server.wasm'))).digest('hex')
-  const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/client.wasm'))).digest('hex')
-
-  const runnerConfig = {
-    namespace,
-    endpoint: origin,
-    actors: manifest.actors,
-    serverless,
-  }
-  writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
-
-  const relProject = root === frameworkRoot ? '' : relative(frameworkRoot, root).replaceAll('\\', '/')
-  const projectPrefix = relProject && !relProject.startsWith('..') ? `${relProject}/` : ''
-  const projectEnvLine = projectPrefix ? `ENV STACK_PROJECT_DIR=/app/${relProject}\n` : ''
-  const dockerfile = `FROM oven/bun:1-slim
-WORKDIR /app
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production
-COPY host ./host
-COPY web ./web
-COPY ${projectPrefix}app/db/migrations ./${projectPrefix}app/db/migrations
-COPY ${projectPrefix}gen/server.wasm ${projectPrefix}gen/client.wasm ${projectPrefix}gen/manifest.json ./${projectPrefix}gen/
-${projectEnvLine}ENV STACK_PROD=1
-ENV STACK_HOST=0.0.0.0
-ENV STACK_PORT=8787
-ENV STACK_RUNNER_PORT=6421
-EXPOSE 8787 6421
-CMD ["bun", "host/host.ts"]
-`
-  writeFileSync(join(deployDir, 'Dockerfile'), dockerfile)
-
-  const deployManifest = {
-    target: 'rivet-cloud',
-    endpoint: origin,
-    namespace,
-    runnerUrl: serverless.url,
-    actors: manifest.actors,
-    routePatterns: manifest.routePatterns,
-    migrations: manifest.migrations,
-    checksums: {
-      'gen/server.wasm': serverHash,
-      'gen/client.wasm': clientHash,
-    },
-  }
-  writeFileSync(join(deployDir, 'deploy.json'), JSON.stringify(deployManifest, null, 2))
-
-  const artifacts = ['gen/deploy/rivet-runner.json', 'gen/deploy/Dockerfile', 'gen/deploy/deploy.json']
-
-  if (!dryRun) {
-    const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
-    const dcRes = await fetch(`${origin}/datacenters?namespace=${encodeURIComponent(namespace)}`, { headers })
-    if (!dcRes.ok) {
-      const diag: Diagnostic = {
-        source: 'cli',
-        severity: 'error',
-        code: 'rivet_connect_failed',
-        message: `failed to reach Rivet endpoint ${origin}: HTTP ${dcRes.status}`,
-      }
-      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'deploy', dryRun, diagnostics: [diag] }))
-      else console.error(`[cli:${diag.code}] ${diag.message}`)
-      return { ok: false, diagnostics: [diag] }
-    }
-    const listed = (await dcRes.json()) as { datacenters?: { name: string }[] }
-    const dcNames = listed.datacenters?.map((dc) => dc.name) ?? ['default']
-    const putRes = await fetch(`${origin}/runner-configs/default?namespace=${encodeURIComponent(namespace)}`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ datacenters: Object.fromEntries(dcNames.map((dc) => [dc, { serverless }])) }),
-    })
-    if (!putRes.ok) {
-      const diag: Diagnostic = {
-        source: 'cli',
-        severity: 'error',
-        code: 'runner_registration_failed',
-        message: `runner registration failed: HTTP ${putRes.status} ${await putRes.text()}`,
-      }
-      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'deploy', dryRun, diagnostics: [diag] }))
-      else console.error(`[cli:${diag.code}] ${diag.message}`)
-      return { ok: false, diagnostics: [diag] }
-    }
-  }
-
-  if (jsonMode) {
-    console.log(JSON.stringify({ ok: true, stage: 'deploy', dryRun, endpoint: origin, namespace, artifacts, diagnostics: [] }))
-  } else {
-    console.log(
-      `${dryRun ? 'dry-run deploy ready' : 'deployed runner config'} (${origin}, namespace=${namespace})\nartifacts: ${artifacts.join(', ')}`,
-    )
-  }
-  return { ok: true, diagnostics: [] }
+export async function runDeploy(args: string[], jsonMode: boolean): Promise<DeployResult> {
+  return runDeployPipeline(args, jsonMode, {
+    runBloodCheck,
+    buildWasm,
+    verifyEnvSeparation,
+    checkProjectSql: () => checkProjectSql(root),
+    projectRoot: root,
+  })
 }
 
 async function main(args: string[]) {
@@ -1088,15 +941,33 @@ async function main(args: string[]) {
   const command = positional[0]
   generate()
   if (command === 'check') {
-    const result = await runBloodCheck(jsonMode)
+    const sqlDiags = checkProjectSql(root)
     const sepDiags = verifyEnvSeparation(false)
-    if (sepDiags.length > 0) {
-      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sepDiags }))
-      else for (const d of sepDiags) console.error(`[${d.source}:${d.code}] ${d.file}:${d.line}: ${d.message}`)
+    const preDiags = [...sqlDiags, ...sepDiags]
+    const result = await runBloodCheck(false)
+    const allDiags = [...preDiags, ...result.diagnostics]
+    const ok = result.ok && preDiags.length === 0
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok, stage: 'check', diagnostics: allDiags }))
+    } else if (!ok) {
+      for (const d of allDiags) {
+        const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+        console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+      }
+    }
+    if (!ok) process.exit(1)
+  } else if (command === 'build') {
+    const sqlDiags = checkProjectSql(root)
+    if (sqlDiags.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'build', diagnostics: sqlDiags }))
+      else {
+        for (const d of sqlDiags) {
+          const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+          console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+        }
+      }
       process.exit(1)
     }
-    if (!result.ok) process.exit(1)
-  } else if (command === 'build') {
     const built = await buildWasm(jsonMode, false)
     if (!built.ok) process.exit(1)
     const sepDiags = verifyEnvSeparation(true)
@@ -1110,12 +981,73 @@ async function main(args: string[]) {
     if (jsonMode) {
       console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
     }
+  } else if (command === 'db') {
+    const sub = args.filter((a) => !a.startsWith('-'))[1]
+    const loaded = loadSchemaFile(root)
+    if (!loaded.schema) {
+      const diag: Diagnostic = {
+        source: 'db',
+        severity: 'error',
+        code: 'schema_not_found',
+        message: 'app/db/schema.blood not found',
+        file: 'app/db/schema.blood',
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'db', diagnostics: [diag] }))
+      else console.error(`[db:schema_not_found] ${diag.message}`)
+      process.exit(1)
+    }
+    if (loaded.diagnostics.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'db', diagnostics: loaded.diagnostics }))
+      else for (const d of loaded.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      process.exit(1)
+    }
+    const migrationsDir = join(root, 'app/db/migrations')
+    if (sub === 'diff') {
+      const diff = diffSchemaMigrations(loaded.schema, migrationsDir)
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: true, stage: 'db:diff', ...diff }))
+      } else {
+        if (diff.inSync) {
+          console.log('schema and migrations are in sync')
+        } else {
+          for (const stmt of diff.statements) console.log(stmt)
+          for (const d of diff.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+        }
+      }
+    } else if (sub === 'generate') {
+      const slug = args.filter((a) => !a.startsWith('-'))[2] ?? 'schema_update'
+      const result = generateMigrationFile(loaded.schema, migrationsDir, slug)
+      const hasErrors = result.diagnostics.some((d) => d.severity === 'error')
+      if (result.created) generate()
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: !hasErrors, stage: 'db:generate', ...result }))
+      } else if (hasErrors) {
+        for (const d of result.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      } else if (result.created) {
+        console.log(`generated app/db/migrations/${result.file}`)
+      } else {
+        console.log('schema and migrations are already in sync')
+        for (const d of result.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      }
+      if (hasErrors) process.exit(1)
+    } else {
+      console.error('usage: stack db <diff|generate [name]> [--json]')
+      process.exit(2)
+    }
   } else if (command === 'dev') {
     await runDev(jsonMode)
   } else if (command === 'deploy') {
     const deployed = await runDeploy(args, jsonMode)
     if (!deployed.ok) process.exit(1)
   } else if (command === 'test') {
+    const sqlDiags = checkProjectSql(root)
+    if (sqlDiags.length > 0) {
+      for (const d of sqlDiags) {
+        const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+        console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+      }
+      process.exit(1)
+    }
     const built = await buildWasm(false)
     if (!built.ok) process.exit(1)
     const sepDiags = verifyEnvSeparation(true)
@@ -1133,7 +1065,7 @@ async function main(args: string[]) {
     }
     await sh(['bun', 'test', './tests/'])
   } else {
-    console.error('usage: stack <dev|build|check|test|deploy> [--json] [--dry-run]')
+    console.error('usage: stack <dev|build|check|test|deploy|db> [--json] [--dry-run]')
     process.exit(2)
   }
 }

@@ -7,6 +7,13 @@ import { actor, setup, UserError } from 'rivetkit'
 import { createClient } from 'rivetkit/client'
 import { db } from 'rivetkit/db'
 import { loadWasm } from '../web/abi.js'
+import {
+  extractReadAccess,
+  extractWriteEffects,
+  isQueryAffectedByWrites,
+  type ReadAccess,
+  type WriteEffect,
+} from './invalidation'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 const root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
@@ -16,6 +23,8 @@ const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8'
   routePatterns?: string[]
   envKeys: string[]
   queries?: Record<string, string[]>
+  queryMeta?: Record<string, Record<string, { readsState: boolean }>>
+  schema?: { tables?: Record<string, string[]> }
   actions?: Record<string, string[]>
   hasCrons?: boolean
 }
@@ -879,7 +888,11 @@ const stackActor = (name: string) =>
         }
       },
     }),
-    createVars: () => ({ queue: Promise.resolve() as Promise<unknown>, stateJson: null as string | null }),
+    createVars: () => ({
+      queue: Promise.resolve() as Promise<unknown>,
+      stateJson: null as string | null,
+      queryExecCounts: new Map<string, number>(),
+    }),
     onWake: async (c) => {
       const pending = (await c.db.execute(
         "SELECT id, run_at FROM _stack_scheduled_jobs WHERE status = 'pending'",
@@ -1028,13 +1041,18 @@ const stackActor = (name: string) =>
                 logDiagnostic(diagnostic)
                 throw new UserError('db_write_failed', { code: 'db_write_failed', metadata: { diagnostic } })
               }
+              const stateChanged = res.state !== currentState
               for (const row of scheduledRows) {
                 await c.schedule.after(row.delayMs, 'runScheduledJob', row.id)
               }
               c.vars.stateJson = res.state
               c.state.json = res.state
               c.broadcast('state', res.state)
-              c.broadcast('changed', { stateChanged: true, tables: extractWriteTables(res.writes) })
+              c.broadcast('changed', {
+                stateChanged,
+                tables: extractWriteTables(res.writes),
+                writes: extractWriteEffects(res.writes, manifest.schema?.tables ?? {}),
+              })
             }
             return res.state
           }
@@ -1084,7 +1102,13 @@ const stackActor = (name: string) =>
           const callResults: CallResult[] = []
           const storageResults: StorageResult[] = []
           const tablesRead = new Set<string>()
+          const reads: ReadAccess[] = []
           const actorsRead = new Set<string>()
+          const readsState = manifest.queryMeta?.[name]?.[queryName]?.readsState ?? true
+          if (process.env.STACK_INSPECT === '1') {
+            const execKey = `${queryName}:${queryArgs}`
+            c.vars.queryExecCounts.set(execKey, (c.vars.queryExecCounts.get(execKey) ?? 0) + 1)
+          }
 
           for (let step = 0; step < MAX_EFFECT_STEPS; step++) {
             const res = reduce({
@@ -1112,6 +1136,9 @@ const stackActor = (name: string) =>
 
             if (res.pending_query) {
               for (const tbl of extractReadTables(res.pending_query.sql)) tablesRead.add(tbl)
+              for (const access of extractReadAccess(res.pending_query.sql, res.pending_query.params)) {
+                reads.push(access)
+              }
               try {
                 const rows = await c.db.execute(res.pending_query.sql, ...res.pending_query.params)
                 queryResults.push(JSON.stringify(rows ?? []))
@@ -1174,7 +1201,7 @@ const stackActor = (name: string) =>
               continue
             }
 
-            return { data: res.state, tables: [...tablesRead], actors: [...actorsRead] }
+            return { data: res.state, tables: [...tablesRead], reads, readsState, actors: [...actorsRead] }
           }
 
           const diagnostic = makeDiag('host', 'effect_limit_exceeded', `exceeded ${MAX_EFFECT_STEPS} effect steps`, name, actorKey)
@@ -1188,6 +1215,9 @@ const stackActor = (name: string) =>
         inspectRows: async (c: any, table: string) => {
           if (!/^[a-z_]+$/.test(table)) throw new UserError('invalid table', { code: 'invalid_table' })
           return await c.db.execute(`SELECT * FROM ${table}`)
+        },
+        inspectQueryCount: (c: any, queryName: string, queryArgs = '') => {
+          return c.vars.queryExecCounts.get(`${queryName}:${queryArgs}`) ?? 0
         },
       }),
     },
@@ -1453,11 +1483,13 @@ type QuerySub = { id: string; actor: string; key: string; query: string; args: s
 type ActiveSub = {
   sub: QuerySub
   tables: Set<string>
+  reads: ReadAccess[]
+  readsState: boolean
   actors: Set<string>
   lastData: string | null
   lastError: string | null
 }
-type ChangedEvent = { stateChanged: boolean; tables: string[] }
+type ChangedEvent = { stateChanged: boolean; tables: string[]; writes?: WriteEffect[] }
 
 type SyncSocketData = {
   kind: 'sync'
@@ -1494,11 +1526,9 @@ function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSock
     for (const [id, active] of data.subs) {
       const isPrimary = active.sub.actor === actorName && active.sub.key === actorKey
       if (isPrimary) {
-        const tableHit =
-          active.tables.has('*') ||
-          event.tables.includes('*') ||
-          event.tables.some((t) => active.tables.has(t))
-        if (event.stateChanged || tableHit) {
+        const stateHit = event.stateChanged && active.readsState
+        const dbHit = isQueryAffectedByWrites(active.reads, event.writes, event.tables)
+        if (stateHit || dbHit) {
           data.dirty.add(id)
           invalidated = true
         }
@@ -1565,10 +1595,14 @@ async function flushSync(socket: Bun.ServerWebSocket<WsData>, data: SyncSocketDa
               .runQuery(sub.query, sub.args, data.token)) as {
               data: string
               tables: string[]
+              reads?: ReadAccess[]
+              readsState?: boolean
               actors: string[]
             }
             if (data.closed || !data.subs.has(id)) return
             active.tables = new Set(result.tables)
+            active.reads = result.reads ?? []
+            active.readsState = result.readsState ?? true
             active.actors = new Set(result.actors)
             let newListener = ensureActorListener(socket, data, `${sub.actor}:${sub.key}`)
             for (const dep of active.actors) {
@@ -1938,6 +1972,8 @@ Bun.serve<WsData, never>({
         data.subs.set(sub.id, {
           sub,
           tables: new Set(),
+          reads: [],
+          readsState: true,
           actors: new Set(),
           lastData: null,
           lastError: null,

@@ -1,0 +1,29 @@
+namespace db
+
+pub fn schema() -> stack.Schema {
+    stack.Schema {
+        tables: [
+            stack.Table {
+                name: "counter_events",
+                columns: [
+                    stack.Column { name: "id", kind: .Int, primary_key: true, autoincrement: true },
+                    stack.Column { name: "action", kind: .Text },
+                    stack.Column { name: "count", kind: .Int },
+                    stack.Column { name: "user", kind: .Text },
+                ],
+                indexes: [],
+            },
+            stack.Table {
+                name: "audit_entries",
+                columns: [
+                    stack.Column { name: "id", kind: .Int, primary_key: true, autoincrement: true },
+                    stack.Column { name: "source_actor", kind: .Text },
+                    stack.Column { name: "source_key", kind: .Text },
+                    stack.Column { name: "summary", kind: .Text },
+                    stack.Column { name: "user", kind: .Text },
+                ],
+                indexes: [],
+            },
+        ],
+    }
+}

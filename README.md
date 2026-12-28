@@ -17,7 +17,9 @@ bun run dev      # engine + host on http://127.0.0.1:8787 with file watching
 bun run build    # wasm bundles and gen/native
 bun run check    # typecheck Blood + env separation check (pass -- --json for JSON diagnostics)
 bun run test     # blood tests (including the headless full-stack one), then bun tests
-bun run deploy -- --dry-run  # validate prod config and emit gen/deploy/ artifacts for Rivet Cloud
+bun run deploy -- --dry-run  # validate prod config and emit gen/deploy/ artifacts
+bun run deploy -- --target railway --image <repo:tag>  # build/push image, deploy to Railway, register Rivet runner, run live smoke check
+bun run deploy -- --target rivet-managed --image <repo:tag>  # build/push image and deploy to Rivet Cloud managed pool
 STACK_URL=http://127.0.0.1:8787 ./gen/native
 ```
 

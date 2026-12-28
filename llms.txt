@@ -10,7 +10,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - Scheduled jobs & crons: `ctx.scheduler.run_after(delay_ms, actor, key, action)` (persisted to `_stack_scheduled_jobs` + Rivet alarms) and `app/crons.blood` (`pub fn register(mut crons: stack.Crons)` calling `crons.every<Action>(name, interval_ms, actor, key, action)`)
 - File/blob storage & images: `ctx.storage` (`put_text`, `put_base64`, `get`, `get_url`, `delete`; local `.stack-storage/` in dev, S3/R2 via `STACK_S3_BUCKET` / `S3_BUCKET` in prod) and `cx.image(url, width, height, alt)` in routes (rendered on web canvas + BloodUI native)
 - New page: `app/routes/<name>.blood` or dynamic `app/routes/<dir>/[id].blood` with `view(mut cx: stack.ViewContext) -> bloodui.Div` and `keymap(key, actor_key) -> Option<stack.MutationCall>`
-- Table: `app/db/migrations/NNNN_name.sql` (checksum-tracked in `_stack_migrations`), write with `ctx.db.exec(sql, params)`, read typed rows with `ctx.db.query<Row>(sql, params)?`; actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction
+- Table/schema: declare tables, columns, and indexes in `app/db/schema.blood` (`stack.Schema`), diff/generate migrations with `bun run db:diff` / `bun run db:generate` (`app/db/migrations/NNNN_name.sql`, checksum-tracked in `_stack_migrations`), use generated `db.tables.*` typed row structs/helpers or `ctx.db.exec`/`ctx.db.query<Row>` (validated at compile time against `app/db/schema.blood`); actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction, and `/api/sync` uses row-level/key-predicate invalidation
 - Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?`, `ctx.actors.get<TargetState>(actor, key)?`, and `ctx.actors.query<R>(actor, key, query, args)?`
 - Navigation & route params: `stack.navigate(mut app, "/counters/alpha")`, `cx.param("id")` / `cx.param_or("id", fallback)` on both web and native BloodUI
 - Auth: `app/middleware.blood` (`authorize(env, token, session)`), read `ctx.auth.user`, `ctx.auth.user_id`, `ctx.auth.roles`, `ctx.auth.has_role("admin")`
@@ -20,9 +20,10 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 - `bun run dev` (watches `app/`, `stack/`, `host/` and reloads host on change)
 - `bun run build`
-- `bun run check` (add `-- --json` for structured JSON compiler diagnostics)
+- `bun run check` (runs compile-time SQL checking + `blood check` + env separation; add `-- --json` for structured JSON diagnostics)
+- `bun run db:diff` / `bun run db:generate` (diff `app/db/schema.blood` against `app/db/migrations/*.sql` and emit the next `NNNN_<name>.sql`)
 - `bun run test`
-- `bun run deploy` (validate prod config, emit `gen/deploy/`, register Rivet Cloud runner; supports `--dry-run`, `--allow-local`, `--allow-anonymous`)
+- `bun run deploy` (validate prod config, emit `gen/deploy/`, build/push Docker image, deploy to Railway or Rivet Cloud managed pools, register Rivet runner, and run live `/health` + `/api/sync` smoke check; supports `--target <rivet|docker|railway|rivet-managed>`, `--image <repo:tag>`, `--dry-run`, `--no-push`, `--no-build-image`, `--skip-smoke`, `--allow-local`, `--allow-anonymous`, `--json`)
 
 ## HTTP API
 
@@ -39,7 +40,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 ## Not there yet
 
-compile-time SQL checking, row-level SQL invalidation, OAuth/OIDC providers, cron expression syntax, signed direct-upload URLs.
+OAuth/OIDC providers, cron expression syntax, signed direct-upload URLs.
 
 ## Examples
 
