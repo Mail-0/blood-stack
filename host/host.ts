@@ -14,6 +14,7 @@ import {
   type ReadAccess,
   type WriteEffect,
 } from './invalidation'
+import { DashboardTracker, sanitizeScheduledJobRows, validateReadOnlySql } from './dashboard'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 const root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
@@ -97,6 +98,8 @@ function loadConfiguredUsers(): ConfiguredUser[] {
 }
 
 const isProd = process.env.STACK_PROD === '1' || process.env.NODE_ENV === 'production'
+const dashboardEnabled = process.env.STACK_DASHBOARD === '0' ? false : !isProd || process.env.STACK_DASHBOARD === '1'
+const dashboard = new DashboardTracker()
 const configuredUsers = loadConfiguredUsers()
 const sessionSecret =
   resolvedEnv.STACK_AUTH_SECRET || (configuredUsers.length > 0 && !isProd ? randomBytes(32).toString('hex') : '')
@@ -905,7 +908,9 @@ const stackActor = (name: string) =>
     actions: {
       dispatch: (c, action: string, credential: string, callChain: string[] = []) => {
         const run = c.vars.queue.then(async () => {
+          const startedAt = Date.now()
           const actorKey = c.key.join('/')
+          dashboard.recordActorKey(name, actorKey)
           const selfId = `${name}:${actorKey}`
           const currentState = await loadActorState(c)
           const session = verifySession(credential)
@@ -934,6 +939,18 @@ const stackActor = (name: string) =>
 
             if (!res.ok) {
               const diagnostic = res.diagnostic ?? makeDiag('wasm', res.error, res.error, name, actorKey)
+              if (action !== '') {
+                dashboard.recordMutation({
+                  actor: name,
+                  key: actorKey,
+                  action,
+                  ok: false,
+                  error: res.error,
+                  stateChanged: false,
+                  tables: [],
+                  durationMs: Date.now() - startedAt,
+                })
+              }
               throw new UserError(res.error, { code: res.error, metadata: { diagnostic } })
             }
 
@@ -1047,10 +1064,21 @@ const stackActor = (name: string) =>
               }
               c.vars.stateJson = res.state
               c.state.json = res.state
+              const writeTables = extractWriteTables(res.writes)
+              dashboard.recordMutation({
+                actor: name,
+                key: actorKey,
+                action,
+                ok: true,
+                error: '',
+                stateChanged,
+                tables: writeTables,
+                durationMs: Date.now() - startedAt,
+              })
               c.broadcast('state', res.state)
               c.broadcast('changed', {
                 stateChanged,
-                tables: extractWriteTables(res.writes),
+                tables: writeTables,
                 writes: extractWriteEffects(res.writes, manifest.schema?.tables ?? {}),
               })
             }
@@ -1095,6 +1123,7 @@ const stackActor = (name: string) =>
       runQuery: (c, queryName: string, queryArgs: string, credential: string, callChain: string[] = []) => {
         const run = c.vars.queue.then(async () => {
           const actorKey = c.key.join('/')
+          dashboard.recordActorKey(name, actorKey)
           const selfId = `${name}:${actorKey}`
           const currentState = await loadActorState(c)
           const session = verifySession(credential)
@@ -1211,6 +1240,101 @@ const stackActor = (name: string) =>
         c.vars.queue = run.catch(() => {})
         return run
       },
+      ...(dashboardEnabled && {
+        dashboardInspect: async (c: any) => {
+          const actorKey = c.key.join('/')
+          dashboard.recordActorKey(name, actorKey)
+          const stateJson = await loadActorState(c)
+          const appliedMigrations = (await c.db.execute(
+            'SELECT name, checksum, applied_at FROM _stack_migrations ORDER BY name',
+          )) as { name: string; checksum: string; applied_at: number }[]
+          const rawTables = (await c.db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          )) as { name: string; sql: string }[]
+          const tables: { name: string; sql: string; rowCount: number }[] = []
+          for (const tbl of rawTables ?? []) {
+            if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tbl.name)) continue
+            const cntRows = (await c.db.execute(`SELECT COUNT(*) AS count FROM "${tbl.name}"`)) as { count: number }[]
+            tables.push({ name: tbl.name, sql: tbl.sql ?? '', rowCount: Number(cntRows?.[0]?.count ?? 0) })
+          }
+          const scheduledJobs = (await c.db.execute(
+            'SELECT id, run_at, actor, actor_key, action, status, attempts, last_error, created_at FROM _stack_scheduled_jobs ORDER BY created_at DESC LIMIT 100',
+          )) as Record<string, unknown>[]
+          return {
+            actor: name,
+            key: actorKey,
+            stateJson,
+            migrations: appliedMigrations ?? [],
+            tables,
+            scheduledJobs: scheduledJobs ?? [],
+          }
+        },
+        dashboardTableRows: async (c: any, table: string, limit = 100, offset = 0) => {
+          if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
+            throw new UserError('invalid table name', { code: 'invalid_request' })
+          }
+          const existing = (await c.db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            table,
+          )) as { name: string }[]
+          if (!existing || existing.length === 0) {
+            throw new UserError(`unknown table: ${table}`, { code: 'not_found' })
+          }
+          const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)))
+          const safeOffset = Math.max(0, Math.floor(Number(offset) || 0))
+          const info = (await c.db.execute(`PRAGMA table_info("${table}")`)) as { name: string }[]
+          const allCols = (info ?? []).map((col) => col.name).filter((col) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(col))
+          const columns = table === '_stack_scheduled_jobs' ? allCols.filter((col) => col !== 'credential') : allCols
+          const selectList = columns.length > 0 ? columns.map((col) => `"${col}"`).join(', ') : '*'
+          const rows = (await c.db.execute(
+            `SELECT ${selectList} FROM "${table}" LIMIT ? OFFSET ?`,
+            safeLimit,
+            safeOffset,
+          )) as Record<string, unknown>[]
+          const cntRows = (await c.db.execute(`SELECT COUNT(*) AS count FROM "${table}"`)) as { count: number }[]
+          return {
+            table,
+            columns,
+            rows: rows ?? [],
+            total: Number(cntRows?.[0]?.count ?? 0),
+            limit: safeLimit,
+            offset: safeOffset,
+          }
+        },
+        dashboardQuery: async (c: any, sql: string, params: string[] = []) => {
+          const validated = validateReadOnlySql(sql, splitSqlStatements)
+          if (!validated.ok) {
+            throw new UserError(validated.error, { code: 'invalid_request' })
+          }
+          const startedAt = Date.now()
+          let queryOnlySet = false
+          try {
+            await c.db.execute('PRAGMA query_only = ON')
+            queryOnlySet = true
+          } catch {}
+          try {
+            const rawRows = (await c.db.execute(validated.sql, ...(Array.isArray(params) ? params : []))) as Record<
+              string,
+              unknown
+            >[]
+            const rows = sanitizeScheduledJobRows(Array.isArray(rawRows) ? rawRows : [])
+            const columns = rows.length > 0 && rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : []
+            return {
+              columns,
+              rows,
+              rowCount: rows.length,
+              durationMs: Date.now() - startedAt,
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            throw new UserError(msg, { code: 'db_query_failed' })
+          } finally {
+            if (queryOnlySet) {
+              await c.db.execute('PRAGMA query_only = OFF').catch(() => {})
+            }
+          }
+        },
+      }),
       ...(process.env.STACK_INSPECT === '1' && {
         inspectRows: async (c: any, table: string) => {
           if (!/^[a-z_]+$/.test(table)) throw new UserError('invalid table', { code: 'invalid_table' })
@@ -1415,6 +1539,14 @@ function internalCronCredential(): string {
   return ''
 }
 
+type CronStatus = CronJob & {
+  enabled: boolean
+  runCount: number
+  lastRunAt: number | null
+  lastError: string
+}
+
+const registeredCrons: CronStatus[] = []
 const cronTimers: ReturnType<typeof setInterval>[] = []
 let shuttingDown = false
 
@@ -1425,7 +1557,7 @@ function stopCrons() {
 }
 
 function startCrons() {
-  if (process.env.STACK_DISABLE_CRONS === '1') return
+  const cronsEnabled = process.env.STACK_DISABLE_CRONS !== '1'
   const res = reduce({
     actor: '__crons',
     key: '',
@@ -1461,15 +1593,28 @@ function startCrons() {
       logDiagnostic(makeDiag('host', 'unknown_actor', `cron ${job.name} targets unknown actor: ${job.actor}`, job.actor, job.key))
       continue
     }
+    const statusEntry: CronStatus = {
+      ...job,
+      enabled: cronsEnabled,
+      runCount: 0,
+      lastRunAt: null,
+      lastError: '',
+    }
+    registeredCrons.push(statusEntry)
+    if (!cronsEnabled) continue
     let running = false
     const timer = setInterval(async () => {
       if (running || shuttingDown) return
       running = true
       try {
         await client[job.actor].getOrCreate([job.key]).dispatch(job.action, internalCronCredential(), [])
+        statusEntry.runCount += 1
+        statusEntry.lastRunAt = Date.now()
+        statusEntry.lastError = ''
       } catch (err) {
         if (!shuttingDown) {
           const msg = err instanceof Error ? err.message : String(err)
+          statusEntry.lastError = msg
           logDiagnostic(makeDiag('host', 'cron_job_failed', `cron ${job.name}: ${msg}`, job.actor, job.key))
         }
       } finally {
@@ -1495,6 +1640,8 @@ type ChangedEvent = { stateChanged: boolean; tables: string[]; writes?: WriteEff
 
 type SyncSocketData = {
   kind: 'sync'
+  socketId: string
+  connectedAt: number
   token: string
   version: number
   subs: Map<string, ActiveSub>
@@ -1504,6 +1651,9 @@ type SyncSocketData = {
   actorListeners: Map<string, { dispose: () => Promise<void> }>
   closed: boolean
 }
+
+let nextSyncSocketId = 1
+const activeSyncSockets = new Map<string, SyncSocketData>()
 
 type LiveSocketData = {
   kind: 'live'
@@ -1533,10 +1683,32 @@ function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSock
         if (stateHit || dbHit) {
           data.dirty.add(id)
           invalidated = true
+          dashboard.recordInvalidation({
+            socketId: data.socketId,
+            actor: actorName,
+            key: actorKey,
+            subscriptionId: id,
+            query: active.sub.query,
+            stateHit,
+            dbHit,
+            depHit: false,
+            tables: event.tables,
+          })
         }
       } else if (active.actors.has(actorId)) {
         data.dirty.add(id)
         invalidated = true
+        dashboard.recordInvalidation({
+          socketId: data.socketId,
+          actor: actorName,
+          key: actorKey,
+          subscriptionId: id,
+          query: active.sub.query,
+          stateHit: false,
+          dbHit: false,
+          depHit: true,
+          tables: event.tables,
+        })
       }
     }
     if (invalidated) scheduleSyncFlush(socket, data)
@@ -1664,6 +1836,263 @@ function isPageRoute(pathname: string): boolean {
   return patterns.some((pattern) => matchRoutePattern(pattern, pathname))
 }
 
+function authorizeDashboard(credential: string): Response | null {
+  if (!dashboardEnabled) {
+    return errorResponse(404, makeDiag('host', 'not_found', 'dashboard is disabled in production'))
+  }
+  if (!isProd) return null
+  if (resolvedEnv.STACK_AUTH_TOKEN && credential && safeEqual(credential, resolvedEnv.STACK_AUTH_TOKEN)) {
+    return null
+  }
+  const claims = verifySession(credential)
+  if (claims) {
+    if (claims.roles.includes('admin')) return null
+    return errorResponse(403, makeDiag('host', 'forbidden', 'admin role required for dashboard'))
+  }
+  return errorResponse(401, makeDiag('host', 'unauthorized', 'admin authentication required for dashboard'))
+}
+
+async function handleDashboardRequest(request: Request, url: URL, credential: string): Promise<Response> {
+  const denied = authorizeDashboard(credential)
+  if (denied) return denied
+
+  if (url.pathname === '/_stack' || url.pathname === '/_stack/') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    return new Response(Bun.file(join(frameworkRoot, 'web/dashboard.html')), {
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    })
+  }
+
+  if (url.pathname === '/_stack/api/overview') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    let activeSubscriptions = 0
+    for (const sock of activeSyncSockets.values()) activeSubscriptions += sock.subs.size
+    return Response.json({
+      prod: isProd,
+      dashboardEnabled,
+      projectRoot: root,
+      actors: manifest.actors,
+      routes: manifest.routes,
+      routePatterns: manifest.routePatterns ?? manifest.routes.map((r) => (r === 'index' ? '/' : `/${r}`)),
+      migrations: migrations.map((m) => ({ name: m.name, checksum: m.checksum, statementCount: m.statements.length })),
+      schema: manifest.schema ?? { tables: {} },
+      crons: registeredCrons,
+      activeSyncSockets: activeSyncSockets.size,
+      activeSubscriptions,
+      knownActors: dashboard.getKnownKeys(),
+      recentMutationsCount: dashboard.getRecentMutations(100).length,
+      recentInvalidationsCount: dashboard.getRecentInvalidations(100).length,
+    })
+  }
+
+  if (url.pathname === '/_stack/api/actors') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const knownMap = new Map(dashboard.getKnownKeys().map((entry) => [entry.actor, entry.keys]))
+    return Response.json({
+      actors: manifest.actors.map((name) => ({
+        name,
+        queries: manifest.queries?.[name] ?? [],
+        queryMeta: manifest.queryMeta?.[name] ?? {},
+        actions: manifest.actions?.[name] ?? [],
+        keys: knownMap.get(name) ?? [],
+      })),
+    })
+  }
+
+  if (url.pathname === '/_stack/api/routes') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const patterns = manifest.routePatterns ?? manifest.routes.map((r) => (r === 'index' ? '/' : `/${r}`))
+    return Response.json({
+      routes: manifest.routes.map((route, i) => ({ route, pattern: patterns[i] ?? (route === 'index' ? '/' : `/${route}`) })),
+    })
+  }
+
+  if (url.pathname === '/_stack/api/migrations') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const actorParam = url.searchParams.get('actor') ?? ''
+    const keyParam = url.searchParams.get('key') ?? ''
+    const applied: { actor: string; key: string; migrations: { name: string; checksum: string; applied_at: number }[] }[] = []
+    const targets: { actor: string; key: string }[] = []
+    if (actorParam && keyParam) {
+      if (!manifest.actors.includes(actorParam)) {
+        return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${actorParam}`, actorParam, keyParam))
+      }
+      targets.push({ actor: actorParam, key: keyParam })
+    } else {
+      for (const entry of dashboard.getKnownKeys()) {
+        for (const k of entry.keys) targets.push({ actor: entry.actor, key: k })
+      }
+    }
+    for (const target of targets.slice(0, 20)) {
+      try {
+        const info = (await client[target.actor].getOrCreate([target.key]).dashboardInspect()) as {
+          migrations: { name: string; checksum: string; applied_at: number }[]
+        }
+        applied.push({ actor: target.actor, key: target.key, migrations: info.migrations ?? [] })
+      } catch {
+        continue
+      }
+    }
+    return Response.json({
+      defined: migrations.map((m) => ({ name: m.name, checksum: m.checksum, statementCount: m.statements.length })),
+      applied,
+    })
+  }
+
+  if (url.pathname === '/_stack/api/db/tables') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const actorName = url.searchParams.get('actor') ?? ''
+    const key = url.searchParams.get('key') ?? 'main'
+    if (!manifest.actors.includes(actorName)) {
+      return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${actorName}`, actorName, key))
+    }
+    try {
+      const info = await client[actorName].getOrCreate([key]).dashboardInspect()
+      return Response.json(info)
+    } catch (err) {
+      const { status, diagnostic } = errorFromCaught(err, actorName, key)
+      return errorResponse(status, diagnostic)
+    }
+  }
+
+  if (url.pathname === '/_stack/api/db/rows') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const actorName = url.searchParams.get('actor') ?? ''
+    const key = url.searchParams.get('key') ?? 'main'
+    const table = url.searchParams.get('table') ?? ''
+    const limit = Number(url.searchParams.get('limit') ?? 100)
+    const offset = Number(url.searchParams.get('offset') ?? 0)
+    if (!manifest.actors.includes(actorName)) {
+      return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${actorName}`, actorName, key))
+    }
+    if (!table) {
+      return errorResponse(400, makeDiag('host', 'invalid_request', 'table query parameter is required', actorName, key))
+    }
+    try {
+      const result = await client[actorName].getOrCreate([key]).dashboardTableRows(table, limit, offset)
+      return Response.json(result)
+    } catch (err) {
+      const { status, diagnostic } = errorFromCaught(err, actorName, key)
+      return errorResponse(status, diagnostic)
+    }
+  }
+
+  if (url.pathname === '/_stack/api/db/query') {
+    if (request.method !== 'POST') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const body = (await request.json().catch(() => null)) as {
+      actor?: string
+      key?: string
+      sql?: string
+      params?: string[]
+    } | null
+    const actorName = body?.actor ?? ''
+    const key = body?.key ?? 'main'
+    const sql = body?.sql ?? ''
+    const params = Array.isArray(body?.params) ? body.params.map(String) : []
+    if (!manifest.actors.includes(actorName)) {
+      return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${actorName}`, actorName, key))
+    }
+    const validated = validateReadOnlySql(sql, splitSqlStatements)
+    if (!validated.ok) {
+      return errorResponse(400, makeDiag('db', 'read_only_violation', validated.error, actorName, key))
+    }
+    try {
+      const result = await client[actorName].getOrCreate([key]).dashboardQuery(validated.sql, params)
+      return Response.json(result)
+    } catch (err) {
+      const { status, diagnostic } = errorFromCaught(err, actorName, key)
+      return errorResponse(status, diagnostic)
+    }
+  }
+
+  if (url.pathname === '/_stack/api/crons') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    return Response.json({ crons: registeredCrons })
+  }
+
+  if (url.pathname === '/_stack/api/jobs') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const actorParam = url.searchParams.get('actor') ?? ''
+    const keyParam = url.searchParams.get('key') ?? ''
+    const targets: { actor: string; key: string }[] = []
+    if (actorParam && keyParam) {
+      if (!manifest.actors.includes(actorParam)) {
+        return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${actorParam}`, actorParam, keyParam))
+      }
+      targets.push({ actor: actorParam, key: keyParam })
+    } else {
+      for (const entry of dashboard.getKnownKeys()) {
+        for (const k of entry.keys) targets.push({ actor: entry.actor, key: k })
+      }
+    }
+    const scheduledJobs: Record<string, unknown>[] = []
+    for (const target of targets.slice(0, 20)) {
+      try {
+        const info = (await client[target.actor].getOrCreate([target.key]).dashboardInspect()) as {
+          scheduledJobs: Record<string, unknown>[]
+        }
+        for (const job of info.scheduledJobs ?? []) {
+          scheduledJobs.push({ sourceActor: target.actor, sourceKey: target.key, ...job })
+        }
+      } catch {
+        continue
+      }
+    }
+    scheduledJobs.sort((a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0))
+    return Response.json({ scheduledJobs, crons: registeredCrons })
+  }
+
+  if (url.pathname === '/_stack/api/sync') {
+    if (request.method !== 'GET') {
+      return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+    }
+    const sockets = [...activeSyncSockets.values()].map((sock) => ({
+      socketId: sock.socketId,
+      connectedAt: sock.connectedAt,
+      version: sock.version,
+      subscriptions: [...sock.subs.values()].map((active) => ({
+        id: active.sub.id,
+        actor: active.sub.actor,
+        key: active.sub.key,
+        query: active.sub.query,
+        args: active.sub.args,
+        readsState: active.readsState,
+        tables: [...active.tables],
+        reads: active.reads,
+        actors: [...active.actors],
+        lastError: active.lastError ?? '',
+      })),
+    }))
+    return Response.json({
+      sockets,
+      recentInvalidations: dashboard.getRecentInvalidations(50),
+      recentMutations: dashboard.getRecentMutations(50),
+    })
+  }
+
+  return errorResponse(404, makeDiag('host', 'not_found', `dashboard route not found: ${url.pathname}`))
+}
+
 function isAllowedOrigin(origin: string | null, url: URL): boolean {
   if (!origin) return true
   if (allowedOrigins.includes(origin)) return true
@@ -1692,6 +2121,10 @@ Bun.serve<WsData, never>({
     const asset = assets[page ? '/' : url.pathname]
     if (asset) return new Response(Bun.file(join(asset[0], asset[1])), { headers: { 'content-type': asset[2] } })
     const credential = extractCredential(request, url)
+
+    if (url.pathname === '/_stack' || url.pathname === '/_stack/' || url.pathname.startsWith('/_stack/api/')) {
+      return handleDashboardRequest(request, url, credential)
+    }
 
     if (url.pathname === '/api/auth/login') {
       if (request.method !== 'POST') {
@@ -1770,6 +2203,8 @@ Bun.serve<WsData, never>({
       const upgraded = server.upgrade(request, {
         data: {
           kind: 'sync',
+          socketId: `sync-${nextSyncSocketId++}`,
+          connectedAt: Date.now(),
           token: credential,
           version: 0,
           subs: new Map(),
@@ -1953,6 +2388,8 @@ Bun.serve<WsData, never>({
         const connection = client[socket.data.name].getOrCreate([socket.data.key]).connect()
         connection.on('state', (state: string) => socket.send(JSON.stringify({ state })))
         socket.data.connection = connection
+      } else {
+        activeSyncSockets.set(socket.data.socketId, socket.data)
       }
     },
     message(socket, raw) {
@@ -1991,6 +2428,7 @@ Bun.serve<WsData, never>({
         return
       }
       socket.data.closed = true
+      activeSyncSockets.delete(socket.data.socketId)
       socket.data.subs.clear()
       socket.data.dirty.clear()
       for (const conn of socket.data.actorListeners.values()) void conn.dispose()

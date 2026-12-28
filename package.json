@@ -4,6 +4,7 @@
   "type": "module",
   "bin": { "stack": "cli/stack.ts" },
   "scripts": {
+    "init": "bun cli/stack.ts init",
     "dev": "bun cli/stack.ts dev",
     "build": "bun cli/stack.ts build",
     "check": "bun cli/stack.ts check",

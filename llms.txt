@@ -18,7 +18,8 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 ## Commands
 
-- `bun run dev` (watches `app/`, `stack/`, `host/` and reloads host on change)
+- `bun run init <dir>` (`bun cli/stack.ts init <dir> [--name <pkg>] [--force] [--json]`) scaffolds a standalone app directory runnable with `--dir <dir>`
+- `bun run dev` (watches `app/`, `stack/`, `host/` and reloads host on change; serves `/_stack` dev dashboard)
 - `bun run build`
 - `bun run check` (runs compile-time SQL checking + `blood check` + env separation; add `-- --json` for structured JSON diagnostics)
 - `bun run db:diff` / `bun run db:generate` (diff `app/db/schema.blood` against `app/db/migrations/*.sql` and emit the next `NNNN_<name>.sql`)
@@ -36,6 +37,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - `POST /api/action/{actor}/{key}/{action}` runs an external HTTP action (`action_<name>`) with JSON args
 - `POST /api/storage` uploads a blob and returns `{id, url, content_type, size}`; `GET|HEAD /api/storage/{id}` serves it; `DELETE /api/storage/{id}` deletes it
 - `GET /api/sync` is a multiplexed WebSocket (`modify` / `transition`) authenticated via `stack_session` cookie, `Authorization: Bearer`, or `?token=`
+- `GET /_stack` serves the local dev dashboard UI; `/_stack/api/{overview,actors,routes,migrations,crons,jobs,sync,db/tables,db/rows}` (GET) and `/_stack/api/db/query` (POST read-only SQL) expose structured inspection JSON (disabled in `STACK_PROD=1` unless `STACK_DASHBOARD=1` with admin auth)
 - Errors return `{"error": "<code>", "diagnostic": {"source", "severity", "code", "message", "actor", "key"}}`
 
 ## Not there yet
