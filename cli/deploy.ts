@@ -933,6 +933,20 @@ async function deployToCloudflare(opts: {
         ),
       }
     }
+    if (!secretPayload.STACK_AUTH_TOKEN) {
+      await runCommand(
+        [...wranglerBin, 'secret', 'delete', 'STACK_AUTH_TOKEN', '-c', opts.wranglerConfigPath, '--force'],
+        {
+          quiet: true,
+          cwd: root,
+          env: {
+            ...(process.env as Record<string, string>),
+            CLOUDFLARE_API_TOKEN: opts.apiToken,
+            CLOUDFLARE_ACCOUNT_ID: opts.accountId,
+          },
+        },
+      ).catch(() => {})
+    }
     if (!effectiveRunnerUrl) {
       const combined = `${res.stdout}\n${res.stderr}`
       const match = combined.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/i)
