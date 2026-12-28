@@ -501,7 +501,7 @@ pub fn run_native_route_with_params(
                 .Logout => {
                     let _ = post_auth_logout(cfg.base, session.token)
                     session.token = ""
-                    session.auth = .None
+                    session.auth = fetch_auth_me(cfg.base, "")
                     session.cache.clear()
                     session.pending.clear()
                     let _ = set_local<str>(mut native.app, "auth_error", "")
