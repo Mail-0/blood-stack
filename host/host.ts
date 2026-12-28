@@ -1262,7 +1262,9 @@ async function registerRunner() {
 }
 
 registry.listen({ port: runnerPort })
-await registerRunner()
+if (process.env.STACK_SKIP_RUNNER_REGISTRATION !== '1') {
+  await registerRunner()
+}
 
 client = createClient({ endpoint: engine, token, namespace }) as any
 
