@@ -1747,14 +1747,29 @@ Bun.serve<WsData, never>({
         if (!blob) {
           return errorResponse(404, makeDiag('host', 'storage_not_found', `blob not found: ${id}`))
         }
+        const mime = blob.contentType.split(';')[0].trim().toLowerCase()
+        const safeInline =
+          mime === 'image/png' ||
+          mime === 'image/jpeg' ||
+          mime === 'image/gif' ||
+          mime === 'image/webp' ||
+          mime === 'image/avif' ||
+          mime === 'image/bmp' ||
+          mime === 'image/x-icon' ||
+          mime === 'text/plain'
+        const headers: Record<string, string> = {
+          'content-type': blob.contentType,
+          'content-length': String(blob.size),
+          'cache-control': 'public, max-age=31536000, immutable',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+        }
+        if (!safeInline) {
+          headers['content-disposition'] = 'attachment'
+        }
         return new Response(request.method === 'HEAD' ? null : blob.bytes, {
           status: 200,
-          headers: {
-            'content-type': blob.contentType,
-            'content-length': String(blob.size),
-            'cache-control': 'public, max-age=31536000, immutable',
-            'x-content-type-options': 'nosniff',
-          },
+          headers,
         })
       }
       if (request.method === 'DELETE') {
