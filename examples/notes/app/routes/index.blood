@@ -91,6 +91,7 @@ priv fn patch_create_overview(mut store: stack.OptimisticStore, key: str) {
 priv fn submit_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let key = stack.route_key(mut app)
     let title = stack.get_local<str>(mut app, "draft_title", "")
+    if title.trim() == "" { return false }
     let body = stack.get_local<str>(mut app, "draft_body", "")
     let _ = stack.set_local<str>(mut app, "draft_title", "")
     let _ = stack.set_local<str>(mut app, "draft_body", "")
@@ -103,13 +104,30 @@ priv fn submit_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     )
 }
 
+priv fn page_offset(mut app: bloodui.App) -> u64 {
+    let page = stack.get_local<i64>(mut app, "notes_page", 0)
+    if page <= 0 { 0 } else { (page as u64) * 6 }
+}
+
+priv fn prev_page(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let page = stack.get_local<i64>(mut app, "notes_page", 0)
+    let next = if page > 0 { page - 1 } else { 0 }
+    stack.set_local<i64>(mut app, "notes_page", next)
+}
+
+priv fn next_page(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let page = stack.get_local<i64>(mut app, "notes_page", 0)
+    stack.set_local<i64>(mut app, "notes_page", page + 1)
+}
+
 priv fn open_row_at(mut app: bloodui.App, idx: u64) -> bool {
     let rows = current_rows(mut app)
-    if idx >= rows.len() { return false }
-    let id = rows[idx].id.clone()
-    let _ = stack.set_local<str>(mut app, "edit_title:$id", rows[idx].title.clone())
-    let _ = stack.set_local<str>(mut app, "edit_body:$id", rows[idx].body.clone())
-    let _ = stack.set_local<i64>(mut app, "edit_rev:$id", rows[idx].revision)
+    let real_idx = page_offset(mut app) + idx
+    if real_idx >= rows.len() { return false }
+    let id = rows[real_idx].id.clone()
+    let _ = stack.set_local<str>(mut app, "edit_title:$id", rows[real_idx].title.clone())
+    let _ = stack.set_local<str>(mut app, "edit_body:$id", rows[real_idx].body.clone())
+    let _ = stack.set_local<i64>(mut app, "edit_rev:$id", rows[real_idx].revision)
     let _ = stack.blur_input(mut app)
     stack.navigate(mut app, "/notes/$id")
 }
@@ -131,17 +149,19 @@ priv fn patch_delete_overview(mut store: stack.OptimisticStore, key: str) {
 
 priv fn pin_row_at(mut app: bloodui.App, idx: u64) -> bool {
     let rows = current_rows(mut app)
-    if idx >= rows.len() { return false }
+    let real_idx = page_offset(mut app) + idx
+    if real_idx >= rows.len() { return false }
     let key = stack.route_key(mut app)
-    let id = rows[idx].id.clone()
+    let id = rows[real_idx].id.clone()
     api.board.mutate(mut app, key, actors.board.Action.TogglePin { id })
 }
 
 priv fn delete_row_at(mut app: bloodui.App, idx: u64) -> bool {
     let rows = current_rows(mut app)
-    if idx >= rows.len() { return false }
+    let real_idx = page_offset(mut app) + idx
+    if real_idx >= rows.len() { return false }
     let key = stack.route_key(mut app)
-    let id = rows[idx].id.clone()
+    let id = rows[real_idx].id.clone()
     api.board.mutate_with(mut app, key, actors.board.Action.DeleteNote { id }, patch_delete_overview)
 }
 
@@ -338,9 +358,14 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
             if rows.is_empty() {
                 root = root.child(bloodui.text("No notes yet. Add one above.").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x9ca3af)))
             } else {
-                let shown: u64 = if rows.len() > 6 { 6 } else { rows.len() }
+                let raw_page = cx.local<i64>("notes_page", 0)
+                let total_pages: i64 = (((rows.len() - 1) / 6) + 1) as i64
+                let page: i64 = if raw_page < 0 { 0 } else if raw_page >= total_pages { total_pages - 1 } else { raw_page }
+                let start: u64 = (page as u64) * 6
+                let rem: u64 = rows.len() - start
+                let shown: u64 = if rem > 6 { 6 } else { rem }
                 for i in 0..shown {
-                    let row = rows[i].clone()
+                    let row = rows[start + i].clone()
                     let pin_tag = if row.pinned == 1 { "[PIN] " } else { "" }
                     let pin_label = if row.pinned == 1 { "Unpin" } else { "Pin" }
                     let summary = "$pin_tag${row.title} (rev ${row.revision} by ${row.updated_by})"
@@ -351,6 +376,13 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
                         .child(button("del-$i", "Delete", 62.0, 0x991b1b, del_handler(i)))
                         .child(bloodui.text(summary).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0xf8fafc)))
                     root = root.child(line)
+                }
+                if total_pages > 1 {
+                    let pager = bloodui.div().flex().flex_row().items_center().gap(8.0)
+                        .child(button("btn-prev-page", "Prev", 60.0, 0x374151, prev_page))
+                        .child(bloodui.text("Page ${page + 1} / $total_pages").font_size(bloodui.px(12.0)).text_color(bloodui.rgb(0x94a3b8)))
+                        .child(button("btn-next-page", "Next", 60.0, 0x374151, next_page))
+                    root = root.child(pager)
                 }
             }
         }
