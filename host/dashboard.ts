@@ -321,7 +321,7 @@ export function validateReadOnlySql(
   if (first === 'PRAGMA') {
     const pragmaText = stripSqlComments(stmt).trim()
     const pragmaMatch =
-      /^PRAGMA\s+(?:(?:main|temp)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*(?:'[^']*'|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*)\s*\))?$/i.exec(
+      /^PRAGMA\s+(?:(?:main|temp)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*(?:'[^']*'|"[^"]*"|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*|\d+)\s*\))?$/i.exec(
         pragmaText,
       )
     if (!pragmaMatch || !READ_ONLY_PRAGMAS.has(pragmaMatch[1].toUpperCase())) {
