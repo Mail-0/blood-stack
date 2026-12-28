@@ -164,7 +164,21 @@ export function parseImageRef(image: string): { repository: string; tag: string 
 export function generateDockerfile(projectRoot = root): string {
   const relProject = projectRoot === root ? '' : relative(root, projectRoot).replaceAll('\\', '/')
   const projectPrefix = relProject && !relProject.startsWith('..') ? `${relProject}/` : ''
-  const projectEnvLine = projectPrefix ? `ENV STACK_PROJECT_DIR=/app/${relProject}\n` : ''
+  const hasSpaces = /\s/.test(projectPrefix)
+  const projectEnvLine = projectPrefix
+    ? `ENV STACK_PROJECT_DIR=${hasSpaces ? JSON.stringify(`/app/${relProject}`) : `/app/${relProject}`}\n`
+    : ''
+  const copyMigrations = hasSpaces
+    ? `COPY ${JSON.stringify([`${projectPrefix}app/db/migrations`, `./${projectPrefix}app/db/migrations`])}`
+    : `COPY ${projectPrefix}app/db/migrations ./${projectPrefix}app/db/migrations`
+  const copyGen = hasSpaces
+    ? `COPY ${JSON.stringify([
+        `${projectPrefix}gen/server.wasm`,
+        `${projectPrefix}gen/client.wasm`,
+        `${projectPrefix}gen/manifest.json`,
+        `./${projectPrefix}gen/`,
+      ])}`
+    : `COPY ${projectPrefix}gen/server.wasm ${projectPrefix}gen/client.wasm ${projectPrefix}gen/manifest.json ./${projectPrefix}gen/`
   return `FROM oven/bun:1-slim
 WORKDIR /app
 COPY package.json bun.lock ./
@@ -177,8 +191,8 @@ RUN bun install --frozen-lockfile --production --ignore-scripts --no-cache \\
     node_modules/pyodide
 COPY host ./host
 COPY web ./web
-COPY ${projectPrefix}app/db/migrations ./${projectPrefix}app/db/migrations
-COPY ${projectPrefix}gen/server.wasm ${projectPrefix}gen/client.wasm ${projectPrefix}gen/manifest.json ./${projectPrefix}gen/
+${copyMigrations}
+${copyGen}
 ${projectEnvLine}ENV STACK_PROD=1
 ENV STACK_HOST=0.0.0.0
 ENV STACK_PORT=8787
@@ -932,6 +946,20 @@ async function deployToCloudflare(opts: {
           `wrangler deploy failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-600)}`,
         ),
       }
+    }
+    if (!secretPayload.STACK_AUTH_TOKEN) {
+      await runCommand(
+        [...wranglerBin, 'secret', 'delete', 'STACK_AUTH_TOKEN', '-c', opts.wranglerConfigPath, '--force'],
+        {
+          quiet: true,
+          cwd: root,
+          env: {
+            ...(process.env as Record<string, string>),
+            CLOUDFLARE_API_TOKEN: opts.apiToken,
+            CLOUDFLARE_ACCOUNT_ID: opts.accountId,
+          },
+        },
+      ).catch(() => {})
     }
     if (!effectiveRunnerUrl) {
       const combined = `${res.stdout}\n${res.stderr}`

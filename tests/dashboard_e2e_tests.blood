@@ -1,0 +1,113 @@
+namespace tests.dashboard_e2e
+
+@derive(std.Json)
+priv struct OverviewBody {
+    pub prod: bool
+    pub actors: Vec<str>
+    pub routes: Vec<str>
+}
+
+@derive(std.Json)
+priv struct CronEntry {
+    pub name: str
+    pub actor: str
+}
+
+@derive(std.Json)
+priv struct CronsBody {
+    pub crons: Vec<CronEntry>
+}
+
+@derive(std.Json)
+priv struct QuerySqlBody {
+    pub actor: str
+    pub key: str
+    pub sql: str
+}
+
+@derive(Copy, std.Json)
+priv struct QuerySqlResult {
+    pub rowCount: i64
+}
+
+priv fn get_text(base: str, path: str, token: str) -> Option<str> needs { http.Client } {
+    let fetched: Option<str> = try {
+        let req = http.ClientRequest.get("$base$path")
+        let authed = if token == "" { req } else { req.with_header("authorization", "Bearer $token")? }
+        http.Client.execute(authed)?.filter_status_ok()?.text()?
+    }
+    fetched
+}
+
+priv fn get_json<T: std.Json>(base: str, path: str, token: str) -> Option<T> needs { http.Client } {
+    let fetched: Option<T> = try {
+        let req = http.ClientRequest.get("$base$path")
+        let authed = if token == "" { req } else { req.with_header("authorization", "Bearer $token")? }
+        http.Client.execute(authed)?.filter_status_ok()?.json<T>()?
+    }
+    fetched
+}
+
+priv fn post_status(base: str, path: str, token: str, payload: QuerySqlBody) -> Option<u16> needs { http.Client } {
+    let status: Option<u16> = try {
+        let req = http.ClientRequest.post("$base$path").with_json_body(std.json.encode(payload))
+        let authed = if token == "" { req } else { req.with_header("authorization", "Bearer $token")? }
+        http.Client.execute(authed)?.status
+    }
+    status
+}
+
+priv fn post_sql(base: str, token: str, payload: QuerySqlBody) -> Option<QuerySqlResult> needs { http.Client } {
+    let res: Option<QuerySqlResult> = try {
+        let req = http.ClientRequest.post("$base/_stack/api/db/query").with_json_body(std.json.encode(payload))
+        let authed = if token == "" { req } else { req.with_header("authorization", "Bearer $token")? }
+        http.Client.execute(authed)?.filter_status_ok()?.json<QuerySqlResult>()?
+    }
+    res
+}
+
+test "dashboard: /_stack UI and /_stack/api endpoints inspect actors, crons, and read-only SQL" {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(stack.fetch_config()) } {
+        let base = stack.env_or("STACK_URL", "")
+        assert base != ""
+        let token = stack.env_or("STACK_TOKEN", "")
+        let key = "dash-${std.sys.Clock.now()}"
+
+        let _ = stack.post_mutation(base, token, api.counter.action(key, actors.counter.Action.Add { by: 3 }))
+
+        let html = get_text(base, "/_stack", token)
+        assert html is .Some(body) && body.contains("blood-stack dashboard")
+
+        let overview = get_json<OverviewBody>(base, "/_stack/api/overview", token)
+        assert overview is .Some(ov)
+            && !ov.prod
+            && ov.actors.any { a => a == "counter" }
+            && ov.routes.any { r => r == "index" }
+
+        let crons = get_json<CronsBody>(base, "/_stack/api/crons", token)
+        assert crons is .Some(cr) && cr.crons.any { c => c.name == "counter_heartbeat" }
+
+        let select_res = post_sql(
+            base,
+            token,
+            QuerySqlBody {
+                actor: "counter",
+                key: key.clone(),
+                sql: "SELECT id, action, count FROM counter_events",
+            },
+        )
+        assert select_res is .Some(qr) && qr.rowCount == 1
+
+        let write_status = post_status(
+            base,
+            "/_stack/api/db/query",
+            token,
+            QuerySqlBody {
+                actor: "counter",
+                key,
+                sql: "DELETE FROM counter_events",
+            },
+        )
+        assert write_status is .Some(code) && code == 400
+    }
+}
