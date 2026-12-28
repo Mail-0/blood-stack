@@ -1387,6 +1387,9 @@ function internalCronCredential(): string {
     const admin = configuredUsers.find((u) => u.roles.includes('admin')) ?? configuredUsers[0]
     return signSession(admin).token
   }
+  if (sessionSecret) {
+    return signSession({ id: 'cron', username: 'cron', roles: ['admin', 'dev'], provider: 'cron' }).token
+  }
   return ''
 }
 
