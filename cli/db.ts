@@ -1034,6 +1034,9 @@ export function diffSchemaMigrations(
     if (!existing) {
       statements.push(ftsTableToCreateSql(fts))
       statements.push(...ftsTableToTriggerSqls(fts))
+      if (fts.contentTable) {
+        statements.push(`INSERT INTO ${fts.name}(${fts.name}) VALUES ('rebuild');`)
+      }
       continue
     }
     const wantedCols = fts.columns.map((c) => c.toLowerCase())

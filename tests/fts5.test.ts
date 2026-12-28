@@ -132,6 +132,20 @@ test('FTS5 migration diffing, typed helper codegen, and checkActorSql MATCH vali
     const initialDiff = diffSchemaMigrations(parsed.schema, migDir)
     expect(initialDiff.statements.some((s) => s.includes('CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts'))).toBe(true)
     expect(initialDiff.statements.some((s) => s.includes('CREATE TRIGGER IF NOT EXISTS docs_fts_ai'))).toBe(true)
+    expect(initialDiff.statements.some((s) => s.includes("INSERT INTO docs_fts(docs_fts) VALUES ('rebuild');"))).toBe(true)
+
+    const upgradeDb = new Database(':memory:')
+    upgradeDb.exec('CREATE TABLE docs (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL);')
+    upgradeDb.query('INSERT INTO docs (title, body) VALUES (?, ?)').run('Pre-upgrade', 'legacy searchable row')
+    upgradeDb.exec(initialDiff.statements.filter((s) => !s.startsWith('CREATE TABLE')).join('\n'))
+    const upgraded = upgradeDb
+      .query('SELECT rowid, title FROM docs_fts WHERE docs_fts MATCH ?')
+      .all('searchable') as Array<{ rowid: number; title: string }>
+    expect(upgraded.length).toBe(1)
+    expect(upgraded[0]?.title).toBe('Pre-upgrade')
+    upgradeDb.exec('DELETE FROM docs')
+    expect(upgradeDb.query('SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?').all('searchable').length).toBe(0)
+    upgradeDb.close()
 
     writeFileSync(join(migDir, '0001_init.sql'), `${schemaToDdl(parsed.schema).join('\n')}\n`)
     const cleanDiff = diffSchemaMigrations(parsed.schema, migDir)
