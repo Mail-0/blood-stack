@@ -153,6 +153,15 @@ describe('local dev dashboard (/_stack)', () => {
     })
     expect(bracketRes.status).toBe(200)
 
+    for (const okPragma of ['PRAGMA quick_check(1)', 'PRAGMA table_info([counter_events])']) {
+      const pragmaRes = await fetch(`${BASE}/_stack/api/db/query`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ actor: 'counter', key, sql: okPragma }),
+      })
+      expect(pragmaRes.status).toBe(200)
+    }
+
     for (const badSql of [
       "INSERT INTO counter_events (action, count, user) VALUES ('x', 1, 'a')",
       'DELETE FROM counter_events',
