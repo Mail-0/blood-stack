@@ -1336,7 +1336,7 @@ async function registerRunner() {
     ? (JSON.parse(process.env.STACK_RUNNER_HEADERS) as Record<string, string>)
     : {}
   const maxConcurrent = Number(process.env.STACK_MAX_CONCURRENT_ACTORS ?? 100)
-  const minRunners = Number(process.env.STACK_MIN_RUNNERS ?? 1)
+  const minRunners = Number(process.env.STACK_MIN_RUNNERS ?? (isProd ? 1 : 0))
   const maxRunners = Number(process.env.STACK_MAX_RUNNERS ?? (isProd ? 10 : 1))
   const serverless = {
     url: `${process.env.STACK_RUNNER_URL ?? `http://host.docker.internal:${runnerPort}`}/api/rivet`,
@@ -1357,7 +1357,20 @@ async function registerRunner() {
   if (!response.ok) throw new Error(`runner registration failed: ${response.status} ${await response.text()}`)
 }
 
+async function waitForRunner() {
+  const url = `http://127.0.0.1:${runnerPort}/api/rivet/metadata`
+  const signal = AbortSignal.timeout(30_000)
+  while (!signal.aborted) {
+    const response = await fetch(url, { signal }).catch(() => null)
+    await response?.body?.cancel()
+    if (response?.ok) return
+    await Bun.sleep(50)
+  }
+  throw new Error(`Rivet runner did not become ready at ${url}`)
+}
+
 registry.listen({ port: runnerPort })
+await waitForRunner()
 if (process.env.STACK_SKIP_RUNNER_REGISTRATION !== '1') {
   await registerRunner()
 }
