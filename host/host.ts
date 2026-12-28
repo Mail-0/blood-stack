@@ -879,6 +879,15 @@ const stackActor = (name: string) =>
       },
     }),
     createVars: () => ({ queue: Promise.resolve() as Promise<unknown>, stateJson: null as string | null }),
+    onWake: async (c) => {
+      const pending = (await c.db.execute(
+        "SELECT id, run_at FROM _stack_scheduled_jobs WHERE status = 'pending'",
+      )) as { id: string; run_at: number }[]
+      const now = Date.now()
+      for (const row of pending ?? []) {
+        await c.schedule.after(Math.max(0, row.run_at - now), 'runScheduledJob', row.id)
+      }
+    },
     actions: {
       dispatch: (c, action: string, credential: string, callChain: string[] = []) => {
         const run = c.vars.queue.then(async () => {
