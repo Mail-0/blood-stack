@@ -2193,7 +2193,11 @@ Bun.serve<WsData, never>({
         { nonce, provider: providerName, returnTo, exp: Date.now() + OAUTH_STATE_TTL_MS },
         sessionSecret,
       )
-      const redirectBase = (getHostEnv('STACK_OAUTH_REDIRECT_BASE') || url.origin).replace(/\/+$/, '')
+      const redirectBase = (
+        getHostEnv('STACK_OAUTH_REDIRECT_BASE') ||
+        getHostEnv('STACK_RUNNER_URL') ||
+        url.origin
+      ).replace(/\/+$/, '')
       const redirectUri = `${redirectBase}/api/auth/oauth/${encodeURIComponent(providerName)}/callback`
       try {
         const authorizeUrl = await buildOAuthAuthorizeUrl(provider, redirectUri, state, pkce.challenge)
@@ -2255,7 +2259,11 @@ Bun.serve<WsData, never>({
       if (!cookieNonce || !safeEqual(cookieNonce, parsedState.nonce)) {
         return errorResponse(400, makeDiag('host', 'invalid_oauth_state', 'OAuth state cookie mismatch'))
       }
-      const redirectBase = (getHostEnv('STACK_OAUTH_REDIRECT_BASE') || url.origin).replace(/\/+$/, '')
+      const redirectBase = (
+        getHostEnv('STACK_OAUTH_REDIRECT_BASE') ||
+        getHostEnv('STACK_RUNNER_URL') ||
+        url.origin
+      ).replace(/\/+$/, '')
       const redirectUri = `${redirectBase}/api/auth/oauth/${encodeURIComponent(providerName)}/callback`
       try {
         const subject = await exchangeOAuthCodeForUser(
