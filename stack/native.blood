@@ -152,7 +152,7 @@ pub struct PendingOptimistic {
 }
 
 pub struct SyncSession {
-    pub live: http.WsConn
+    pub live: Option<http.WsConn>
     pub cache: Vec<QueryEntry>
     pub pending: Vec<PendingOptimistic>
     pub local: Vec<LocalEntry>
@@ -173,28 +173,37 @@ pub fn effective_cache(session: SyncSession) -> Vec<QueryEntry> {
 pub fn open_sync(cfg: NativeConfig) -> Option<SyncSession> needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let sync_url = "ws${cfg.base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(cfg.token)}"
     let auth = fetch_auth_me(cfg.base, cfg.token)
-    let opened: Option<SyncSession> = try {
-        let live = http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
-        SyncSession { live, cache: [], pending: [], local: [], active: [], token: cfg.token.clone(), auth }
+    let live: Option<http.WsConn> = if auth is .Some(_) || cfg.token != "" {
+        try {
+            http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+        }
+    } else {
+        .None
     }
-    opened
+    .Some(SyncSession { live, cache: [], pending: [], local: [], active: [], token: cfg.token.clone(), auth })
 }
 
 priv fn reconnect_sync(mut session: SyncSession, base: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if session.auth is .None && session.token == "" {
+        if session.live is .Some(prev) { prev.abort() }
+        session.live = .None
+        session.active.clear()
+        return false
+    }
     let sync_url = "ws${base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(session.token)}"
     let reopened: Option<http.WsConn> = try {
         http.WsConn.connect(sync_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
     }
     let .Some(live) = move reopened else { return false }
-    session.live.abort()
-    session.live = move live
+    if session.live is .Some(prev) { prev.abort() }
+    session.live = .Some(move live)
     session.active.clear()
     true
 }
 
 pub fn close_sync(move session: SyncSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let SyncSession { live, .. } = move session
-    live.abort()
+    if live is .Some(conn) { conn.abort() }
 }
 
 priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -210,8 +219,11 @@ priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> b
     }
     if add.is_empty() && remove.is_empty() { return true }
     let payload = std.json.encode(SyncModify { op: "modify", add, remove })
-    let sent: Option<()> = try {
-        session.live.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+    let sent: Option<()> = match session.live {
+        .Some(mut conn) => try {
+            conn.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+        }
+        .None => .None
     }
     if sent is .None { return false }
     session.active = wanted.clone()
@@ -264,7 +276,10 @@ priv enum PollOutcome {
 }
 
 priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let update: Result<Option<http.WsEvent>, http.WsConnError> = try { session.live.next_event(std.sys.Clock.now() + 1_000_000)? }
+    let update: Result<Option<http.WsEvent>, http.WsConnError> = match session.live {
+        .Some(mut conn) => try { conn.next_event(std.sys.Clock.now() + 1_000_000)? }
+        .None => return .Closed
+    }
     match update {
         .Ok(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }
         .Ok(.Some(.Closed(_))) => .Closed
@@ -425,7 +440,7 @@ pub fn run_native_route_with_params(
     }
     if ready is .None { return .Failed }
     let dirty = true
-    let disconnected = false
+    let disconnected = session.live is .None
     let next_retry: u64 = 0
     loop {
         let input = pump(mut native, window, effective_key, keymap)
@@ -491,13 +506,15 @@ pub fn run_native_route_with_params(
             }
         }
         if disconnected {
-            let now = std.sys.Clock.now()
-            if now >= next_retry {
-                if reconnect_sync(mut session, cfg.base) {
-                    disconnected = false
-                    dirty = true
-                } else {
-                    next_retry = now + 500_000_000
+            if session.auth is .Some(_) || session.token != "" {
+                let now = std.sys.Clock.now()
+                if now >= next_retry {
+                    if reconnect_sync(mut session, cfg.base) {
+                        disconnected = false
+                        dirty = true
+                    } else {
+                        next_retry = now + 500_000_000
+                    }
                 }
             }
         } else {
