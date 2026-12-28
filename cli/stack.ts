@@ -75,6 +75,26 @@ function parseActorQueries(actor: string): QueryDef[] {
   return out
 }
 
+function parseActorActions(actor: string): QueryDef[] {
+  const src = readFileSync(join(root, `app/actors/${actor}.blood`), 'utf8')
+  const out: QueryDef[] = []
+  const re = /pub\s+fn\s+action_([a-z][a-z0-9_]*)\s*\(([^)]*)\)\s*->\s*Result<(.+),\s*stack\.Yield>/g
+  for (const match of src.matchAll(re)) {
+    const [, name, rawParams, rawReturn] = match
+    const params = rawParams
+      .split(',')
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0)
+    let argType: string | null = null
+    if (params.length >= 2) {
+      const colon = params[1].indexOf(':')
+      if (colon !== -1) argType = qualifyType(params[1].slice(colon + 1), actor)
+    }
+    out.push({ name, argType, returnType: qualifyType(rawReturn, actor) })
+  }
+  return out
+}
+
 type RouteEntry = {
   route: string
   namespace: string
@@ -144,11 +164,18 @@ export function generate() {
   const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
   if (!routeEntries.some((r) => r.path === '/')) throw new Error('app/routes/index.blood is required')
   const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
+  const actorActions = Object.fromEntries(actors.map((a) => [a, parseActorActions(a)]))
   const queriesManifest = Object.fromEntries(actors.map((a) => [a, actorQueries[a].map((q) => q.name)]))
+  const actionsManifest = Object.fromEntries(actors.map((a) => [a, actorActions[a].map((q) => q.name)]))
+  const hasCrons = existsSync(join(root, 'app/crons.blood'))
   mkdirSync(join(root, 'gen'), { recursive: true })
   writeFileSync(
     join(root, 'gen/manifest.json'),
-    JSON.stringify({ actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest }, null, 2),
+    JSON.stringify(
+      { actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest, actions: actionsManifest, hasCrons },
+      null,
+      2,
+    ),
   )
   for (const actor of actors) {
     const queries = actorQueries[actor]
@@ -214,6 +241,36 @@ ${arms}${arms ? '\n' : ''}            _ => stack.refuse_diag("unknown_query", "u
         }`
     })
     .join('\n')
+  const actionDispatchArms = actors
+    .map((a) => {
+      const acts = actorActions[a]
+      const arms = acts
+        .map((act) =>
+          act.argType
+            ? `            "${act.name}" => stack.run_action<${act.argType}, ${act.returnType}>(req, actors.${a}.action_${act.name})`
+            : `            "${act.name}" => stack.run_action_noargs<${act.returnType}>(req, actors.${a}.action_${act.name})`,
+        )
+        .join('\n')
+      return `        "${a}" => match req.action_name {
+${arms}${arms ? '\n' : ''}            _ => stack.refuse_diag("unknown_action", "unknown action: \${req.actor}.\${req.action_name}", req.actor.clone(), req.key.clone())
+        }`
+    })
+    .join('\n')
+  const cronsArm = hasCrons
+    ? `    if req.actor == "__crons" {
+        return stack.run_crons(crons.register)
+    }`
+    : `    if req.actor == "__crons" {
+        return stack.Response {
+            ok: true,
+            error: "",
+            state: "[]",
+            writes: [],
+            pending_query: .None,
+            pending_call: .None,
+            diagnostic: .None,
+        }
+    }`
   writeFileSync(
     join(root, 'gen/server.blood'),
     `namespace gen.server
@@ -225,7 +282,18 @@ ${queryDispatchArms}
     }
 }
 
+priv fn dispatch_action(req: stack.Request) -> stack.Response {
+    match req.actor {
+${actionDispatchArms}
+        _ => stack.refuse_diag("unknown_actor", "unknown actor: \${req.actor}", req.actor.clone(), req.key.clone())
+    }
+}
+
 priv fn dispatch(req: stack.Request) -> stack.Response {
+${cronsArm}
+    if req.action_name != "" {
+        return dispatch_action(req)
+    }
     if req.query_name != "" {
         return dispatch_query(req)
     }
@@ -764,7 +832,7 @@ async function main(args: string[]) {
       process.exit(1)
     }
     await startEngine('blood-stack-test', 6440)
-    const { url, child } = await startHost({ engine: 6440, runner: 6441, gateway: 8788 })
+    const { url, child } = await startHost({ engine: 6440, runner: 6441, gateway: 8788 }, { STACK_DISABLE_CRONS: '1' })
     try {
       await sh(['blood', 'test'], { ...bloodEnv(), STACK_URL: url, STACK_TOKEN: process.env.STACK_AUTH_TOKEN ?? '' })
     } finally {

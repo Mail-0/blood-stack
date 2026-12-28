@@ -5,12 +5,13 @@
 ```
 app/actors/<name>.blood     one Rivet actor per file
 app/routes/<name>.blood     one page per file, index is "/", [param].blood is ":param"
+app/crons.blood             recurring cron jobs registered via crons.every(...)
 app/middleware.blood        session, user, role, and bearer token auth
 app/env.blood               server env schema
 app/db/migrations/*.sql     tracked actor SQLite migrations (NNNN_name.sql)
 stack/                      framework code in Blood (server, web client, native client)
-host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket, sessions, secret store
-web/                        responsive DPR canvas renderer with IME and accessibility tree
+host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket, scheduler, crons, blob storage, sessions
+web/                        responsive DPR canvas renderer with images, IME, and accessibility tree
 cli/stack.ts                dev (with file watching), build, check, test, deploy
 cli/deploy.ts               end-to-end deploy pipeline (Docker, Railway, Rivet Cloud, live smoke checks)
 gen/                        generated, never edit
@@ -58,7 +59,7 @@ pub fn query_recent(mut ctx: stack.QueryContext<State>, args: RecentArgs) -> Res
 }
 ```
 
-Return `.Ok(false)` to reject an action (nothing is saved; host returns HTTP 400 `action_rejected` with a structured diagnostic). Actions are typed `@derive(std.Json)` enums with payloads. Read-only reactive queries are exported as `pub fn query_<name>(mut ctx: stack.QueryContext<State>[, args: Args]) -> Result<T, stack.Yield>` (`QueryContext` exposes read-only `ctx.db.query<Row>`, `ctx.actors.get<S>`, and `ctx.actors.query<R>`, with no write or mutation methods). The actor compiles to WASM with no imports: `ctx.db.query<Row>` and `ctx.actors.call` / `ctx.actors.get` / `ctx.actors.query` yield to the host for deterministic replay, and `ctx.db.exec` writes plus `_stack_state` are committed atomically in a single SQLite `BEGIN`/`COMMIT` transaction after `handle` finishes.
+Return `.Ok(false)` to reject an action (nothing is saved; host returns HTTP 400 `action_rejected` with a structured diagnostic). Actions are typed `@derive(std.Json)` enums with payloads. Read-only reactive queries are exported as `pub fn query_<name>(mut ctx: stack.QueryContext<State>[, args: Args]) -> Result<T, stack.Yield>` (`QueryContext` exposes read-only `ctx.db.query<Row>`, `ctx.actors.get<S>`, `ctx.actors.query<R>`, and `ctx.storage.get` / `get_url`, with no write or mutation methods). External HTTP actions are exported as `pub fn action_<name>(mut ctx: stack.ActionContext[, args: Args]) -> Result<T, stack.Yield>` (`ActionContext` exposes outbound `ctx.http.fetch` / `get` / `post`, `ctx.actors.call` / `get` / `query`, and `ctx.storage`, running outside deterministic pure-WASM actor mutations). The actor compiles to WASM with no imports: `ctx.db.query<Row>`, `ctx.actors.*`, `ctx.http.*`, and `ctx.storage.*` yield to the host for deterministic replay, `ctx.scheduler.run_after(delay_ms, actor, key, action)` persists jobs to `_stack_scheduled_jobs` and schedules Rivet actor alarms, and `ctx.db.exec` writes, scheduled jobs, and `_stack_state` are committed atomically in a single SQLite `BEGIN`/`COMMIT` transaction after `handle` finishes. Recurring jobs live in `app/crons.blood` (`pub fn register(mut crons: stack.Crons)` calling `crons.every<Action>(name, interval_ms, actor, key, action)`).
 
 ## Routes
 
@@ -80,9 +81,12 @@ Dynamic routes live under `app/routes/` using bracket segments such as `app/rout
 | db | `ctx.db.exec`, `ctx.db.query<Row>`, `app/db/migrations` | parameterized writes, typed row reads, checksum-tracked `_stack_migrations`, atomic state+SQL commits | compile-time SQL checking |
 | auth | `app/middleware.blood` `authorize(env, token, session)` gives `ctx.auth` | HMAC-SHA256 `stack_session` HttpOnly cookies, `/api/auth/{login,logout,me}`, `STACK_USERS` users/roles, `ctx.auth.has_role`, bearer token + anonymous dev fallback | OAuth/OIDC providers |
 | secrets/env | `app/env.blood` `Env`, read as `ctx.env` | host injects declared keys from env, `STACK_SECRETS_FILE`, or `STACK_SECRETS_DIR`, server side, with build/deploy env separation check | non-string types |
-| context | `stack.Context<S>`: `auth`, `env`, `key`, `state`, `db`, `actors` | actor-to-actor `ctx.actors.call` / `ctx.actors.get` / `ctx.actors.query` with cycle and depth guards | |
+| context | `stack.Context<S>`: `auth`, `env`, `key`, `state`, `db`, `actors`, `scheduler`, `storage` | actor-to-actor `ctx.actors.call` / `get` / `query` with cycle and depth guards | |
+| scheduling | `ctx.scheduler.run_after(delay_ms, actor, key, action)` + `app/crons.blood` | SQLite `_stack_scheduled_jobs` + Rivet actor alarms (`c.schedule.after`) and file-based recurring crons | cron expression syntax |
+| http actions | `action_<name>(mut ctx: stack.ActionContext[, args])` | outbound `ctx.http.fetch` / `get` / `post` outside deterministic mutations, with `ctx.actors` and `ctx.storage` via `POST /api/action/{actor}/{key}/{action}` | |
+| storage | `ctx.storage` + `/api/storage` | local disk (`.stack-storage/` / `STACK_STORAGE_DIR`) in dev, S3/R2-compatible (`STACK_S3_BUCKET` / `S3_BUCKET`) in prod | signed direct-upload URLs |
 | deploy | `bun run deploy` (`cli/deploy.ts`) | production validation, Docker build/push, Railway and Rivet Cloud managed-pool deploys, Rivet runner registration, live `/health` + `/api/sync` smoke checks, `--dry-run` and `--json` | |
-| web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, IME composition/text input, semantic `#a11y-tree` mirror | images, rich text editing |
+| web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, `cx.image(url, w, h, alt)` image rendering on web and native BloodUI, IME composition/text input, semantic `#a11y-tree` mirror | rich text editing |
 | diagnostics | compiler, WASM, and HTTP host | structured JSON `Diagnostic` across `blood check --json`, WASM responses, deploy checks, and Rivet/HTTP errors | |
 
 Rules:
@@ -94,7 +98,7 @@ Rules:
 
 ## Current limits
 
-- Text size on web is fixed at 14px and rendering is rectangles/text (no images yet). Native widens text boxes because BloodUI's measurements are narrower than the native font.
+- Text size on web is fixed at 14px. Native widens text boxes because BloodUI's measurements are narrower than the native font.
 
 ## Code rules
 
