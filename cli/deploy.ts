@@ -607,7 +607,7 @@ async function deployToRivetManaged(opts: {
     STACK_PROD: '1',
     STACK_HOST: '0.0.0.0',
     RIVET_ENDPOINT: endpoint,
-    ...(opts.runnerUrl ? { STACK_RUNNER_URL: opts.runnerUrl } : {}),
+    ...(opts.runnerUrl ? { STACK_RUNNER_URL: opts.runnerUrl } : { STACK_SKIP_RUNNER_REGISTRATION: '1' }),
   }
   const putPool = await rivetCloudFetch(
     opts.cloudToken,
