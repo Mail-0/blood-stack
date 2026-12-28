@@ -771,6 +771,7 @@ async function executeHttpRequest(req: HttpRequest): Promise<HttpResponse> {
 }
 
 let client: any = null
+const remoteActorKeys = new Set<string>()
 
 function isActorKeyReservedInAnotherDatacenter(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '')
@@ -778,14 +779,24 @@ function isActorKeyReservedInAnotherDatacenter(err: unknown): boolean {
 }
 
 async function withActorHandle<T>(name: string, key: string, fn: (handle: any) => Promise<T>): Promise<T> {
+  const actorId = `${name}:${key}`
+  if (remoteActorKeys.has(actorId)) {
+    return await fn(client[name].get([key]))
+  }
   try {
     return await fn(client[name].getOrCreate([key]))
   } catch (err) {
     if (isActorKeyReservedInAnotherDatacenter(err)) {
+      remoteActorKeys.add(actorId)
       return await fn(client[name].get([key]))
     }
     throw err
   }
+}
+
+function connectActor(name: string, key: string) {
+  const actorId = `${name}:${key}`
+  return remoteActorKeys.has(actorId) ? client[name].get([key]).connect() : client[name].getOrCreate([key]).connect()
 }
 
 function authorizeCredential(credential: string): Response | null {
@@ -1706,7 +1717,7 @@ function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSock
   const actorName = actorId.slice(0, sep)
   const actorKey = actorId.slice(sep + 1)
   if (!manifest.actors.includes(actorName)) return false
-  const connection = client[actorName].getOrCreate([actorKey]).connect()
+  const connection = connectActor(actorName, actorKey)
   connection.on('changed', (event: ChangedEvent) => {
     if (data.closed) return
     let invalidated = false
@@ -2601,7 +2612,7 @@ Bun.serve<WsData, never>({
   websocket: {
     open(socket) {
       if (socket.data.kind === 'live') {
-        const connection = client[socket.data.name].getOrCreate([socket.data.key]).connect()
+        const connection = connectActor(socket.data.name, socket.data.key)
         connection.on('state', (state: string) => socket.send(JSON.stringify({ state })))
         socket.data.connection = connection
       } else {
