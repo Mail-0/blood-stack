@@ -1375,6 +1375,16 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   }
 
   if (target === 'cloudflare') {
+    const cfProjectRoot = deps.projectRoot ?? root
+    const relProject = relative(root, cfProjectRoot).replaceAll('\\', '/')
+    if (relProject.startsWith('..')) {
+      diagnostics.push(
+        makeDiag(
+          'external_project_dir',
+          `--dir "${cfProjectRoot}" is outside the blood-stack checkout "${root}"; Cloudflare container builds require the project inside the build context`,
+        ),
+      )
+    }
     if (!process.env.CLOUDFLARE_API_TOKEN) {
       diagnostics.push(makeDiag('missing_cloudflare_token', 'CLOUDFLARE_API_TOKEN is required for --target cloudflare'))
     }
