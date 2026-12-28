@@ -199,15 +199,17 @@ async function runCommand(
 
 async function buildAndPushDockerImage(
   image: string,
-  opts: { push: boolean; quiet: boolean },
+  opts: { build: boolean; push: boolean; quiet: boolean },
 ): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
-  const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
-    quiet: opts.quiet,
-  })
-  if (!buildRes.ok) {
-    return {
-      ok: false,
-      diagnostic: makeDiag('docker_build_failed', `docker build failed: ${(buildRes.stderr || buildRes.stdout).trim().slice(-500)}`),
+  if (opts.build) {
+    const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
+      quiet: opts.quiet,
+    })
+    if (!buildRes.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('docker_build_failed', `docker build failed: ${(buildRes.stderr || buildRes.stdout).trim().slice(-500)}`),
+      }
     }
   }
   if (!opts.push) return { ok: true }
@@ -1124,8 +1126,9 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
 
   if (!dryRun) {
     const shouldBuildDocker = Boolean(image) && !noBuildImage && (target === 'docker' || target === 'railway' || target === 'rivet-managed')
-    if (shouldBuildDocker) {
-      const dockerRes = await buildAndPushDockerImage(image, { push: !noPush, quiet: jsonMode })
+    const shouldPushDocker = Boolean(image) && !noPush && (shouldBuildDocker || target === 'docker')
+    if (shouldBuildDocker || shouldPushDocker) {
+      const dockerRes = await buildAndPushDockerImage(image, { build: shouldBuildDocker, push: shouldPushDocker, quiet: jsonMode })
       if (!dockerRes.ok) {
         const result: DeployResult = {
           ok: false,
