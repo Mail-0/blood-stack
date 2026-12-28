@@ -1,5 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { join, resolve } from 'node:path'
 import { actor, setup, UserError } from 'rivetkit'
 import { createClient } from 'rivetkit/client'
@@ -652,6 +654,48 @@ async function executeStorageOp(op: StorageOp, readOnly: boolean): Promise<Stora
   }
 }
 
+function isPrivateIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^::ffff:/, '')
+  if (isIP(normalized) === 4) {
+    const parts = normalized.split('.').map(Number)
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true
+    const [a, b] = parts
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a >= 224) return true
+    return false
+  }
+  if (normalized === '::' || normalized === '::1') return true
+  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true
+  if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
+    return true
+  }
+  return false
+}
+
+async function assertAllowedHttpTarget(parsed: URL): Promise<string | null> {
+  if (!isProd || process.env.STACK_ALLOW_PRIVATE_HTTP === '1') return null
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) {
+    return `blocked private http target: ${host}`
+  }
+  if (isIP(host)) {
+    return isPrivateIp(host) ? `blocked private http target: ${host}` : null
+  }
+  try {
+    const records = await lookup(host, { all: true })
+    if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+      return `blocked private http target: ${host}`
+    }
+    return null
+  } catch {
+    return `failed to resolve http target: ${host}`
+  }
+}
+
 async function executeHttpRequest(req: HttpRequest): Promise<HttpResponse> {
   let parsed: URL
   try {
@@ -662,6 +706,10 @@ async function executeHttpRequest(req: HttpRequest): Promise<HttpResponse> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { ok: false, status: 0, body: '', headers: [], error: `unsupported protocol: ${parsed.protocol}` }
   }
+  const blocked = await assertAllowedHttpTarget(parsed)
+  if (blocked) {
+    return { ok: false, status: 0, body: '', headers: [], error: blocked }
+  }
   const headers = new Headers()
   for (const h of req.headers ?? []) {
     if (h.name) headers.set(h.name, h.value)
@@ -670,13 +718,30 @@ async function executeHttpRequest(req: HttpRequest): Promise<HttpResponse> {
   const init: RequestInit = {
     method,
     headers,
+    redirect: isProd && process.env.STACK_ALLOW_PRIVATE_HTTP !== '1' ? 'manual' : 'follow',
     signal: AbortSignal.timeout(HTTP_ACTION_TIMEOUT_MS),
   }
   if (method !== 'GET' && method !== 'HEAD' && req.body) {
     init.body = req.body
   }
   try {
-    const response = await fetch(parsed.toString(), init)
+    let currentUrl = parsed
+    let response = await fetch(currentUrl.toString(), init)
+    if (init.redirect === 'manual') {
+      for (let hops = 0; hops < 5 && response.status >= 300 && response.status < 400; hops++) {
+        const location = response.headers.get('location')
+        if (!location) break
+        currentUrl = new URL(location, currentUrl)
+        if (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:') {
+          return { ok: false, status: 0, body: '', headers: [], error: `unsupported redirect protocol: ${currentUrl.protocol}` }
+        }
+        const redirectBlocked = await assertAllowedHttpTarget(currentUrl)
+        if (redirectBlocked) {
+          return { ok: false, status: 0, body: '', headers: [], error: redirectBlocked }
+        }
+        response = await fetch(currentUrl.toString(), { ...init, method: response.status === 307 || response.status === 308 ? method : 'GET', body: response.status === 307 || response.status === 308 ? init.body : undefined })
+      }
+    }
     const body = await response.text()
     const outHeaders: HttpHeader[] = []
     response.headers.forEach((value, name) => outHeaders.push({ name, value }))
