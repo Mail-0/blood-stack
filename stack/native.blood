@@ -159,6 +159,7 @@ pub struct SyncSession {
     pub active: Vec<QuerySub>
     pub token: str = ""
     pub auth: Option<Auth> = .None
+    pub loaded_images: Vec<str> = []
 }
 
 pub fn effective_cache(session: SyncSession) -> Vec<QueryEntry> {
@@ -401,33 +402,85 @@ priv fn fit_text(batches: Vec<bloodui.PrimitiveBatch>) -> Vec<bloodui.PrimitiveB
     fitted
 }
 
+priv fn fetch_image_bytes(base: str, token: str, url: str) -> Option<Vec<u8>> needs { http.Client } {
+    let is_same_origin = url.starts_with("/") || url.starts_with("$base/") || url == base
+    let full_url = if url.starts_with("/") { "$base$url" } else { url.clone() }
+    let fetched: Option<Vec<u8>> = try {
+        let request = http.ClientRequest.get(full_url)
+        let authorized = if token == "" || !is_same_origin {
+            request
+        } else {
+            request.with_header("authorization", "Bearer $token")?
+        }
+        let response = http.Client.execute(authorized)?.filter_status_ok()?
+        response.body.clone()
+    }
+    fetched
+}
+
 priv fn present(
     mut native: bloodui.NativeApp,
     window: bloodui.WindowId,
-    key: str,
+    cfg: NativeConfig,
+    mut loaded_images: Vec<str>,
     params: Vec<RouteParam>,
     cache: Vec<QueryEntry>,
     local: Vec<LocalEntry>,
     auth: Option<Auth>,
     view: fn(mut ViewContext) -> bloodui.Div,
-) -> Option<Vec<QuerySub>> needs { ui.WindowHost } {
+) -> Option<Vec<QuerySub>> needs { http.Client, ui.WindowHost } {
+    let view_cx = ViewContext {
+        key: cfg.key.clone(),
+        params: params.clone(),
+        cache: cache.clone(),
+        local: local.clone(),
+        wanted: [],
+        images: [],
+        auth: auth.clone(),
+    }
+    let _ = view(mut view_cx)
+    let pending_urls: Vec<str> = []
+    for slot in view_cx.images {
+        let already = loaded_images.any({ existing => existing == slot.url })
+        let queued_already = pending_urls.any({ queued => queued == slot.url })
+        if !already && !queued_already {
+            pending_urls.push(slot.url.clone())
+        }
+    }
+    let fetched_urls: Vec<str> = []
+    let fetched_bytes: Vec<Vec<u8>> = []
+    for url in pending_urls {
+        if fetch_image_bytes(cfg.base, cfg.token, url) is .Some(bytes) {
+            fetched_urls.push(url.clone())
+            fetched_bytes.push(move bytes)
+            loaded_images.push(url.clone())
+        }
+    }
     let wanted_out: Vec<QuerySub> = []
     let drawn: Option<()> = try {
         native.app.set_global(QueryCacheGlobal { entries: cache.clone() })?
         native.update_window(window, |mut target| {
+            for i in 0..fetched_urls.len() {
+                let url = fetched_urls[i].clone()
+                let bytes = fetched_bytes[i].clone()
+                let _: Result<bloodui.SpriteAsset, bloodui.AssetError> = try {
+                    target.register_image_bytes(url, bytes.view_of())?
+                }
+            }
             let vp = target.window.viewport_size()
-            let view_cx = ViewContext {
-                key: key.clone(),
+            let render_cx = ViewContext {
+                key: cfg.key.clone(),
                 params: params.clone(),
                 cache: cache.clone(),
                 local: local.clone(),
                 wanted: [],
+                images: [],
                 viewport_width: vp.width.value,
                 viewport_height: vp.height.value,
                 auth: auth.clone(),
             }
-            let frame = target.window.render(view(mut view_cx))?
-            let ViewContext { wanted, .. } = move view_cx
+            let frame = target.window.render(view(mut render_cx))?
+            let ViewContext { wanted, .. } = move render_cx
             for item in wanted { wanted_out.push(item.clone()) }
             let _ = target.present(bloodui.compile_frame(fit_text(frame.batches), target.window.scale_factor()))
         })?
@@ -522,7 +575,7 @@ pub fn run_native_route_with_params(
             let has_opt = !call.optimistic.is_empty()
             if has_opt {
                 session.pending.push(PendingOptimistic { patches: call.optimistic.clone() })
-                let _ = present(mut native, window, cfg.key, params, effective_cache(session), session.local, session.auth, view)
+                let _ = present(mut native, window, cfg, mut session.loaded_images, params, effective_cache(session), session.local, session.auth, view)
             }
             let ok = post_mutation(cfg.base, session.token, call)
             if !ok && has_opt {
@@ -554,7 +607,7 @@ pub fn run_native_route_with_params(
             }
         }
         if dirty {
-            let .Some(wanted) = present(mut native, window, cfg.key, params, effective_cache(session), session.local, session.auth, view) else {
+            let .Some(wanted) = present(mut native, window, cfg, mut session.loaded_images, params, effective_cache(session), session.local, session.auth, view) else {
                 return .Failed
             }
             if !disconnected && !sync_subscriptions(mut session, wanted) {

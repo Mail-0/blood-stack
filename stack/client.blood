@@ -48,15 +48,34 @@ pub enum AuthAction {
     Logout
 }
 
+pub struct ImageSlot {
+    pub tile_id: u64
+    pub url: str
+    pub alt: str
+    pub fit: str
+    pub width: f32
+    pub height: f32
+}
+
 pub struct ViewContext {
     pub key: str
     pub params: Vec<RouteParam> = []
     pub cache: Vec<QueryEntry>
     pub local: Vec<LocalEntry>
     pub wanted: Vec<QuerySub>
+    pub images: Vec<ImageSlot> = []
     pub viewport_width: f32 = 420.0
     pub viewport_height: f32 = 280.0
     pub auth: Option<Auth> = .None
+}
+
+pub fn ViewContext.image(
+    mut cx: ViewContext, move url: str, width: f32, height: f32, move alt: str,
+) -> bloodui.Img {
+    let tile_id = cx.images.len() + 1
+    let source_key = url.clone()
+    cx.images.push(ImageSlot { tile_id, url, alt, fit: "contain", width, height })
+    bloodui.Img.new(source_key, bloodui.size(bloodui.px(width), bloodui.px(height)))
 }
 
 pub fn sub_id(actor: str, key: str, query: str, args: str) -> str {
@@ -516,13 +535,33 @@ pub struct Label {
 }
 
 @derive(std.Json)
+pub struct ImageDraw {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub url: str
+    pub alt: str
+    pub fit: str
+}
+
+@derive(std.Json)
 pub struct Draw {
     pub quads: Vec<Box>
     pub texts: Vec<Label>
+    pub images: Vec<ImageDraw> = []
 }
 
 pub fn draw_list(commands: Vec<bloodui.PaintCommand>) -> Draw {
-    let draw = Draw { quads: [], texts: [] }
+    draw_list_with_images(commands, [], [])
+}
+
+priv fn draw_list_with_images(
+    commands: Vec<bloodui.PaintCommand>,
+    batches: Vec<bloodui.PrimitiveBatch>,
+    images: Vec<ImageSlot>,
+) -> Draw {
+    let draw = Draw { quads: [], texts: [], images: [] }
     for command in commands {
         match command {
             .Quad { bounds, background, opacity, .. } => if background is .Some(color) {
@@ -554,8 +593,8 @@ pub fn draw_list(commands: Vec<bloodui.PaintCommand>) -> Draw {
     draw
 }
 
-pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>) -> Draw {
-    let draw = Draw { quads: [], texts: [] }
+pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>, images: Vec<ImageSlot>) -> Draw {
+    let draw = Draw { quads: [], texts: [], images: [] }
     for batch in batches {
         match batch {
             .Quads(items) => for quad in items {
@@ -597,6 +636,30 @@ pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>) -> Draw {
                     color: [run.color.r, run.color.g, run.color.b, run.color.a],
                     opacity: run.opacity,
                 })
+            }
+            _ => ()
+        }
+    }
+    for batch in batches {
+        match batch {
+            .PolychromeSprites { sprites, .. } => {
+                for sprite in sprites {
+                    for slot in images {
+                        if slot.tile_id == sprite.tile.tile_id {
+                            let origin = sprite.bounds.origin()
+                            let extent = sprite.bounds.size()
+                            draw.images.push(ImageDraw {
+                                x: origin.x.value,
+                                y: origin.y.value,
+                                w: extent.width.value,
+                                h: extent.height.value,
+                                url: slot.url.clone(),
+                                alt: slot.alt.clone(),
+                                fit: slot.fit.clone(),
+                            })
+                        }
+                    }
+                }
             }
             _ => ()
         }
@@ -700,11 +763,25 @@ priv fn paint(
             cache: req.cache.clone(),
             local: req.local.clone(),
             wanted: [],
+            images: [],
             viewport_width: vp_w,
             viewport_height: vp_h,
             auth: req.auth.clone(),
         }
-        let frame = cx.render_window(window, view(mut view_cx))?
+        let root_div = view(mut view_cx)
+        let image_slots = view_cx.images.clone()
+        cx.update_window(window, |mut w| {
+            for slot in image_slots {
+                w.register_sprite(
+                    slot.url.clone(),
+                    bloodui.SpriteAsset {
+                        tile: bloodui.AtlasTileId { texture_id: 10000 + slot.tile_id, tile_id: slot.tile_id },
+                        intrinsic_size: bloodui.size(bloodui.px(slot.width), bloodui.px(slot.height)),
+                    },
+                )
+            }
+        })?
+        let frame = cx.render_window(window, move root_div)?
         if req.click.len() == 2 {
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
@@ -733,8 +810,8 @@ priv fn paint(
                 if keymap(key_event, effective_key) is .Some(call) { mutations.push(call) }
             }
         }
-        let ViewContext { wanted, .. } = move view_cx
-        let batch_draw = draw_list_batches(frame.batches)
+        let ViewContext { wanted, images, .. } = move view_cx
+        let batch_draw = draw_list_batches(frame.batches, images)
         let final_draw = if batch_draw.texts.is_empty() && !frame.commands.is_empty() {
             draw_list(frame.commands)
         } else {

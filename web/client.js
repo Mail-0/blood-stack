@@ -61,6 +61,48 @@ let nextMutationId = 1
 const serverCache = new Map()
 const pendingOptimistic = []
 const activeSubs = new Map()
+const imageCache = new Map()
+
+function requestImage(url) {
+  let entry = imageCache.get(url)
+  if (entry) return entry
+  const img = new Image()
+  entry = { status: 'loading', img }
+  imageCache.set(url, entry)
+  img.onload = () => {
+    entry.status = 'loaded'
+    show()
+  }
+  img.onerror = () => {
+    entry.status = 'error'
+    show()
+  }
+  img.src = url
+  return entry
+}
+
+function drawFittedImage(img, spec) {
+  const nw = img.naturalWidth
+  const nh = img.naturalHeight
+  if (!nw || !nh || spec.w <= 0 || spec.h <= 0) return
+  const scaleX = spec.w / nw
+  const scaleY = spec.h / nh
+  if (spec.fit === 'cover') {
+    const scale = Math.max(scaleX, scaleY)
+    const sw = spec.w / scale
+    const sh = spec.h / scale
+    const sx = (nw - sw) / 2
+    const sy = (nh - sh) / 2
+    context.drawImage(img, sx, sy, sw, sh, spec.x, spec.y, spec.w, spec.h)
+  } else {
+    const scale = Math.min(scaleX, scaleY)
+    const dw = nw * scale
+    const dh = nh * scale
+    const dx = spec.x + (spec.w - dw) / 2
+    const dy = spec.y + (spec.h - dh) / 2
+    context.drawImage(img, dx, dy, dw, dh)
+  }
+}
 
 function setLocalEntry(k, value) {
   const encoded = JSON.stringify(value)
@@ -196,9 +238,12 @@ function drawRoundedRect(x, y, w, h, r) {
   }
 }
 
-function syncA11yTree(quads, texts) {
+function syncA11yTree(quads, texts, images = []) {
   if (!a11yTree) return
-  const signature = texts.map((t) => `${t.x}:${t.y}:${t.text}`).join('|')
+  const signature =
+    texts.map((t) => `${t.x}:${t.y}:${t.text}`).join('|') +
+    '##' +
+    images.map((im) => `${im.x}:${im.y}:${im.url}:${im.alt}`).join('|')
   if (signature === lastA11ySignature) return
   lastA11ySignature = signature
 
@@ -226,6 +271,12 @@ function syncA11yTree(quads, texts) {
       frag.appendChild(node)
     }
   }
+  for (const im of images) {
+    const node = document.createElement('img')
+    node.src = im.url
+    node.alt = im.alt || ''
+    frag.appendChild(node)
+  }
   const sameRoute = currentPath === lastA11yPath
   lastA11yPath = currentPath
   const active = document.activeElement
@@ -241,7 +292,7 @@ function syncA11yTree(quads, texts) {
   }
 }
 
-function paint({ quads, texts }) {
+function paint({ quads, texts, images = [] }) {
   context.setTransform(dpr, 0, 0, dpr, 0, 0)
   context.clearRect(0, 0, viewportWidth, viewportHeight)
   for (const quad of quads) {
@@ -268,6 +319,15 @@ function paint({ quads, texts }) {
       }
     }
   }
+  for (const im of images) {
+    const entry = requestImage(im.url)
+    if (entry.status === 'loaded') {
+      drawFittedImage(entry.img, im)
+    } else {
+      context.fillStyle = entry.status === 'error' ? 'rgba(180, 60, 60, 0.25)' : 'rgba(128, 128, 128, 0.15)'
+      context.fillRect(im.x, im.y, im.w, im.h)
+    }
+  }
   context.textBaseline = 'top'
   for (const label of texts) {
     const opacity = typeof label.opacity === 'number' ? label.opacity : 1
@@ -276,7 +336,8 @@ function paint({ quads, texts }) {
     context.fillText(label.text, label.x, label.y)
   }
   canvas.dataset.text = texts.map((label) => label.text).join(' | ')
-  syncA11yTree(quads, texts)
+  canvas.dataset.images = images.map((im) => im.url).join(' | ')
+  syncA11yTree(quads, texts, images)
 }
 
 function syncSubscriptions(wanted) {

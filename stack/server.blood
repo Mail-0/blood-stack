@@ -13,6 +13,10 @@ pub struct Request {
     pub query_results: Vec<str>
     pub call_results: Vec<CallResult>
     pub session: Option<SessionClaims> = .None
+    pub action_name: str = ""
+    pub action_args: str = ""
+    pub http_results: Vec<HttpResponse> = []
+    pub storage_results: Vec<StorageResult> = []
 }
 
 @derive(std.Json)
@@ -24,6 +28,9 @@ pub struct Response {
     pub pending_query: Option<Sql>
     pub pending_call: Option<ActorCall>
     pub diagnostic: Option<Diagnostic>
+    pub scheduled: Vec<ScheduledJob> = []
+    pub pending_http: Option<HttpRequest> = .None
+    pub pending_storage: Option<StorageOp> = .None
 }
 
 pub fn refuse(move error: str) -> Response {
@@ -49,6 +56,76 @@ pub fn refuse_diag(move code: str, move message: str, move actor: str, move key:
     }
 }
 
+priv fn ok_response(move state: str, move writes: Vec<Sql>, move scheduled: Vec<ScheduledJob>) -> Response {
+    Response {
+        ok: true,
+        error: "",
+        state,
+        writes,
+        pending_query: .None,
+        pending_call: .None,
+        diagnostic: .None,
+        scheduled,
+    }
+}
+
+priv fn yield_query(move pending_query: Option<Sql>) -> Response {
+    Response {
+        ok: true,
+        error: "",
+        state: "",
+        writes: [],
+        pending_query,
+        pending_call: .None,
+        diagnostic: .None,
+    }
+}
+
+priv fn yield_call(move pending_call: Option<ActorCall>) -> Response {
+    Response {
+        ok: true,
+        error: "",
+        state: "",
+        writes: [],
+        pending_query: .None,
+        pending_call,
+        diagnostic: .None,
+    }
+}
+
+priv fn yield_http(move pending_http: Option<HttpRequest>) -> Response {
+    Response {
+        ok: true,
+        error: "",
+        state: "",
+        writes: [],
+        pending_query: .None,
+        pending_call: .None,
+        diagnostic: .None,
+        pending_http,
+    }
+}
+
+priv fn yield_storage(move pending_storage: Option<StorageOp>) -> Response {
+    Response {
+        ok: true,
+        error: "",
+        state: "",
+        writes: [],
+        pending_query: .None,
+        pending_call: .None,
+        diagnostic: .None,
+        pending_storage,
+    }
+}
+
+pub fn run_crons(register: fn(mut Crons)) -> Response {
+    let crons = Crons.new()
+    register(mut crons)
+    let Crons { jobs } = move crons
+    ok_response(std.json.encode(jobs), [], [])
+}
+
 pub fn run<S: std.Json, A: std.Json>(
     req: Request,
     init: fn() -> S,
@@ -66,15 +143,7 @@ pub fn run<S: std.Json, A: std.Json>(
         return refuse_diag("invalid_state", "failed to decode actor state", req.actor.clone(), req.key.clone())
     }
     if req.action == "" {
-        return Response {
-            ok: true,
-            error: "",
-            state: std.json.encode(state),
-            writes: [],
-            pending_query: .None,
-            pending_call: .None,
-            diagnostic: .None,
-        }
+        return ok_response(std.json.encode(state), [], [])
     }
     let parsed_action: Option<A> = try { std.json.decode<A>(req.action)? }
     let .Some(action) = move parsed_action else {
@@ -98,6 +167,13 @@ pub fn run<S: std.Json, A: std.Json>(
             pending_call: .None,
             last_error: "",
         },
+        scheduler: Scheduler { jobs: [] },
+        storage: Storage {
+            results: req.storage_results.clone(),
+            index: 0,
+            pending: .None,
+            last_error: "",
+        },
     }
     match handle(mut ctx, action) {
         .Ok(false) => {
@@ -107,28 +183,17 @@ pub fn run<S: std.Json, A: std.Json>(
         .Err(.Query) => {
             let Context { db, .. } = move ctx
             let Db { pending_query, .. } = move db
-            return Response {
-                ok: true,
-                error: "",
-                state: "",
-                writes: [],
-                pending_query,
-                pending_call: .None,
-                diagnostic: .None,
-            }
+            return yield_query(pending_query)
         }
         .Err(.Call) => {
             let Context { actors, .. } = move ctx
             let Actors { pending_call, .. } = move actors
-            return Response {
-                ok: true,
-                error: "",
-                state: "",
-                writes: [],
-                pending_query: .None,
-                pending_call,
-                diagnostic: .None,
-            }
+            return yield_call(pending_call)
+        }
+        .Err(.Storage) => {
+            let Context { storage, .. } = move ctx
+            let Storage { pending, .. } = move storage
+            return yield_storage(pending)
         }
         .Err(.DbDecode) => {
             let msg = ctx.db.last_error.clone()
@@ -138,18 +203,18 @@ pub fn run<S: std.Json, A: std.Json>(
             let msg = ctx.actors.last_error.clone()
             return refuse_diag("actor_call_failed", msg, req.actor.clone(), req.key.clone())
         }
+        .Err(.StorageError) => {
+            let msg = ctx.storage.last_error.clone()
+            return refuse_diag("storage_error", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.Http) | .Err(.HttpError) => {
+            return refuse_diag("http_not_allowed", "external http fetch is only allowed in action_<name>", req.actor.clone(), req.key.clone())
+        }
     }
-    let Context { state, db, .. } = move ctx
+    let Context { state, db, scheduler, .. } = move ctx
     let Db { writes, .. } = move db
-    Response {
-        ok: true,
-        error: "",
-        state: std.json.encode(state),
-        writes,
-        pending_query: .None,
-        pending_call: .None,
-        diagnostic: .None,
-    }
+    let Scheduler { jobs } = move scheduler
+    ok_response(std.json.encode(state), writes, jobs)
 }
 
 priv fn finish_query<S, R: std.Json>(
@@ -159,40 +224,21 @@ priv fn finish_query<S, R: std.Json>(
     move outcome: Result<R, Yield>,
 ) -> Response {
     match outcome {
-        .Ok(value) => Response {
-            ok: true,
-            error: "",
-            state: std.json.encode(value),
-            writes: [],
-            pending_query: .None,
-            pending_call: .None,
-            diagnostic: .None,
-        }
+        .Ok(value) => ok_response(std.json.encode(value), [], [])
         .Err(.Query) => {
             let QueryContext { db, .. } = move ctx
             let ReadDb { pending_query, .. } = move db
-            Response {
-                ok: true,
-                error: "",
-                state: "",
-                writes: [],
-                pending_query,
-                pending_call: .None,
-                diagnostic: .None,
-            }
+            yield_query(pending_query)
         }
         .Err(.Call) => {
             let QueryContext { actors, .. } = move ctx
             let ReadActors { pending_call, .. } = move actors
-            Response {
-                ok: true,
-                error: "",
-                state: "",
-                writes: [],
-                pending_query: .None,
-                pending_call,
-                diagnostic: .None,
-            }
+            yield_call(pending_call)
+        }
+        .Err(.Storage) => {
+            let QueryContext { storage, .. } = move ctx
+            let ReadStorage { pending, .. } = move storage
+            yield_storage(pending)
         }
         .Err(.DbDecode) => {
             let msg = ctx.db.last_error.clone()
@@ -201,6 +247,13 @@ priv fn finish_query<S, R: std.Json>(
         .Err(.ActorCall) => {
             let msg = ctx.actors.last_error.clone()
             refuse_diag("actor_call_failed", msg, actor, key)
+        }
+        .Err(.StorageError) => {
+            let msg = ctx.storage.last_error.clone()
+            refuse_diag("storage_error", msg, actor, key)
+        }
+        .Err(.Http) | .Err(.HttpError) => {
+            refuse_diag("http_not_allowed", "external http fetch is only allowed in action_<name>", actor, key)
         }
     }
 }
@@ -236,6 +289,12 @@ pub fn run_query_noargs<S: std.Json, R: std.Json>(
             call_results: req.call_results.clone(),
             call_index: 0,
             pending_call: .None,
+            last_error: "",
+        },
+        storage: ReadStorage {
+            results: req.storage_results.clone(),
+            index: 0,
+            pending: .None,
             last_error: "",
         },
     }
@@ -280,42 +339,29 @@ pub fn run_query<S: std.Json, A: std.Json, R: std.Json>(
             pending_call: .None,
             last_error: "",
         },
+        storage: ReadStorage {
+            results: req.storage_results.clone(),
+            index: 0,
+            pending: .None,
+            last_error: "",
+        },
     }
     match query_fn(mut ctx, args) {
-        .Ok(value) => Response {
-            ok: true,
-            error: "",
-            state: std.json.encode(value),
-            writes: [],
-            pending_query: .None,
-            pending_call: .None,
-            diagnostic: .None,
-        }
+        .Ok(value) => ok_response(std.json.encode(value), [], [])
         .Err(.Query) => {
             let QueryContext { db, .. } = move ctx
             let ReadDb { pending_query, .. } = move db
-            Response {
-                ok: true,
-                error: "",
-                state: "",
-                writes: [],
-                pending_query,
-                pending_call: .None,
-                diagnostic: .None,
-            }
+            yield_query(pending_query)
         }
         .Err(.Call) => {
             let QueryContext { actors, .. } = move ctx
             let ReadActors { pending_call, .. } = move actors
-            Response {
-                ok: true,
-                error: "",
-                state: "",
-                writes: [],
-                pending_query: .None,
-                pending_call,
-                diagnostic: .None,
-            }
+            yield_call(pending_call)
+        }
+        .Err(.Storage) => {
+            let QueryContext { storage, .. } = move ctx
+            let ReadStorage { pending, .. } = move storage
+            yield_storage(pending)
         }
         .Err(.DbDecode) => {
             let msg = ctx.db.last_error.clone()
@@ -324,6 +370,165 @@ pub fn run_query<S: std.Json, A: std.Json, R: std.Json>(
         .Err(.ActorCall) => {
             let msg = ctx.actors.last_error.clone()
             refuse_diag("actor_call_failed", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.StorageError) => {
+            let msg = ctx.storage.last_error.clone()
+            refuse_diag("storage_error", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.Http) | .Err(.HttpError) => {
+            refuse_diag("http_not_allowed", "external http fetch is only allowed in action_<name>", req.actor.clone(), req.key.clone())
+        }
+    }
+}
+
+priv fn finish_action<R: std.Json>(
+    move actor: str,
+    move key: str,
+    move ctx: ActionContext,
+    move outcome: Result<R, Yield>,
+) -> Response {
+    match outcome {
+        .Ok(value) => ok_response(std.json.encode(value), [], [])
+        .Err(.Http) => {
+            let ActionContext { http, .. } = move ctx
+            let Http { pending, .. } = move http
+            yield_http(pending)
+        }
+        .Err(.Call) => {
+            let ActionContext { actors, .. } = move ctx
+            let Actors { pending_call, .. } = move actors
+            yield_call(pending_call)
+        }
+        .Err(.Storage) => {
+            let ActionContext { storage, .. } = move ctx
+            let Storage { pending, .. } = move storage
+            yield_storage(pending)
+        }
+        .Err(.HttpError) => {
+            let msg = ctx.http.last_error.clone()
+            refuse_diag("http_fetch_failed", msg, actor, key)
+        }
+        .Err(.ActorCall) => {
+            let msg = ctx.actors.last_error.clone()
+            refuse_diag("actor_call_failed", msg, actor, key)
+        }
+        .Err(.StorageError) => {
+            let msg = ctx.storage.last_error.clone()
+            refuse_diag("storage_error", msg, actor, key)
+        }
+        .Err(.Query) | .Err(.DbDecode) => {
+            refuse_diag("db_not_allowed", "direct db access is not allowed in action_<name>; call an actor instead", actor, key)
+        }
+    }
+}
+
+pub fn run_action_noargs<R: std.Json>(
+    req: Request,
+    action_fn: fn(mut ActionContext) -> Result<R, Yield>,
+) -> Response {
+    let env_value: Option<env.Env> = try { std.json.decode<env.Env>(req.env)? }
+    let .Some(env_value) = move env_value else {
+        return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
+    }
+    let .Some(auth) = middleware.authorize(env_value, req.token, req.session) else {
+        return refuse_diag("unauthorized", "missing or invalid credentials", req.actor.clone(), req.key.clone())
+    }
+    let ctx = ActionContext {
+        auth,
+        env: env_value,
+        key: req.key.clone(),
+        http: Http {
+            results: req.http_results.clone(),
+            index: 0,
+            pending: .None,
+            last_error: "",
+        },
+        actors: Actors {
+            call_results: req.call_results.clone(),
+            call_index: 0,
+            pending_call: .None,
+            last_error: "",
+        },
+        storage: Storage {
+            results: req.storage_results.clone(),
+            index: 0,
+            pending: .None,
+            last_error: "",
+        },
+    }
+    let outcome = action_fn(mut ctx)
+    finish_action<R>(req.actor.clone(), req.key.clone(), move ctx, move outcome)
+}
+
+pub fn run_action<A: std.Json, R: std.Json>(
+    req: Request,
+    action_fn: fn(mut ActionContext, A) -> Result<R, Yield>,
+) -> Response {
+    let env_value: Option<env.Env> = try { std.json.decode<env.Env>(req.env)? }
+    let .Some(env_value) = move env_value else {
+        return refuse_diag("invalid_env", "failed to decode server env", req.actor.clone(), req.key.clone())
+    }
+    let .Some(auth) = middleware.authorize(env_value, req.token, req.session) else {
+        return refuse_diag("unauthorized", "missing or invalid credentials", req.actor.clone(), req.key.clone())
+    }
+    let parsed_args: Option<A> = try { std.json.decode<A>(req.action_args)? }
+    let .Some(args) = move parsed_args else {
+        return refuse_diag("invalid_action_args", "failed to decode typed action args", req.actor.clone(), req.key.clone())
+    }
+    let ctx = ActionContext {
+        auth,
+        env: env_value,
+        key: req.key.clone(),
+        http: Http {
+            results: req.http_results.clone(),
+            index: 0,
+            pending: .None,
+            last_error: "",
+        },
+        actors: Actors {
+            call_results: req.call_results.clone(),
+            call_index: 0,
+            pending_call: .None,
+            last_error: "",
+        },
+        storage: Storage {
+            results: req.storage_results.clone(),
+            index: 0,
+            pending: .None,
+            last_error: "",
+        },
+    }
+    match action_fn(mut ctx, args) {
+        .Ok(value) => ok_response(std.json.encode(value), [], [])
+        .Err(.Http) => {
+            let ActionContext { http, .. } = move ctx
+            let Http { pending, .. } = move http
+            yield_http(pending)
+        }
+        .Err(.Call) => {
+            let ActionContext { actors, .. } = move ctx
+            let Actors { pending_call, .. } = move actors
+            yield_call(pending_call)
+        }
+        .Err(.Storage) => {
+            let ActionContext { storage, .. } = move ctx
+            let Storage { pending, .. } = move storage
+            yield_storage(pending)
+        }
+        .Err(.HttpError) => {
+            let msg = ctx.http.last_error.clone()
+            refuse_diag("http_fetch_failed", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.ActorCall) => {
+            let msg = ctx.actors.last_error.clone()
+            refuse_diag("actor_call_failed", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.StorageError) => {
+            let msg = ctx.storage.last_error.clone()
+            refuse_diag("storage_error", msg, req.actor.clone(), req.key.clone())
+        }
+        .Err(.Query) | .Err(.DbDecode) => {
+            refuse_diag("db_not_allowed", "direct db access is not allowed in action_<name>; call an actor instead", req.actor.clone(), req.key.clone())
         }
     }
 }

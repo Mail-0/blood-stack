@@ -6,7 +6,9 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 
 ## Where things go
 
-- New backend logic: `app/actors/<name>.blood` with `State`, typed `Action` enum, `init()`, `handle(mut ctx, action) -> Result<bool, stack.Yield>`, and reactive `query_<name>(mut ctx: stack.QueryContext<State>[, args]) -> Result<T, stack.Yield>`
+- New backend logic: `app/actors/<name>.blood` with `State`, typed `Action` enum, `init()`, `handle(mut ctx, action) -> Result<bool, stack.Yield>`, reactive `query_<name>(mut ctx: stack.QueryContext<State>[, args]) -> Result<T, stack.Yield>`, and external HTTP `action_<name>(mut ctx: stack.ActionContext[, args]) -> Result<T, stack.Yield>`
+- Scheduled jobs & crons: `ctx.scheduler.run_after(delay_ms, actor, key, action)` (persisted to `_stack_scheduled_jobs` + Rivet alarms) and `app/crons.blood` (`pub fn register(mut crons: stack.Crons)` calling `crons.every<Action>(name, interval_ms, actor, key, action)`)
+- File/blob storage & images: `ctx.storage` (`put_text`, `put_base64`, `get`, `get_url`, `delete`; local `.stack-storage/` in dev, S3/R2 via `STACK_S3_BUCKET` / `S3_BUCKET` in prod) and `cx.image(url, width, height, alt)` in routes (rendered on web canvas + BloodUI native)
 - New page: `app/routes/<name>.blood` or dynamic `app/routes/<dir>/[id].blood` with `view(mut cx: stack.ViewContext) -> bloodui.Div` and `keymap(key, actor_key) -> Option<stack.MutationCall>`
 - Table: `app/db/migrations/NNNN_name.sql` (checksum-tracked in `_stack_migrations`), write with `ctx.db.exec(sql, params)`, read typed rows with `ctx.db.query<Row>(sql, params)?`; actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction
 - Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?`, `ctx.actors.get<TargetState>(actor, key)?`, and `ctx.actors.query<R>(actor, key, query, args)?`
@@ -30,17 +32,20 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - `GET /api/actors/{actor}/{key}` returns `{"state": "<json>"}`
 - `POST` same path with `{"action": <typed JSON>}` and `content-type: application/json`
 - `GET /api/query/{actor}/{key}/{query}?args=<json>` evaluates a read-only reactive query
+- `POST /api/action/{actor}/{key}/{action}` runs an external HTTP action (`action_<name>`) with JSON args
+- `POST /api/storage` uploads a blob and returns `{id, url, content_type, size}`; `GET|HEAD /api/storage/{id}` serves it; `DELETE /api/storage/{id}` deletes it
 - `GET /api/sync` is a multiplexed WebSocket (`modify` / `transition`) authenticated via `stack_session` cookie, `Authorization: Bearer`, or `?token=`
 - Errors return `{"error": "<code>", "diagnostic": {"source", "severity", "code", "message", "actor", "key"}}`
 
 ## Not there yet
 
-compile-time SQL checking, row-level SQL invalidation, OAuth/OIDC providers, canvas image rendering.
+compile-time SQL checking, row-level SQL invalidation, OAuth/OIDC providers, cron expression syntax, signed direct-upload URLs.
 
 ## Examples
 
 - app/actors/counter.blood
 - app/actors/audit.blood
+- app/crons.blood
 - app/routes/index.blood
 - app/routes/audit.blood
 - app/routes/counters/[id].blood
