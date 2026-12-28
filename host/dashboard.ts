@@ -65,6 +65,8 @@ function stripSqlStringsAndComments(sql: string): string {
   let out = ''
   let inSingle = false
   let inDouble = false
+  let inBracket = false
+  let inBacktick = false
   let inLineComment = false
   let inBlockComment = false
 
@@ -105,6 +107,19 @@ function stripSqlStringsAndComments(sql: string): string {
       continue
     }
 
+    if (inBracket) {
+      if (ch === ']') inBracket = false
+      continue
+    }
+
+    if (inBacktick) {
+      if (ch === '`') {
+        if (next === '`') i++
+        else inBacktick = false
+      }
+      continue
+    }
+
     if (ch === '-' && next === '-') {
       inLineComment = true
       i++
@@ -125,6 +140,18 @@ function stripSqlStringsAndComments(sql: string): string {
 
     if (ch === '"') {
       inDouble = true
+      out += ' '
+      continue
+    }
+
+    if (ch === '[') {
+      inBracket = true
+      out += ' '
+      continue
+    }
+
+    if (ch === '`') {
+      inBacktick = true
       out += ' '
       continue
     }
@@ -226,13 +253,15 @@ export function validateReadOnlySql(
       return { ok: false, error: `PRAGMA ${pragmaName ?? ''} is not allowed in read-only queries` }
     }
   }
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i]
-    if (MUTATING_KEYWORDS.has(word)) {
-      return { ok: false, error: `mutating SQL keyword ${word} is not allowed in read-only queries` }
-    }
-    if (word === 'REPLACE' && (i === 0 || words[i + 1] === 'INTO')) {
-      return { ok: false, error: 'mutating SQL keyword REPLACE is not allowed in read-only queries' }
+  if (first !== 'EXPLAIN') {
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i]
+      if (MUTATING_KEYWORDS.has(word)) {
+        return { ok: false, error: `mutating SQL keyword ${word} is not allowed in read-only queries` }
+      }
+      if (word === 'REPLACE' && (i === 0 || words[i + 1] === 'INTO')) {
+        return { ok: false, error: 'mutating SQL keyword REPLACE is not allowed in read-only queries' }
+      }
     }
   }
   return { ok: true, sql: stmt }
