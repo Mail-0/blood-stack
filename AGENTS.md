@@ -8,18 +8,21 @@ app/routes/<name>.blood     one page per file, index is "/", [param].blood is ":
 app/crons.blood             recurring cron jobs registered via crons.every(...)
 app/middleware.blood        session, user, role, and bearer token auth
 app/env.blood               server env schema
+app/db/schema.blood         typed Blood SQLite schema (tables, columns, indexes)
 app/db/migrations/*.sql     tracked actor SQLite migrations (NNNN_name.sql)
-stack/                      framework code in Blood (server, web client, native client)
+stack/                      framework code in Blood (server, schema, web client, native client)
 host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket, scheduler, crons, blob storage, sessions
+host/invalidation.ts        row-level / key-predicate read-set invalidation for /api/sync
 web/                        responsive DPR canvas renderer with images, IME, and accessibility tree
-cli/stack.ts                dev (with file watching), build, check, test, deploy
+cli/stack.ts                dev (with file watching), build, check, test, deploy, db (diff, generate)
 cli/deploy.ts               end-to-end deploy pipeline (Docker, Railway, Rivet Cloud, live smoke checks)
+cli/db.ts                   schema parser, migration differ/generator, typed db helper codegen, SQL checker
 gen/                        generated, never edit
 ```
 
 ## Commands
 
-`bun run dev`, `bun run build`, `bun run check`, `bun run test`, `bun run deploy`. Pass `--json` (or `STACK_JSON=1`) to `check`, `build`, `dev`, or `deploy` for structured JSON diagnostics. Before handing off, run `bun run test`, `bun run build`, `blood check`, and `blood lint`.
+`bun run dev`, `bun run build`, `bun run check`, `bun run test`, `bun run deploy`, `bun run db:diff`, `bun run db:generate`. Pass `--json` (or `STACK_JSON=1`) to `check`, `build`, `dev`, `deploy`, or `db` for structured JSON diagnostics. Before handing off, run `bun run test`, `bun run build`, `blood check`, and `blood lint`.
 
 `bun run dev` watches `app/`, `stack/`, and `host/`, rebuilds WASM, and restarts the host while keeping the Rivet engine alive so actor state persists across reloads.
 
@@ -75,10 +78,10 @@ Dynamic routes live under `app/routes/` using bracket segments such as `app/rout
 | Primitive | Where | Today | Not yet |
 | --- | --- | --- | --- |
 | state | `State` in `app/actors` | durable per actor key in `_stack_state`, committed atomically with SQLite writes | |
-| queries | `query_<name>` + generated `api.<actor>.<query>` | typed read-only reactive queries over `/api/sync` with state, SQLite table, and cross-actor invalidation, local UI state, and optimistic mutations | row-level SQL invalidation |
+| queries | `query_<name>` + generated `api.<actor>.<query>` | typed read-only reactive queries over `/api/sync` with state, row-level/key-predicate SQLite, and cross-actor invalidation, local UI state, and optimistic mutations | |
 | actions | `Action` enum in `app/actors` | typed JSON payloads via `api.<actor>.mutate` / `mutate_with` on server, web, and native | |
 | routes | `app/routes/**` | static and dynamic `[param].blood` routes on web and native with `cx.param` / `cx.param_or` | |
-| db | `ctx.db.exec`, `ctx.db.query<Row>`, `app/db/migrations` | parameterized writes, typed row reads, checksum-tracked `_stack_migrations`, atomic state+SQL commits | compile-time SQL checking |
+| db | `app/db/schema.blood`, `gen/db.blood`, `ctx.db.exec`, `ctx.db.query<Row>`, `app/db/migrations` | Blood-defined schema, CLI migration diff/generate (`db:diff`, `db:generate`), generated typed table/row helpers (`db.tables.*`), compile-time SQL checking, parameterized writes, checksum-tracked `_stack_migrations`, atomic state+SQL commits | |
 | auth | `app/middleware.blood` `authorize(env, token, session)` gives `ctx.auth` | HMAC-SHA256 `stack_session` HttpOnly cookies, `/api/auth/{login,logout,me}`, `STACK_USERS` users/roles, `ctx.auth.has_role`, bearer token + anonymous dev fallback | OAuth/OIDC providers |
 | secrets/env | `app/env.blood` `Env`, read as `ctx.env` | host injects declared keys from env, `STACK_SECRETS_FILE`, or `STACK_SECRETS_DIR`, server side, with build/deploy env separation check | non-string types |
 | context | `stack.Context<S>`: `auth`, `env`, `key`, `state`, `db`, `actors`, `scheduler`, `storage` | actor-to-actor `ctx.actors.call` / `get` / `query` with cycle and depth guards | |

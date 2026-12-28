@@ -1,0 +1,39 @@
+namespace db.schema_tests
+
+test "app schema declares counter_events and audit_entries tables with valid SQL" {
+    let s = db.schema()
+    assert s.tables.len() == 2
+    assert s.tables[0].name == "counter_events"
+    assert s.tables[1].name == "audit_entries"
+    let ddl = stack.schema_ddl(s)
+    assert ddl.len() == 2
+    assert ddl[0].contains("CREATE TABLE IF NOT EXISTS counter_events")
+    assert ddl[0].contains("id INTEGER PRIMARY KEY AUTOINCREMENT")
+    assert ddl[1].contains("CREATE TABLE IF NOT EXISTS audit_entries")
+
+    let idx = stack.Index { name: "idx_events_action", columns: ["action"], unique: false }
+    assert idx.create_sql("counter_events") == "CREATE INDEX IF NOT EXISTS idx_events_action ON counter_events (action)"
+}
+
+test "generated typed insert helpers emit parameterized SQL" {
+    let write_db = stack.Db {
+        writes: [],
+        query_results: [],
+        query_index: 0,
+        pending_query: .None,
+        last_error: "",
+    }
+    db.tables.insert_counter_events(
+        mut write_db,
+        db.tables.NewCounterEvents { action: "add:1", count: 1, user: "alice" },
+    )
+    db.tables.insert_audit_entries(
+        mut write_db,
+        db.tables.NewAuditEntries { source_actor: "counter", source_key: "main", summary: "add:1 -> 1", user: "alice" },
+    )
+    assert write_db.writes.len() == 2
+    assert write_db.writes[0].sql == "INSERT INTO counter_events (action, count, user) VALUES (?, ?, ?)"
+    assert write_db.writes[0].params.len() == 3 && write_db.writes[0].params[0] == "add:1"
+    assert write_db.writes[1].sql == "INSERT INTO audit_entries (source_actor, source_key, summary, user) VALUES (?, ?, ?, ?)"
+    assert write_db.writes[1].params.len() == 4 && write_db.writes[1].params[0] == "counter"
+}

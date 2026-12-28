@@ -32,6 +32,7 @@ export type DeployDeps = {
   runBloodCheck: (jsonMode: boolean, quiet?: boolean) => Promise<{ ok: boolean; diagnostics: Diagnostic[] }>
   buildWasm: (jsonMode?: boolean, emitSuccess?: boolean, quiet?: boolean) => Promise<{ ok: boolean; diagnostics: Diagnostic[] }>
   verifyEnvSeparation: (checkWasm?: boolean) => Diagnostic[]
+  checkProjectSql?: () => Diagnostic[]
 }
 
 type Manifest = {
@@ -198,15 +199,17 @@ async function runCommand(
 
 async function buildAndPushDockerImage(
   image: string,
-  opts: { push: boolean; quiet: boolean },
+  opts: { build: boolean; push: boolean; quiet: boolean },
 ): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
-  const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
-    quiet: opts.quiet,
-  })
-  if (!buildRes.ok) {
-    return {
-      ok: false,
-      diagnostic: makeDiag('docker_build_failed', `docker build failed: ${(buildRes.stderr || buildRes.stdout).trim().slice(-500)}`),
+  if (opts.build) {
+    const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
+      quiet: opts.quiet,
+    })
+    if (!buildRes.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('docker_build_failed', `docker build failed: ${(buildRes.stderr || buildRes.stdout).trim().slice(-500)}`),
+      }
     }
   }
   if (!opts.push) return { ok: true }
@@ -572,6 +575,10 @@ async function deployToRivetManaged(opts: {
         ),
       }
     }
+    if (endpointNamespace !== engineNamespace) {
+      parsed.username = engineNamespace
+      endpoint = parsed.toString().replace(/\/$/, '')
+    }
     origin = parsed.origin
     runnerToken = decodeURIComponent(parsed.password)
   } else {
@@ -606,7 +613,7 @@ async function deployToRivetManaged(opts: {
     STACK_PROD: '1',
     STACK_HOST: '0.0.0.0',
     RIVET_ENDPOINT: endpoint,
-    ...(opts.runnerUrl ? { STACK_RUNNER_URL: opts.runnerUrl } : {}),
+    ...(opts.runnerUrl ? { STACK_RUNNER_URL: opts.runnerUrl } : { STACK_SKIP_RUNNER_REGISTRATION: '1' }),
   }
   const putPool = await rivetCloudFetch(
     opts.cloudToken,
@@ -901,6 +908,13 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   }
   const target = targetRes.target
 
+  if (deps.checkProjectSql) {
+    const sqlDiags = deps.checkProjectSql()
+    if (sqlDiags.length > 0) {
+      diagnostics.push(...sqlDiags)
+    }
+  }
+
   const checked = await deps.runBloodCheck(false, jsonMode)
   if (!checked.ok) {
     diagnostics.push(...checked.diagnostics)
@@ -1083,6 +1097,26 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
   }
+  const storageEnvKeys = [
+    'STACK_S3_BUCKET',
+    'S3_BUCKET',
+    'STACK_S3_ENDPOINT',
+    'S3_ENDPOINT',
+    'STACK_S3_REGION',
+    'AWS_REGION',
+    'STACK_S3_ACCESS_KEY_ID',
+    'S3_ACCESS_KEY_ID',
+    'AWS_ACCESS_KEY_ID',
+    'STACK_S3_SECRET_ACCESS_KEY',
+    'S3_SECRET_ACCESS_KEY',
+    'AWS_SECRET_ACCESS_KEY',
+    'STACK_S3_PREFIX',
+    'STACK_STORAGE_DIR',
+  ]
+  for (const key of storageEnvKeys) {
+    const val = effectiveEnv(key)
+    if (val) runtimeEnv[key] = val
+  }
   if (rawEndpoint) runtimeEnv.RIVET_ENDPOINT = rawEndpoint
   if (effectiveToken) runtimeEnv.STACK_AUTH_TOKEN = effectiveToken
   if (effectiveSecret) runtimeEnv.STACK_AUTH_SECRET = effectiveSecret
@@ -1092,8 +1126,9 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
 
   if (!dryRun) {
     const shouldBuildDocker = Boolean(image) && !noBuildImage && (target === 'docker' || target === 'railway' || target === 'rivet-managed')
-    if (shouldBuildDocker) {
-      const dockerRes = await buildAndPushDockerImage(image, { push: !noPush, quiet: jsonMode })
+    const shouldPushDocker = Boolean(image) && !noPush && (shouldBuildDocker || target === 'docker')
+    if (shouldBuildDocker || shouldPushDocker) {
+      const dockerRes = await buildAndPushDockerImage(image, { build: shouldBuildDocker, push: shouldPushDocker, quiet: jsonMode })
       if (!dockerRes.ok) {
         const result: DeployResult = {
           ok: false,

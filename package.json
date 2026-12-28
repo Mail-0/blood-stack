@@ -8,7 +8,9 @@
     "build": "bun cli/stack.ts build",
     "check": "bun cli/stack.ts check",
     "test": "bun cli/stack.ts test",
-    "deploy": "bun cli/stack.ts deploy"
+    "deploy": "bun cli/stack.ts deploy",
+    "db:diff": "bun cli/stack.ts db diff",
+    "db:generate": "bun cli/stack.ts db generate"
   },
   "dependencies": {
     "rivetkit": "2.3.2"

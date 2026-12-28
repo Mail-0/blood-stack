@@ -1,8 +1,19 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import {
+  checkActorSql,
+  checkProjectSql,
+  diffSchemaMigrations,
+  generateDbBlood,
+  generateMigrationFile,
+  loadSchemaFile,
+  parseSchemaSource,
+} from './db'
 import { runDeployPipeline, type DeployResult } from './deploy'
+
+export { checkActorSql, checkProjectSql, diffSchemaMigrations, generateDbBlood, generateMigrationFile, loadSchemaFile, parseSchemaSource }
 
 const root = resolve(import.meta.dir, '..')
 
@@ -43,6 +54,7 @@ type QueryDef = {
   name: string
   argType: string | null
   returnType: string
+  readsState: boolean
 }
 
 const BUILTIN_TYPES = new Set(['Vec', 'Option', 'Result', 'Map', 'Set'])
@@ -55,6 +67,42 @@ function qualifyType(raw: string, actor: string): string {
   })
 }
 
+function detectQueryReadsState(src: string, bodyStart: number, ctxParamName: string): boolean {
+  const openBrace = src.indexOf('{', bodyStart)
+  if (openBrace === -1) return true
+  let depth = 0
+  let closeBrace = -1
+  let inString = false
+  for (let i = openBrace; i < src.length; i++) {
+    const ch = src[i]
+    if (inString) {
+      if (ch === '\\') i++
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '{') depth++
+    else if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        closeBrace = i
+        break
+      }
+    }
+  }
+  if (closeBrace === -1) return true
+  const body = src.slice(openBrace + 1, closeBrace)
+  const identRe = new RegExp(`\\b${ctxParamName}\\b(?:\\.([a-zA-Z_][a-zA-Z0-9_]*))?`, 'g')
+  for (const m of body.matchAll(identRe)) {
+    const field = m[1]
+    if (!field || field === 'state') return true
+  }
+  return false
+}
+
 function parseActorQueries(actor: string): QueryDef[] {
   const src = readFileSync(join(root, `app/actors/${actor}.blood`), 'utf8')
   const out: QueryDef[] = []
@@ -65,12 +113,15 @@ function parseActorQueries(actor: string): QueryDef[] {
       .split(',')
       .map((p) => p.trim())
       .filter((p) => p.length > 0)
+    const firstParamMatch = params[0]?.match(/^(?:mut\s+)?([a-z_][a-z0-9_]*)\s*:/)
+    const ctxName = firstParamMatch?.[1] ?? 'ctx'
     let argType: string | null = null
     if (params.length >= 2) {
       const colon = params[1].indexOf(':')
       if (colon !== -1) argType = qualifyType(params[1].slice(colon + 1), actor)
     }
-    out.push({ name, argType, returnType: qualifyType(rawReturn, actor) })
+    const readsState = detectQueryReadsState(src, (match.index ?? 0) + match[0].length, ctxName)
+    out.push({ name, argType, returnType: qualifyType(rawReturn, actor), readsState })
   }
   return out
 }
@@ -166,17 +217,32 @@ export function generate() {
   const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
   const actorActions = Object.fromEntries(actors.map((a) => [a, parseActorActions(a)]))
   const queriesManifest = Object.fromEntries(actors.map((a) => [a, actorQueries[a].map((q) => q.name)]))
+  const queryMeta = Object.fromEntries(
+    actors.map((a) => [a, Object.fromEntries(actorQueries[a].map((q) => [q.name, { readsState: q.readsState }]))]),
+  )
+  const loadedSchema = loadSchemaFile(root)
+  const schemaManifest =
+    loadedSchema.schema && loadedSchema.diagnostics.length === 0
+      ? {
+          tables: Object.fromEntries(
+            loadedSchema.schema.tables.map((t) => [t.name, t.columns.map((c) => c.name)]),
+          ),
+        }
+      : { tables: {} }
   const actionsManifest = Object.fromEntries(actors.map((a) => [a, actorActions[a].map((q) => q.name)]))
   const hasCrons = existsSync(join(root, 'app/crons.blood'))
   mkdirSync(join(root, 'gen'), { recursive: true })
   writeFileSync(
     join(root, 'gen/manifest.json'),
     JSON.stringify(
-      { actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest, actions: actionsManifest, hasCrons },
+      { actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest, queryMeta, schema: schemaManifest, actions: actionsManifest, hasCrons },
       null,
       2,
     ),
   )
+  if (loadedSchema.schema && loadedSchema.diagnostics.length === 0) {
+    writeFileSync(join(root, 'gen/db.blood'), generateDbBlood(loadedSchema.schema))
+  }
   for (const actor of actors) {
     const queries = actorQueries[actor]
     const queryFns = queries
@@ -290,6 +356,17 @@ ${actionDispatchArms}
 }
 
 priv fn dispatch(req: stack.Request) -> stack.Response {
+    if req.actor == "__schema" {
+        return stack.Response {
+            ok: true,
+            error: "",
+            state: std.json.encode(stack.schema_ddl(db.schema())),
+            writes: [],
+            pending_query: .None,
+            pending_call: .None,
+            diagnostic: .None,
+        }
+    }
 ${cronsArm}
     if req.action_name != "" {
         return dispatch_action(req)
@@ -635,6 +712,12 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
 
 async function runDev(jsonMode: boolean) {
   const ports = { engine: 6420, runner: 6421, gateway: 8787 }
+  const sqlDiags = checkProjectSql(root)
+  if (sqlDiags.length > 0) {
+    if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sqlDiags }))
+    else for (const d of sqlDiags) console.error(`[${d.source}:${d.code}] ${d.file ? `${d.file}:${d.line ?? 0}: ` : ''}${d.message}`)
+    throw new Error('initial sql check failed')
+  }
   const initial = await buildWasm(jsonMode)
   if (!initial.ok) throw new Error('initial wasm build failed')
   await startEngine('blood-stack-dev', ports.engine)
@@ -658,6 +741,12 @@ async function runDev(jsonMode: boolean) {
     try {
       if (kind === 'wasm') {
         generate()
+        const sqlDiags = checkProjectSql(root)
+        if (sqlDiags.length > 0) {
+          if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sqlDiags }))
+          else for (const d of sqlDiags) console.error(`[${d.source}:${d.code}] ${d.file ? `${d.file}:${d.line ?? 0}: ` : ''}${d.message}`)
+          return
+        }
         const checked = await runBloodCheck(jsonMode)
         if (!checked.ok) return
         const built = await buildWasm(jsonMode)
@@ -788,7 +877,12 @@ export function verifyEnvSeparation(checkWasm = false): Diagnostic[] {
 }
 
 export async function runDeploy(args: string[], jsonMode: boolean): Promise<DeployResult> {
-  return runDeployPipeline(args, jsonMode, { runBloodCheck, buildWasm, verifyEnvSeparation })
+  return runDeployPipeline(args, jsonMode, {
+    runBloodCheck,
+    buildWasm,
+    verifyEnvSeparation,
+    checkProjectSql: () => checkProjectSql(root),
+  })
 }
 
 async function main(args: string[]) {
@@ -796,15 +890,33 @@ async function main(args: string[]) {
   const command = args.find((a) => !a.startsWith('-'))
   generate()
   if (command === 'check') {
-    const result = await runBloodCheck(jsonMode)
+    const sqlDiags = checkProjectSql(root)
     const sepDiags = verifyEnvSeparation(false)
-    if (sepDiags.length > 0) {
-      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sepDiags }))
-      else for (const d of sepDiags) console.error(`[${d.source}:${d.code}] ${d.file}:${d.line}: ${d.message}`)
+    const preDiags = [...sqlDiags, ...sepDiags]
+    const result = await runBloodCheck(false)
+    const allDiags = [...preDiags, ...result.diagnostics]
+    const ok = result.ok && preDiags.length === 0
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok, stage: 'check', diagnostics: allDiags }))
+    } else if (!ok) {
+      for (const d of allDiags) {
+        const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+        console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+      }
+    }
+    if (!ok) process.exit(1)
+  } else if (command === 'build') {
+    const sqlDiags = checkProjectSql(root)
+    if (sqlDiags.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'build', diagnostics: sqlDiags }))
+      else {
+        for (const d of sqlDiags) {
+          const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+          console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+        }
+      }
       process.exit(1)
     }
-    if (!result.ok) process.exit(1)
-  } else if (command === 'build') {
     const built = await buildWasm(jsonMode, false)
     if (!built.ok) process.exit(1)
     const sepDiags = verifyEnvSeparation(true)
@@ -818,12 +930,73 @@ async function main(args: string[]) {
     if (jsonMode) {
       console.log(JSON.stringify({ ok: true, stage: 'build', diagnostics: [] }))
     }
+  } else if (command === 'db') {
+    const sub = args.filter((a) => !a.startsWith('-'))[1]
+    const loaded = loadSchemaFile(root)
+    if (!loaded.schema) {
+      const diag: Diagnostic = {
+        source: 'db',
+        severity: 'error',
+        code: 'schema_not_found',
+        message: 'app/db/schema.blood not found',
+        file: 'app/db/schema.blood',
+      }
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'db', diagnostics: [diag] }))
+      else console.error(`[db:schema_not_found] ${diag.message}`)
+      process.exit(1)
+    }
+    if (loaded.diagnostics.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'db', diagnostics: loaded.diagnostics }))
+      else for (const d of loaded.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      process.exit(1)
+    }
+    const migrationsDir = join(root, 'app/db/migrations')
+    if (sub === 'diff') {
+      const diff = diffSchemaMigrations(loaded.schema, migrationsDir)
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: true, stage: 'db:diff', ...diff }))
+      } else {
+        if (diff.inSync) {
+          console.log('schema and migrations are in sync')
+        } else {
+          for (const stmt of diff.statements) console.log(stmt)
+          for (const d of diff.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+        }
+      }
+    } else if (sub === 'generate') {
+      const slug = args.filter((a) => !a.startsWith('-'))[2] ?? 'schema_update'
+      const result = generateMigrationFile(loaded.schema, migrationsDir, slug)
+      const hasErrors = result.diagnostics.some((d) => d.severity === 'error')
+      if (result.created) generate()
+      if (jsonMode) {
+        console.log(JSON.stringify({ ok: !hasErrors, stage: 'db:generate', ...result }))
+      } else if (hasErrors) {
+        for (const d of result.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      } else if (result.created) {
+        console.log(`generated app/db/migrations/${result.file}`)
+      } else {
+        console.log('schema and migrations are already in sync')
+        for (const d of result.diagnostics) console.error(`[${d.source}:${d.code}] ${d.message}`)
+      }
+      if (hasErrors) process.exit(1)
+    } else {
+      console.error('usage: stack db <diff|generate [name]> [--json]')
+      process.exit(2)
+    }
   } else if (command === 'dev') {
     await runDev(jsonMode)
   } else if (command === 'deploy') {
     const deployed = await runDeploy(args, jsonMode)
     if (!deployed.ok) process.exit(1)
   } else if (command === 'test') {
+    const sqlDiags = checkProjectSql(root)
+    if (sqlDiags.length > 0) {
+      for (const d of sqlDiags) {
+        const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
+        console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
+      }
+      process.exit(1)
+    }
     const built = await buildWasm(false)
     if (!built.ok) process.exit(1)
     const sepDiags = verifyEnvSeparation(true)
@@ -841,7 +1014,7 @@ async function main(args: string[]) {
     }
     await sh(['bun', 'test', './tests/'])
   } else {
-    console.error('usage: stack <dev|build|check|test|deploy> [--json] [--dry-run]')
+    console.error('usage: stack <dev|build|check|test|deploy|db> [--json] [--dry-run]')
     process.exit(2)
   }
 }
