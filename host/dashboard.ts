@@ -221,6 +221,80 @@ function stripSqlCommentsAndSingleQuotes(sql: string): string {
   return out
 }
 
+function stripSqlComments(sql: string): string {
+  let out = ''
+  let inSingle = false
+  let inDouble = false
+  let inLineComment = false
+  let inBlockComment = false
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    const next = sql[i + 1]
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false
+        out += ' '
+      }
+      continue
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false
+        out += ' '
+        i++
+      }
+      continue
+    }
+
+    if (inSingle) {
+      out += ch
+      if (ch === "'") {
+        if (next === "'") {
+          out += next
+          i++
+        } else {
+          inSingle = false
+        }
+      }
+      continue
+    }
+
+    if (inDouble) {
+      out += ch
+      if (ch === '"') {
+        if (next === '"') {
+          out += next
+          i++
+        } else {
+          inDouble = false
+        }
+      }
+      continue
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true
+      i++
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      i++
+      continue
+    }
+
+    if (ch === "'") inSingle = true
+    else if (ch === '"') inDouble = true
+    out += ch
+  }
+
+  return out
+}
+
 export function validateReadOnlySql(
   sql: string,
   splitStatements: (input: string) => string[],
@@ -245,13 +319,15 @@ export function validateReadOnlySql(
     return { ok: false, error: `read-only query must start with SELECT, WITH, EXPLAIN, or PRAGMA (got ${first})` }
   }
   if (first === 'PRAGMA') {
-    if (cleaned.includes('=')) {
-      return { ok: false, error: 'PRAGMA assignments are not allowed in read-only queries' }
+    const pragmaText = stripSqlComments(stmt).trim()
+    const pragmaMatch =
+      /^PRAGMA\s+(?:(?:main|temp)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*(?:'[^']*'|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*)\s*\))?$/i.exec(
+        pragmaText,
+      )
+    if (!pragmaMatch || !READ_ONLY_PRAGMAS.has(pragmaMatch[1].toUpperCase())) {
+      return { ok: false, error: 'only read-only PRAGMA inspection statements are allowed' }
     }
-    const pragmaName = words[1] === 'MAIN' || words[1] === 'TEMP' ? words[2] : words[1]
-    if (!pragmaName || !READ_ONLY_PRAGMAS.has(pragmaName)) {
-      return { ok: false, error: `PRAGMA ${pragmaName ?? ''} is not allowed in read-only queries` }
-    }
+    return { ok: true, sql: stmt }
   }
   if (first !== 'EXPLAIN') {
     for (let i = 0; i < words.length; i++) {
