@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 let root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
@@ -644,9 +644,12 @@ async function runDev(jsonMode: boolean) {
     }, 200)
   }
 
+  const watchDirs = Array.from(
+    new Set([join(root, 'app'), join(root, 'stack'), join(frameworkRoot, 'stack')].filter((dir) => existsSync(dir))),
+  )
   const watchers = [
-    ...['app', 'stack'].filter((dir) => existsSync(join(root, dir))).map((dir) =>
-      watch(join(root, dir), { recursive: true }, (_event, filename) => {
+    ...watchDirs.map((dir) =>
+      watch(dir, { recursive: true }, (_event, filename) => {
         if (!filename) return
         if (filename.endsWith('.blood') || filename.endsWith('.sql')) schedule('wasm')
       }),
@@ -919,15 +922,18 @@ export async function runDeploy(args: string[], jsonMode: boolean): Promise<{ ok
   }
   writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
 
+  const relProject = root === frameworkRoot ? '' : relative(frameworkRoot, root).replaceAll('\\', '/')
+  const projectPrefix = relProject && !relProject.startsWith('..') ? `${relProject}/` : ''
+  const projectEnvLine = projectPrefix ? `ENV STACK_PROJECT_DIR=/app/${relProject}\n` : ''
   const dockerfile = `FROM oven/bun:1-slim
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY host ./host
 COPY web ./web
-COPY app/db/migrations ./app/db/migrations
-COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
-ENV STACK_PROD=1
+COPY ${projectPrefix}app/db/migrations ./${projectPrefix}app/db/migrations
+COPY ${projectPrefix}gen/server.wasm ${projectPrefix}gen/client.wasm ${projectPrefix}gen/manifest.json ./${projectPrefix}gen/
+${projectEnvLine}ENV STACK_PROD=1
 ENV STACK_HOST=0.0.0.0
 ENV STACK_PORT=8787
 ENV STACK_RUNNER_PORT=6421
