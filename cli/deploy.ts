@@ -1016,6 +1016,15 @@ async function deployToCloudflare(opts: {
       const listRes = await fetch(secretsUrl, {
         headers: { authorization: `Bearer ${opts.apiToken}` },
       })
+      if (!listRes.ok && listRes.status !== 404) {
+        return {
+          ok: false,
+          diagnostic: makeDiag(
+            'cloudflare_secret_failed',
+            `failed to list Cloudflare secrets (HTTP ${listRes.status})`,
+          ),
+        }
+      }
       if (listRes.ok) {
         const body = (await listRes.json()) as { result?: Array<{ name?: string }> }
         const staleNames = (body.result ?? [])
@@ -1037,7 +1046,15 @@ async function deployToCloudflare(opts: {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostic: makeDiag(
+          'cloudflare_secret_failed',
+          `failed to sync Cloudflare secrets: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      }
+    }
     if (!effectiveRunnerUrl) {
       const combined = `${res.stdout}\n${res.stderr}`
       const match = combined.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/i)
