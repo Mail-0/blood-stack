@@ -286,10 +286,15 @@ priv fn fit_text(batches: Vec<bloodui.PrimitiveBatch>) -> Vec<bloodui.PrimitiveB
 }
 
 priv fn fetch_image_bytes(base: str, token: str, url: str) -> Option<Vec<u8>> needs { http.Client } {
+    let is_same_origin = url.starts_with("/") || url.starts_with("$base/") || url == base
     let full_url = if url.starts_with("/") { "$base$url" } else { url.clone() }
     let fetched: Option<Vec<u8>> = try {
         let request = http.ClientRequest.get(full_url)
-        let authorized = if token == "" { request } else { request.with_header("authorization", "Bearer $token")? }
+        let authorized = if token == "" || !is_same_origin {
+            request
+        } else {
+            request.with_header("authorization", "Bearer $token")?
+        }
         let response = http.Client.execute(authorized)?.filter_status_ok()?
         response.body.clone()
     }
