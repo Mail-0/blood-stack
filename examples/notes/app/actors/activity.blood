@@ -1,0 +1,64 @@
+namespace actors.activity
+
+@derive(std.Json)
+pub struct ActivityRow {
+    pub id: i64
+    pub note_id: str
+    pub actor_user: str
+    pub summary: str
+}
+
+@derive(std.Json, Copy)
+pub struct RecentArgs {
+    pub limit: i64
+}
+
+@derive(std.Json, Copy)
+pub struct State {
+    pub total: i64
+}
+
+@derive(std.Json)
+pub enum Action {
+    Record { note_id: str, actor_user: str, summary: str }
+    Clear
+}
+
+pub fn init() -> State {
+    State { total: 0 }
+}
+
+pub fn handle(mut ctx: stack.Context<State>, action: Action) -> Result<bool, stack.Yield> {
+    match action {
+        .Record { note_id, actor_user: _, summary } => {
+            if summary.trim() == "" { return .Ok(false) }
+            let who = ctx.auth.user.clone()
+            ctx.db.exec(
+                "INSERT INTO activity_entries (note_id, actor_user, summary) VALUES (?, ?, ?)",
+                [note_id.clone(), who, summary.clone()],
+            )
+            ctx.state.total += 1
+            .Ok(true)
+        }
+        .Clear => {
+            if !ctx.auth.has_role("admin") && !ctx.auth.has_role("dev") {
+                return .Ok(false)
+            }
+            ctx.db.exec("DELETE FROM activity_entries", [])
+            ctx.state.total = 0
+            .Ok(true)
+        }
+    }
+}
+
+pub fn query_total(mut ctx: stack.QueryContext<State>) -> Result<i64, stack.Yield> {
+    .Ok(ctx.state.total)
+}
+
+pub fn query_recent(mut ctx: stack.QueryContext<State>, args: RecentArgs) -> Result<Vec<ActivityRow>, stack.Yield> {
+    let limit = if args.limit <= 0 { 20 } else { args.limit }
+    ctx.db.query<ActivityRow>(
+        "SELECT id, note_id, actor_user, summary FROM activity_entries ORDER BY id DESC LIMIT ?",
+        ["$limit"],
+    )
+}

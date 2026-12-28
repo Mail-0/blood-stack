@@ -1,0 +1,171 @@
+namespace routes.notes_routes_tests
+
+priv fn labels(response: stack.ClientResponse) -> str {
+    let out = ""
+    for label in response.draw.texts { out = "$out|${label.text}" }
+    out
+}
+
+priv fn render_index(
+    cache: Vec<stack.QueryEntry>,
+    local: Vec<stack.LocalEntry>,
+    click: Vec<f32>,
+    pressed: str,
+    text_input: str,
+    auth: Option<stack.Auth>,
+) -> stack.ClientResponse {
+    stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: cache.clone(),
+            local: local.clone(),
+            click: click.clone(),
+            pressed: pressed.clone(),
+            viewport: [960.0, 720.0],
+            text_input: text_input.clone(),
+            auth: auth.clone(),
+        },
+        routes.index.view,
+        routes.index.keymap,
+    )
+}
+
+test "index route preserves BloodUI font sizes, handles IME/text input, login, and optimistic create" {
+    let overview = std.json.encode(actors.board.Overview { note_count: 1, activity_total: 2, last_updated_by: "alice" })
+    let list_args = std.json.encode(actors.board.ListArgs { search: "", only_pinned: false })
+    let note_list: Vec<actors.board.NoteRow> = [
+        actors.board.NoteRow {
+            id: "welcome",
+            title: "Welcome Note",
+            body: "Hello team",
+            author: "alice",
+            updated_by: "alice",
+            revision: 1,
+            pinned: 1,
+        },
+    ]
+    let notes_json = std.json.encode(note_list)
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("board", "main", "overview", ""), data: overview, error: "" },
+        stack.QueryEntry { id: stack.sub_id("board", "main", "list", list_args), data: notes_json, error: "" },
+    ]
+    let first = render_index(cache.clone(), [], [], "", "", .None)
+    assert first.ok && first.wanted.len() == 2
+    assert labels(first).contains("Collab Notes")
+    assert labels(first).contains("Welcome Note")
+    assert first.draw.texts.any { t => t.text == "Collab Notes" && t.size == 20.0 }
+    assert first.draw.texts.any { t => t.text.contains("Welcome Note") && t.size == 13.0 }
+
+    let focused_local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "__focus", value: std.json.encode("draft_title") },
+        stack.LocalEntry { key: "draft_title", value: std.json.encode("Spec ") },
+    ]
+    let ime_resp = render_index(cache.clone(), focused_local, [], "", "ノート", .None)
+    assert ime_resp.local_changed
+    let has_ime = ime_resp.local.any { e => e.key == "draft_title" && e.value == std.json.encode("Spec ノート") }
+    assert has_ime
+
+    let bs_resp = render_index(cache.clone(), ime_resp.local, [], "backspace", "", .None)
+    assert bs_resp.local_changed
+    let after_bs = bs_resp.local.any { e => e.key == "draft_title" && e.value == std.json.encode("Spec ノー") }
+    assert after_bs
+
+    let login_local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "login_user", value: std.json.encode("alice") },
+        stack.LocalEntry { key: "login_password", value: std.json.encode("alice-pass") },
+    ]
+    let with_login = render_index(cache.clone(), login_local.clone(), [], "", "", .None)
+    let sign_in_label = with_login.draw.texts.find { t => t.text == "Log In" }
+    let .Some(si) = sign_in_label else { assert false; return }
+    let logged_in = render_index(cache.clone(), login_local, [si.x + 2.0, si.y + 2.0], "", "", .None)
+    assert logged_in.auth_action is .Some(.Login { username: "alice", password: "alice-pass" })
+
+    let draft_local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "draft_title", value: std.json.encode("Sprint Plan") },
+        stack.LocalEntry { key: "draft_body", value: std.json.encode("Ship parity fixes") },
+    ]
+    let with_draft = render_index(cache.clone(), draft_local.clone(), [], "", "", .None)
+    let create_lbl = with_draft.draw.texts.find { t => t.text == "Add Note" }
+    let .Some(cb) = create_lbl else { assert false; return }
+    let created = render_index(cache, draft_local, [cb.x + 2.0, cb.y + 2.0], "", "", .None)
+    assert created.mutations.len() == 1 && created.mutations[0].actor == "board"
+    assert created.mutations[0].optimistic.len() == 1
+}
+
+test "dynamic note detail route binds :id param, renders note, and emits optimistic UpdateNote" {
+    let note_args = std.json.encode(actors.board.NoteArgs { id: "welcome" })
+    let note_opt: Option<actors.board.NoteRow> = .Some(actors.board.NoteRow {
+        id: "welcome",
+        title: "Welcome Note",
+        body: "Hello team",
+        author: "alice",
+        updated_by: "alice",
+        revision: 3,
+        pinned: 0,
+    })
+    let note_json = std.json.encode(note_opt)
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("board", "main", "note", note_args), data: note_json, error: "" },
+    ]
+    let params: Vec<stack.RouteParam> = [stack.RouteParam { key: "id", value: "welcome" }]
+    let local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "edit_title:welcome", value: std.json.encode("Welcome v4") },
+        stack.LocalEntry { key: "edit_body:welcome", value: std.json.encode("Updated body") },
+        stack.LocalEntry { key: "edit_rev:welcome", value: std.json.encode(3i64) },
+    ]
+    let first = stack.run_route_with_params(
+        stack.ClientRequest {
+            path: "/notes/welcome",
+            key: "main",
+            cache: cache.clone(),
+            local: local.clone(),
+            click: [],
+            pressed: "",
+            viewport: [960.0, 720.0],
+        },
+        params.clone(),
+        routes.note_detail.view,
+        routes.note_detail.keymap,
+    )
+    assert first.ok && first.wanted.len() == 1 && labels(first).contains("Note: welcome")
+    assert first.draw.texts.any { t => t.text == "Note: welcome" && t.size == 18.0 }
+    let save_lbl = first.draw.texts.find { t => t.text == "Save" }
+    let .Some(sb) = save_lbl else { assert false; return }
+    let saved = stack.run_route_with_params(
+        stack.ClientRequest {
+            path: "/notes/welcome",
+            key: "main",
+            cache,
+            local,
+            click: [sb.x + 2.0, sb.y + 2.0],
+            pressed: "",
+            viewport: [960.0, 720.0],
+        },
+        params,
+        routes.note_detail.view,
+        routes.note_detail.keymap,
+    )
+    assert saved.mutations.len() == 1 && saved.mutations[0].actor == "board"
+    assert saved.mutations[0].action.contains("\"expected_revision\":3")
+    assert saved.mutations[0].optimistic.len() == 1
+}
+
+test "activity route declares reactive queries and clears via shortcut" {
+    let args = std.json.encode(actors.activity.RecentArgs { limit: 20 })
+    let entry_list: Vec<actors.activity.ActivityRow> = [
+        actors.activity.ActivityRow { id: 1, note_id: "welcome", actor_user: "alice", summary: "created \"Welcome\"" },
+    ]
+    let entries = std.json.encode(entry_list)
+    let cache: Vec<stack.QueryEntry> = [
+        stack.QueryEntry { id: stack.sub_id("activity", "main", "total", ""), data: "1", error: "" },
+        stack.QueryEntry { id: stack.sub_id("activity", "main", "recent", args), data: entries, error: "" },
+    ]
+    let resp = stack.run_route(
+        stack.ClientRequest { path: "/activity", key: "main", cache, local: [], click: [], pressed: "c", viewport: [960.0, 720.0] },
+        routes.activity.view,
+        routes.activity.keymap,
+    )
+    assert resp.ok && resp.wanted.len() == 2 && labels(resp).contains("Activity Feed") && labels(resp).contains("1")
+    assert resp.mutations.len() == 1 && resp.mutations[0].actor == "activity"
+}

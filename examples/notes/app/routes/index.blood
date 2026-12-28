@@ -1,0 +1,400 @@
+namespace routes.index
+
+pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
+    match key {
+        "n" => .Some(api.board.action(actor_key, actors.board.Action.CreateNote { id: "", title: "Quick Note", body: "Created via keyboard" }))
+        _ => .None
+    }
+}
+
+priv fn current_list_args(mut app: bloodui.App) -> actors.board.ListArgs {
+    let search = stack.get_local<str>(mut app, "search_query", "")
+    let only_pinned = stack.get_local<bool>(mut app, "only_pinned", false)
+    actors.board.ListArgs { search, only_pinned }
+}
+
+priv fn current_rows(mut app: bloodui.App) -> Vec<actors.board.NoteRow> {
+    let key = stack.route_key(mut app)
+    let args = current_list_args(mut app)
+    let loaded: Option<Vec<stack.QueryEntry>> = try {
+        app.update_global<stack.QueryCacheGlobal, Vec<stack.QueryEntry>>({
+            (mut q: stack.QueryCacheGlobal, mut _: bloodui.App) -> Vec<stack.QueryEntry> => q.entries.clone()
+        })?
+    }
+    let store = stack.OptimisticStore { cache: loaded ?? [], patches: [] }
+    api.board.read_list(store, key, args) ?? []
+}
+
+priv fn focus_login_user(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.focus_input(mut app, "login_user")
+}
+
+priv fn focus_login_password(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.focus_input(mut app, "login_password")
+}
+
+priv fn focus_draft_title(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.focus_input(mut app, "draft_title")
+}
+
+priv fn focus_draft_body(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.focus_input(mut app, "draft_body")
+}
+
+priv fn focus_search(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.focus_input(mut app, "search_query")
+}
+
+priv fn submit_login(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let username = stack.get_local<str>(mut app, "login_user", "")
+    let password = stack.get_local<str>(mut app, "login_password", "")
+    stack.login(mut app, username, password)
+}
+
+priv fn do_logout(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.logout(mut app)
+}
+
+priv fn toggle_login_panel(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let cur = stack.get_local<bool>(mut app, "show_login", false)
+    stack.set_local<bool>(mut app, "show_login", !cur)
+}
+
+priv fn toggle_pinned_filter(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let cur = stack.get_local<bool>(mut app, "only_pinned", false)
+    stack.set_local<bool>(mut app, "only_pinned", !cur)
+}
+
+priv fn clear_search(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let _ = stack.set_local<str>(mut app, "search_query", "")
+    stack.blur_input(mut app)
+}
+
+priv fn go_activity(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.navigate(mut app, "/activity")
+}
+
+priv fn patch_create_overview(mut store: stack.OptimisticStore, key: str) {
+    if api.board.read_overview(store, key) is .Some(ov) {
+        api.board.write_overview(
+            mut store,
+            key,
+            actors.board.Overview {
+                note_count: ov.note_count + 1,
+                activity_total: ov.activity_total + 1,
+                last_updated_by: ov.last_updated_by,
+            },
+        )
+    }
+}
+
+priv fn submit_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let key = stack.route_key(mut app)
+    let title = stack.get_local<str>(mut app, "draft_title", "")
+    if title.trim() == "" { return false }
+    let body = stack.get_local<str>(mut app, "draft_body", "")
+    let _ = stack.set_local<str>(mut app, "draft_title", "")
+    let _ = stack.set_local<str>(mut app, "draft_body", "")
+    let _ = stack.blur_input(mut app)
+    api.board.mutate_with(
+        mut app,
+        key,
+        actors.board.Action.CreateNote { id: "", title, body },
+        patch_create_overview,
+    )
+}
+
+priv fn clamped_page(rows_len: u64, raw_page: i64) -> i64 {
+    if rows_len == 0 { return 0 }
+    let total_pages: i64 = (((rows_len - 1) / 6) + 1).to_i64()
+    if raw_page < 0 { 0 } else if raw_page >= total_pages { total_pages - 1 } else { raw_page }
+}
+
+priv fn page_offset(mut app: bloodui.App, rows_len: u64) -> u64 {
+    let raw = stack.get_local<i64>(mut app, "notes_page", 0)
+    clamped_page(rows_len, raw).to_u64() * 6
+}
+
+priv fn prev_page(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let rows = current_rows(mut app)
+    let page = clamped_page(rows.len(), stack.get_local<i64>(mut app, "notes_page", 0))
+    let next = if page > 0 { page - 1 } else { 0 }
+    stack.set_local<i64>(mut app, "notes_page", next)
+}
+
+priv fn next_page(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let rows = current_rows(mut app)
+    let cur = clamped_page(rows.len(), stack.get_local<i64>(mut app, "notes_page", 0))
+    let next = clamped_page(rows.len(), cur + 1)
+    stack.set_local<i64>(mut app, "notes_page", next)
+}
+
+priv fn open_row_at(mut app: bloodui.App, idx: u64) -> bool {
+    let rows = current_rows(mut app)
+    let real_idx = page_offset(mut app, rows.len()) + idx
+    if real_idx >= rows.len() { return false }
+    let id = rows[real_idx].id.clone()
+    let _ = stack.set_local<str>(mut app, "edit_title:$id", rows[real_idx].title.clone())
+    let _ = stack.set_local<str>(mut app, "edit_body:$id", rows[real_idx].body.clone())
+    let _ = stack.set_local<i64>(mut app, "edit_rev:$id", rows[real_idx].revision)
+    let _ = stack.blur_input(mut app)
+    stack.navigate(mut app, "/notes/$id")
+}
+
+priv fn patch_delete_overview(mut store: stack.OptimisticStore, key: str) {
+    if api.board.read_overview(store, key) is .Some(ov) {
+        let next = if ov.note_count > 0 { ov.note_count - 1 } else { 0 }
+        api.board.write_overview(
+            mut store,
+            key,
+            actors.board.Overview {
+                note_count: next,
+                activity_total: ov.activity_total + 1,
+                last_updated_by: ov.last_updated_by,
+            },
+        )
+    }
+}
+
+priv fn pin_row_at(mut app: bloodui.App, idx: u64) -> bool {
+    let rows = current_rows(mut app)
+    let real_idx = page_offset(mut app, rows.len()) + idx
+    if real_idx >= rows.len() { return false }
+    let key = stack.route_key(mut app)
+    let id = rows[real_idx].id.clone()
+    api.board.mutate(mut app, key, actors.board.Action.TogglePin { id })
+}
+
+priv fn delete_row_at(mut app: bloodui.App, idx: u64) -> bool {
+    let rows = current_rows(mut app)
+    let real_idx = page_offset(mut app, rows.len()) + idx
+    if real_idx >= rows.len() { return false }
+    let key = stack.route_key(mut app)
+    let id = rows[real_idx].id.clone()
+    api.board.mutate_with(mut app, key, actors.board.Action.DeleteNote { id }, patch_delete_overview)
+}
+
+priv fn open_row_0(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { open_row_at(mut app, 0) }
+priv fn open_row_1(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { open_row_at(mut app, 1) }
+priv fn open_row_2(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { open_row_at(mut app, 2) }
+priv fn open_row_3(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { open_row_at(mut app, 3) }
+priv fn open_row_4(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { open_row_at(mut app, 4) }
+priv fn open_row_5(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { open_row_at(mut app, 5) }
+
+priv fn pin_row_0(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { pin_row_at(mut app, 0) }
+priv fn pin_row_1(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { pin_row_at(mut app, 1) }
+priv fn pin_row_2(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { pin_row_at(mut app, 2) }
+priv fn pin_row_3(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { pin_row_at(mut app, 3) }
+priv fn pin_row_4(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { pin_row_at(mut app, 4) }
+priv fn pin_row_5(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { pin_row_at(mut app, 5) }
+
+priv fn del_row_0(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { delete_row_at(mut app, 0) }
+priv fn del_row_1(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { delete_row_at(mut app, 1) }
+priv fn del_row_2(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { delete_row_at(mut app, 2) }
+priv fn del_row_3(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { delete_row_at(mut app, 3) }
+priv fn del_row_4(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { delete_row_at(mut app, 4) }
+priv fn del_row_5(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool { delete_row_at(mut app, 5) }
+
+priv fn open_handler(idx: u64) -> fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool {
+    match idx {
+        0 => open_row_0
+        1 => open_row_1
+        2 => open_row_2
+        3 => open_row_3
+        4 => open_row_4
+        _ => open_row_5
+    }
+}
+
+priv fn pin_handler(idx: u64) -> fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool {
+    match idx {
+        0 => pin_row_0
+        1 => pin_row_1
+        2 => pin_row_2
+        3 => pin_row_3
+        4 => pin_row_4
+        _ => pin_row_5
+    }
+}
+
+priv fn del_handler(idx: u64) -> fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool {
+    match idx {
+        0 => del_row_0
+        1 => del_row_1
+        2 => del_row_2
+        3 => del_row_3
+        4 => del_row_4
+        _ => del_row_5
+    }
+}
+
+priv fn mask_password(raw: str) -> str {
+    let out = ""
+    for _ in std.bytes.of_str(raw) { out = "$out*" }
+    out
+}
+
+priv fn button(
+    move id: str,
+    move label: str,
+    width: f32,
+    bg: u32,
+    listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool,
+) -> bloodui.Div {
+    bloodui.div()
+        .id(bloodui.ElementId.new(id))
+        .size(.Px(width), .Px(30.0))
+        .bg(bloodui.rgb(bg))
+        .rounded(6.0)
+        .flex().items_center().justify_center()
+        .on_click(listener)
+        .child(bloodui.text(label).font_size(bloodui.px(13.0)))
+}
+
+priv fn input_box(
+    move id: str,
+    move label: str,
+    value: str,
+    focused: bool,
+    width: f32,
+    listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool,
+) -> bloodui.Div {
+    let display = if value == "" {
+        if focused { "$label: |" } else { "$label..." }
+    } else if focused {
+        "$label: $value|"
+    } else {
+        "$label: $value"
+    }
+    let border_col = if focused { 0x60a5fa } else { 0x374151 }
+    let text_col = if value == "" && !focused { 0x9ca3af } else { 0xf9fafb }
+    bloodui.div()
+        .id(bloodui.ElementId.new(id))
+        .size(.Px(width), .Px(30.0))
+        .bg(bloodui.rgb(0x1f2937))
+        .border_1()
+        .border_color(bloodui.rgb(border_col))
+        .rounded(6.0)
+        .px(8.0)
+        .flex().items_center()
+        .on_click(listener)
+        .child(bloodui.text(display).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(text_col)))
+}
+
+pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
+    let key = cx.key.clone()
+    let search = cx.local<str>("search_query", "")
+    let only_pinned = cx.local<bool>("only_pinned", false)
+    let draft_title = cx.local<str>("draft_title", "")
+    let draft_body = cx.local<str>("draft_body", "")
+    let login_user = cx.local<str>("login_user", "")
+    let login_password = cx.local<str>("login_password", "")
+    let auth_error = cx.local<str>("auth_error", "")
+    let show_login = cx.local<bool>("show_login", false)
+
+    let notes = api.board.list(mut cx, key, actors.board.ListArgs { search: search.clone(), only_pinned })
+    let overview = api.board.overview(mut cx, key)
+
+    let signed_in = cx.auth is .Some(_)
+    let user_badge = if cx.auth is .Some(a) {
+        let role = if a.roles.is_empty() { "guest" } else { a.roles[0].clone() }
+        "User: ${a.user} ($role)"
+    } else {
+        "Signed out"
+    }
+
+    let auth_btn = if signed_in {
+        button("btn-logout", "Sign Out", 84.0, 0x4b5563, do_logout)
+    } else {
+        button("btn-toggle-login", "Sign In", 80.0, 0x2563eb, toggle_login_panel)
+    }
+
+    let header = bloodui.div().flex().flex_row().items_center().gap(10.0)
+        .child(bloodui.text("Collab Notes").font_size(bloodui.px(20.0)).text_color(bloodui.rgb(0xf9fafb)))
+        .child(bloodui.text(user_badge).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x93c5fd)))
+        .child(button("nav-activity", "Activity", 80.0, 0x374151, go_activity))
+        .child(auth_btn)
+
+    let root = bloodui.div()
+        .flex().flex_col().gap(8.0).p(16.0)
+        .size(.Px(cx.viewport_width), .Px(cx.viewport_height))
+        .bg(bloodui.rgb(0x0f172a))
+        .text_color(bloodui.rgb(0xf9fafb))
+        .child(header)
+
+    if !signed_in || show_login {
+        let login_row = bloodui.div().flex().flex_row().gap(8.0)
+            .child(input_box("input-login-user", "User", login_user, cx.is_focused("login_user"), 150.0, focus_login_user))
+            .child(input_box("input-login-pass", "Pass", mask_password(login_password), cx.is_focused("login_password"), 150.0, focus_login_password))
+            .child(button("btn-login", "Log In", 74.0, 0x16a34a, submit_login))
+        root = root.child(login_row)
+        if auth_error != "" {
+            root = root.child(bloodui.text("Auth error: $auth_error").font_size(bloodui.px(12.0)).text_color(bloodui.rgb(0xf87171)))
+        }
+    }
+
+    let overview_label = match overview {
+        .Ready(ov) => {
+            let last = if ov.last_updated_by == "" { "-" } else { ov.last_updated_by.clone() }
+            "Notes: ${ov.note_count} | Activity: ${ov.activity_total} | Last: $last"
+        }
+        .Error(msg) => "Overview error: $msg"
+        .Loading => "Notes: ..."
+    }
+    root = root.child(bloodui.text(overview_label).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x94a3b8)))
+
+    let composer = bloodui.div().flex().flex_row().gap(8.0)
+        .child(input_box("input-title", "Title", draft_title, cx.is_focused("draft_title"), 180.0, focus_draft_title))
+        .child(input_box("input-body", "Body", draft_body, cx.is_focused("draft_body"), 220.0, focus_draft_body))
+        .child(button("btn-create", "Add Note", 86.0, 0x2563eb, submit_note))
+    root = root.child(composer)
+
+    let filter_label = if only_pinned { "Pinned Only" } else { "All Notes" }
+    let filter_row = bloodui.div().flex().flex_row().gap(8.0)
+        .child(input_box("input-search", "Search", search, cx.is_focused("search_query"), 200.0, focus_search))
+        .child(button("btn-filter-pin", filter_label, 102.0, 0x374151, toggle_pinned_filter))
+        .child(button("btn-clear-search", "Clear", 64.0, 0x374151, clear_search))
+    root = root.child(filter_row)
+
+    match notes {
+        .Loading => {
+            root = root.child(bloodui.text("Loading notes...").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x9ca3af)))
+        }
+        .Error(msg) => {
+            root = root.child(bloodui.text("Notes error: $msg").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0xf87171)))
+        }
+        .Ready(rows) => {
+            if rows.is_empty() {
+                root = root.child(bloodui.text("No notes yet. Add one above.").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x9ca3af)))
+            } else {
+                let raw_page = cx.local<i64>("notes_page", 0)
+                let total_pages: i64 = (((rows.len() - 1) / 6) + 1).to_i64()
+                let page: i64 = clamped_page(rows.len(), raw_page)
+                let start: u64 = page.to_u64() * 6
+                let rem: u64 = rows.len() - start
+                let shown: u64 = if rem > 6 { 6 } else { rem }
+                for i in 0..shown {
+                    let row = rows[start + i].clone()
+                    let pin_tag = if row.pinned == 1 { "[PIN] " } else { "" }
+                    let pin_label = if row.pinned == 1 { "Unpin" } else { "Pin" }
+                    let summary = "$pin_tag${row.title} (rev ${row.revision} by ${row.updated_by})"
+                    let line = bloodui.div().flex().flex_row().items_center().gap(6.0)
+                        .bg(bloodui.rgb(0x1e293b)).rounded(6.0).px(8.0).py(4.0)
+                        .child(button("open-$i", "Open", 56.0, 0x2563eb, open_handler(i)))
+                        .child(button("pin-$i", pin_label, 58.0, 0x475569, pin_handler(i)))
+                        .child(button("del-$i", "Delete", 62.0, 0x991b1b, del_handler(i)))
+                        .child(bloodui.text(summary).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0xf8fafc)))
+                    root = root.child(line)
+                }
+                if total_pages > 1 {
+                    let pager = bloodui.div().flex().flex_row().items_center().gap(8.0)
+                        .child(button("btn-prev-page", "Prev", 60.0, 0x374151, prev_page))
+                        .child(bloodui.text("Page ${page + 1} / $total_pages").font_size(bloodui.px(12.0)).text_color(bloodui.rgb(0x94a3b8)))
+                        .child(button("btn-next-page", "Next", 60.0, 0x374151, next_page))
+                    root = root.child(pager)
+                }
+            }
+        }
+    }
+    root
+}

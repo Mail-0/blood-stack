@@ -46,11 +46,14 @@ resizeCanvas()
 
 const params = new URLSearchParams(location.search)
 const key = params.get('key') ?? 'main'
-const token = params.get('token') ?? ''
-const headers = token ? { authorization: `Bearer ${token}` } : {}
+let token = params.get('token') ?? ''
+function authHeaders() {
+  return token ? { authorization: `Bearer ${token}` } : {}
+}
 
 let render = await loadWasm(await (await fetch('/client.wasm')).arrayBuffer(), 'stack_client')
 let currentPath = location.pathname
+let currentAuth = null
 let socket = null
 let syncGen = 0
 let localState = []
@@ -101,6 +104,98 @@ function drawFittedImage(img, spec) {
   }
 }
 
+function setLocalEntry(k, value) {
+  const encoded = JSON.stringify(value)
+  const idx = localState.findIndex((entry) => entry.key === k)
+  if (idx !== -1) localState[idx] = { key: k, value: encoded }
+  else localState.push({ key: k, value: encoded })
+}
+
+async function fetchAuthMe() {
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin', headers: authHeaders() })
+    if (!res.ok) {
+      currentAuth = null
+      return
+    }
+    const me = await res.json()
+    if (me && (me.authenticated || me.user)) {
+      currentAuth = {
+        user: me.user ?? '',
+        user_id: me.user_id ?? '',
+        roles: Array.isArray(me.roles) ? me.roles : [],
+        session_id: me.session_id ?? '',
+      }
+    } else {
+      currentAuth = null
+    }
+  } catch {
+    currentAuth = null
+  }
+}
+
+async function handleAuthAction(action) {
+  if (action && typeof action === 'object' && 'Login' in action) {
+    const { username, password } = action.Login
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      })
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }))
+        const msg = body.diagnostic?.message ?? body.error ?? 'login failed'
+        status.textContent = msg
+        setLocalEntry('auth_error', msg)
+        show()
+        return
+      }
+      const me = await res.json()
+      currentAuth = {
+        user: me.user ?? '',
+        user_id: me.user_id ?? '',
+        roles: Array.isArray(me.roles) ? me.roles : [],
+        session_id: me.session_id ?? '',
+      }
+      setLocalEntry('auth_error', '')
+      setLocalEntry('login_password', '')
+      setLocalEntry('__focus', '')
+      serverCache.clear()
+      pendingOptimistic.length = 0
+      connectSync()
+      show()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      status.textContent = msg
+      setLocalEntry('auth_error', msg)
+      show()
+    }
+    return
+  }
+  if (action === 'Logout' || (action && typeof action === 'object' && 'Logout' in action)) {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: authHeaders() })
+    } catch {}
+    token = ''
+    if (params.has('token')) {
+      params.delete('token')
+      const qs = params.toString()
+      history.replaceState(null, '', qs ? `${currentPath}?${qs}` : currentPath)
+    }
+    currentAuth = null
+    localState = []
+    serverCache.clear()
+    pendingOptimistic.length = 0
+    disconnectSync()
+    await fetchAuthMe()
+    if (currentAuth) connectSync()
+    else status.textContent = 'signed out'
+    show()
+  }
+}
+
 function effectiveCache() {
   const merged = new Map(serverCache)
   for (const item of pendingOptimistic) {
@@ -127,9 +222,21 @@ const run = (path, click = [], pressed = '', textInput = '') =>
     pressed,
     viewport: [viewportWidth, viewportHeight],
     text_input: textInput,
+    auth: currentAuth,
   })
 
-const rgba = ([r, g, b, a]) => `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a})`
+const rgba = ([r, g, b, a], opacity = 1) =>
+  `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a * opacity})`
+
+function drawRoundedRect(x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2)
+  context.beginPath()
+  if (typeof context.roundRect === 'function') {
+    context.roundRect(x, y, w, h, radius)
+  } else {
+    context.rect(x, y, w, h)
+  }
+}
 
 function syncA11yTree(quads, texts, images = []) {
   if (!a11yTree) return
@@ -189,8 +296,28 @@ function paint({ quads, texts, images = [] }) {
   context.setTransform(dpr, 0, 0, dpr, 0, 0)
   context.clearRect(0, 0, viewportWidth, viewportHeight)
   for (const quad of quads) {
-    context.fillStyle = rgba(quad.color)
-    context.fillRect(quad.x, quad.y, quad.w, quad.h)
+    const opacity = typeof quad.opacity === 'number' ? quad.opacity : 1
+    const radius = typeof quad.radius === 'number' ? quad.radius : 0
+    if (Array.isArray(quad.color) && quad.color.length === 4) {
+      context.fillStyle = rgba(quad.color, opacity)
+      if (radius > 0) {
+        drawRoundedRect(quad.x, quad.y, quad.w, quad.h, radius)
+        context.fill()
+      } else {
+        context.fillRect(quad.x, quad.y, quad.w, quad.h)
+      }
+    }
+    if (quad.border_width > 0 && Array.isArray(quad.border_color) && quad.border_color.length === 4) {
+      context.strokeStyle = rgba(quad.border_color, opacity)
+      context.lineWidth = quad.border_width
+      const inset = quad.border_width / 2
+      if (radius > 0) {
+        drawRoundedRect(quad.x + inset, quad.y + inset, quad.w - quad.border_width, quad.h - quad.border_width, radius)
+        context.stroke()
+      } else {
+        context.strokeRect(quad.x + inset, quad.y + inset, quad.w - quad.border_width, quad.h - quad.border_width)
+      }
+    }
   }
   for (const im of images) {
     const entry = requestImage(im.url)
@@ -203,7 +330,8 @@ function paint({ quads, texts, images = [] }) {
   }
   context.textBaseline = 'top'
   for (const label of texts) {
-    context.fillStyle = rgba(label.color)
+    const opacity = typeof label.opacity === 'number' ? label.opacity : 1
+    context.fillStyle = rgba(label.color, opacity)
     context.font = `${label.size}px system-ui, sans-serif`
     context.fillText(label.text, label.x, label.y)
   }
@@ -253,7 +381,7 @@ async function postMutation(call, pending) {
     const response = await fetch(url, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { ...headers, 'content-type': 'application/json' },
+      headers: { ...authHeaders(), 'content-type': 'application/json' },
       body: `{"action":${call.action}}`,
     })
     if (!response.ok) {
@@ -278,6 +406,17 @@ async function postMutation(call, pending) {
   }
 }
 
+function disconnectSync() {
+  syncGen++
+  if (socket) {
+    const prev = socket
+    socket = null
+    prev.onclose = null
+    prev.close()
+  }
+  activeSubs.clear()
+}
+
 function connectSync(gen = ++syncGen) {
   if (socket) {
     const prev = socket
@@ -286,6 +425,7 @@ function connectSync(gen = ++syncGen) {
     prev.close()
   }
   activeSubs.clear()
+  if (!currentAuth && !token) return
   const wsProto = location.protocol === 'https:' ? 'wss' : 'ws'
   const wsQuery = token ? `?token=${encodeURIComponent(token)}` : ''
   const ws = new WebSocket(`${wsProto}://${location.host}/api/sync${wsQuery}`)
@@ -346,6 +486,10 @@ async function input(click, pressed, textInput = '') {
   if (res.local_changed) {
     localState = res.local ?? []
     show()
+  }
+  if (res.auth_action) {
+    await handleAuthAction(res.auth_action)
+    return
   }
   if (res.navigate && res.navigate !== currentPath) {
     const nextUrl = `${res.navigate}${location.search}`
@@ -429,5 +573,7 @@ if (typeof window.matchMedia === 'function') watchDpr()
 
 window.addEventListener('popstate', () => navigateTo(location.pathname))
 
+await fetchAuthMe()
 show()
-connectSync()
+if (currentAuth || token) connectSync()
+else status.textContent = 'signed out'

@@ -1,0 +1,82 @@
+namespace routes.activity
+
+pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
+    match key {
+        "c" => .Some(api.activity.action(actor_key, actors.activity.Action.Clear))
+        _ => .None
+    }
+}
+
+priv fn go_home(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.navigate(mut app, "/")
+}
+
+priv fn clear_activity(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let key = stack.route_key(mut app)
+    api.activity.mutate(mut app, key, actors.activity.Action.Clear)
+}
+
+priv fn button(
+    move id: str,
+    move label: str,
+    width: f32,
+    bg: u32,
+    listener: fn(mut bloodui.App, bloodui.MouseUpEvent) -> bool,
+) -> bloodui.Div {
+    bloodui.div()
+        .id(bloodui.ElementId.new(id))
+        .size(.Px(width), .Px(30.0))
+        .bg(bloodui.rgb(bg))
+        .rounded(6.0)
+        .flex().items_center().justify_center()
+        .on_click(listener)
+        .child(bloodui.text(label).font_size(bloodui.px(13.0)))
+}
+
+pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
+    let key = cx.key.clone()
+    let total = api.activity.total(mut cx, key)
+    let entries = api.activity.recent(mut cx, key, actors.activity.RecentArgs { limit: 12 })
+
+    let nav = bloodui.div().flex().flex_row().items_center().gap(8.0)
+        .child(button("nav-home", "Notes", 72.0, 0x374151, go_home))
+        .child(bloodui.text("Activity Feed").font_size(bloodui.px(20.0)).text_color(bloodui.rgb(0xf9fafb)))
+        .child(button("btn-clear", "Clear", 68.0, 0x991b1b, clear_activity))
+
+    let total_label = match total {
+        .Ready(n) => "Total events: $n"
+        .Error(msg) => "Total error: $msg"
+        .Loading => "Total events: ..."
+    }
+
+    let root = bloodui.div()
+        .flex().flex_col().gap(8.0).p(16.0)
+        .size(.Px(cx.viewport_width), .Px(cx.viewport_height))
+        .bg(bloodui.rgb(0x0f172a))
+        .text_color(bloodui.rgb(0xf9fafb))
+        .child(nav)
+        .child(bloodui.text(total_label).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x94a3b8)))
+
+    match entries {
+        .Loading => {
+            root = root.child(bloodui.text("Loading activity...").font_size(bloodui.px(13.0)))
+        }
+        .Error(msg) => {
+            root = root.child(bloodui.text("Activity error: $msg").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0xf87171)))
+        }
+        .Ready(rows) => {
+            if rows.is_empty() {
+                root = root.child(bloodui.text("No activity recorded yet.").font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x9ca3af)))
+            } else {
+                for row in rows {
+                    root = root.child(
+                        bloodui.text("#${row.id} [${row.note_id}] ${row.actor_user}: ${row.summary}")
+                            .font_size(bloodui.px(13.0))
+                            .text_color(bloodui.rgb(0xe2e8f0)),
+                    )
+                }
+            }
+        }
+    }
+    root
+}

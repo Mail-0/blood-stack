@@ -42,6 +42,12 @@ pub enum QueryState<T> {
     Error(str)
 }
 
+@derive(std.Json)
+pub enum AuthAction {
+    Login { username: str, password: str }
+    Logout
+}
+
 pub struct ImageSlot {
     pub tile_id: u64
     pub url: str
@@ -60,6 +66,7 @@ pub struct ViewContext {
     pub images: Vec<ImageSlot> = []
     pub viewport_width: f32 = 420.0
     pub viewport_height: f32 = 280.0
+    pub auth: Option<Auth> = .None
 }
 
 pub fn ViewContext.image(
@@ -176,6 +183,10 @@ pub fn ViewContext.local<T: std.Json>(cx: ViewContext, key: str, move default: T
         }
     }
     default
+}
+
+pub fn ViewContext.is_focused(cx: ViewContext, field: str) -> bool {
+    cx.local<str>("__focus", "") == field
 }
 
 pub fn ViewContext.subscribe<R: std.Json>(
@@ -352,6 +363,7 @@ pub struct Outbox {
     pub mutations: Vec<MutationCall>
     pub navigate: Option<str>
     pub local_changed: bool
+    pub auth_action: Option<AuthAction> = .None
 }
 
 impl bloodui.Global for Outbox {
@@ -363,6 +375,33 @@ pub fn mutate<A: std.Json>(mut app: bloodui.App, move actor: str, move key: str,
     let sent = try {
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             outbox.mutations.push(MutationCall { actor: actor.clone(), key: key.clone(), action: encoded.clone(), optimistic: [] })
+        } })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn optimistic_store(mut app: bloodui.App) -> OptimisticStore {
+    let loaded: Option<Vec<QueryEntry>> = try {
+        app.update_global<QueryCacheGlobal, Vec<QueryEntry>>({ (mut q: QueryCacheGlobal, mut _: bloodui.App) -> Vec<QueryEntry> => q.entries.clone() })?
+    }
+    OptimisticStore { cache: loaded ?? [], patches: [] }
+}
+
+pub fn mutate_with_patches<A: std.Json>(
+    mut app: bloodui.App, move actor: str, move key: str, action: A, patches: Vec<QueryEntry>,
+) -> bool {
+    let encoded = std.json.encode(action)
+    let sent = try {
+        app.update_global<QueryCacheGlobal, ()>({ (mut q: QueryCacheGlobal, mut _: bloodui.App) -> () => {
+            for item in patches { upsert_cache_entry(mut q.entries, item.clone()) }
+        } })?
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.mutations.push(MutationCall {
+                actor: actor.clone(),
+                key: key.clone(),
+                action: encoded.clone(),
+                optimistic: patches.clone(),
+            })
         } })?
     }
     sent is .Ok(_)
@@ -403,6 +442,75 @@ pub fn navigate(mut app: bloodui.App, move path: str) -> bool {
     sent is .Ok(_)
 }
 
+pub fn login(mut app: bloodui.App, move username: str, move password: str) -> bool {
+    let sent = try {
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.auth_action = .Some(AuthAction.Login { username: username.clone(), password: password.clone() })
+        } })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn logout(mut app: bloodui.App) -> bool {
+    let sent = try {
+        app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
+            outbox.auth_action = .Some(AuthAction.Logout)
+        } })?
+    }
+    sent is .Ok(_)
+}
+
+pub fn focus_input(mut app: bloodui.App, move field: str) -> bool {
+    set_local<str>(mut app, "__focus", field)
+}
+
+pub fn blur_input(mut app: bloodui.App) -> bool {
+    set_local<str>(mut app, "__focus", "")
+}
+
+pub fn focused_input(mut app: bloodui.App) -> str {
+    get_local<str>(mut app, "__focus", "")
+}
+
+pub fn pop_last_utf8_char(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() { return "" }
+    let end = bytes.len() - 1
+    while end > 0 && (bytes[end] & 192) == 128 {
+        end -= 1
+    }
+    let out: Vec<u8> = []
+    for i in 0..end { out.push(bytes[i]) }
+    let decoded: Option<str> = try { std.text.from_utf8(out)? }
+    decoded ?? ""
+}
+
+pub fn apply_text_input(mut app: bloodui.App, key: str, text_input: str) -> bool {
+    let field = focused_input(mut app)
+    if field == "" { return false }
+    if key == "Escape" || key == "escape" {
+        return blur_input(mut app)
+    }
+    if key == "Backspace" || key == "backspace" {
+        let cur = get_local<str>(mut app, field.clone(), "")
+        return set_local<str>(mut app, field, pop_last_utf8_char(cur))
+    }
+    if text_input != "" {
+        let cur = get_local<str>(mut app, field.clone(), "")
+        return set_local<str>(mut app, field, "$cur$text_input")
+    }
+    if key == "Space" || key == "space" || key == " " {
+        let cur = get_local<str>(mut app, field.clone(), "")
+        return set_local<str>(mut app, field, "$cur ")
+    }
+    let key_bytes = std.bytes.of_str(key)
+    if key_bytes.len() == 1 && key_bytes[0] >= 32 && key_bytes[0] < 127 {
+        let cur = get_local<str>(mut app, field.clone(), "")
+        return set_local<str>(mut app, field, "$cur$key")
+    }
+    false
+}
+
 @derive(std.Json)
 pub struct Box {
     pub x: f32
@@ -410,6 +518,10 @@ pub struct Box {
     pub w: f32
     pub h: f32
     pub color: Vec<f32>
+    pub radius: f32 = 0.0
+    pub border_width: f32 = 0.0
+    pub border_color: Vec<f32> = []
+    pub opacity: f32 = 1.0
 }
 
 @derive(std.Json)
@@ -419,6 +531,7 @@ pub struct Label {
     pub size: f32
     pub text: str
     pub color: Vec<f32>
+    pub opacity: f32 = 1.0
 }
 
 @derive(std.Json)
@@ -451,14 +564,78 @@ priv fn draw_list_with_images(
     let draw = Draw { quads: [], texts: [], images: [] }
     for command in commands {
         match command {
-            .Quad { bounds, background, .. } => if background is .Some(color) {
+            .Quad { bounds, background, opacity, .. } => if background is .Some(color) {
                 let origin = bounds.origin()
                 let extent = bounds.size()
-                draw.quads.push(Box { x: origin.x.value, y: origin.y.value, w: extent.width.value, h: extent.height.value, color: [color.r, color.g, color.b, color.a] })
+                draw.quads.push(Box {
+                    x: origin.x.value,
+                    y: origin.y.value,
+                    w: extent.width.value,
+                    h: extent.height.value,
+                    color: [color.r, color.g, color.b, color.a],
+                    opacity,
+                })
             }
-            .Text { bounds, content, color, .. } => {
+            .Text { bounds, content, color, opacity } => {
                 let origin = bounds.origin()
-                draw.texts.push(Label { x: origin.x.value, y: origin.y.value, size: 14.0, text: content.clone(), color: [color.r, color.g, color.b, color.a] })
+                draw.texts.push(Label {
+                    x: origin.x.value,
+                    y: origin.y.value,
+                    size: 14.0,
+                    text: content.clone(),
+                    color: [color.r, color.g, color.b, color.a],
+                    opacity,
+                })
+            }
+            _ => ()
+        }
+    }
+    draw
+}
+
+pub fn draw_list_batches(batches: Vec<bloodui.PrimitiveBatch>, images: Vec<ImageSlot>) -> Draw {
+    let draw = Draw { quads: [], texts: [], images: [] }
+    for batch in batches {
+        match batch {
+            .Quads(items) => for quad in items {
+                let origin = quad.bounds.origin()
+                let extent = quad.bounds.size()
+                let bg: Vec<f32> = if quad.background is .Some(color) {
+                    [color.r, color.g, color.b, color.a]
+                } else {
+                    []
+                }
+                let bw = quad.border_widths.top.value
+                let bc: Vec<f32> = if quad.border_color is .Some(color) {
+                    [color.r, color.g, color.b, color.a]
+                } else {
+                    []
+                }
+                if !bg.is_empty() || (bw > 0.0 && !bc.is_empty()) {
+                    draw.quads.push(Box {
+                        x: origin.x.value,
+                        y: origin.y.value,
+                        w: extent.width.value,
+                        h: extent.height.value,
+                        color: bg,
+                        radius: quad.corner_radii.top_left.value,
+                        border_width: bw,
+                        border_color: bc,
+                        opacity: quad.opacity,
+                    })
+                }
+            }
+            .TextRuns(items) => for run in items {
+                let origin = run.bounds.origin()
+                let size = if run.font_size.value > 0.0 { run.font_size.value } else { 14.0 }
+                draw.texts.push(Label {
+                    x: origin.x.value,
+                    y: origin.y.value,
+                    size,
+                    text: run.text.clone(),
+                    color: [run.color.r, run.color.g, run.color.b, run.color.a],
+                    opacity: run.opacity,
+                })
             }
             _ => ()
         }
@@ -500,6 +677,7 @@ pub struct ClientRequest {
     pub pressed: str
     pub viewport: Vec<f32> = []
     pub text_input: str = ""
+    pub auth: Option<Auth> = .None
 }
 
 @derive(std.Json)
@@ -513,6 +691,7 @@ pub struct ClientResponse {
     pub navigate: str
     pub draw: Draw
     pub diagnostic: Option<Diagnostic>
+    pub auth_action: Option<AuthAction> = .None
 }
 
 pub fn client_refuse(move error: str) -> ClientResponse {
@@ -555,6 +734,7 @@ priv struct PaintResult {
     pub local: Vec<LocalEntry>
     pub local_changed: bool
     pub nav: str
+    pub auth_action: Option<AuthAction>
     pub draw: Draw
 }
 
@@ -574,8 +754,9 @@ priv fn paint(
         cx.app.set_global(RouteParams { entries: params.clone() })?
         cx.app.set_global(LocalState { entries: req.local.clone() })?
         cx.app.set_global(QueryCacheGlobal { entries: req.cache.clone() })?
-        cx.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false })?
+        cx.app.set_global(Outbox { mutations: [], navigate: .None, local_changed: false, auth_action: .None })?
         let window = cx.open_window(window_options_sized(vp_w, vp_h))?
+        cx.update_window(window) { win => win.set_native_text(true) }?
         let view_cx = ViewContext {
             key: route_key_val.clone(),
             params: params.clone(),
@@ -585,6 +766,7 @@ priv fn paint(
             images: [],
             viewport_width: vp_w,
             viewport_height: vp_h,
+            auth: req.auth.clone(),
         }
         let root_div = view(mut view_cx)
         let image_slots = view_cx.images.clone()
@@ -603,34 +785,46 @@ priv fn paint(
         if req.click.len() == 2 {
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
+        let text_handled = if req.pressed != "" || req.text_input != "" {
+            apply_text_input(mut cx.app, req.pressed, req.text_input)
+        } else {
+            false
+        }
         let mutations: Vec<MutationCall> = []
         let nav = ""
         let local_changed = false
+        let auth_action: Option<AuthAction> = .None
         cx.app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for item in outbox.mutations { mutations.push(item.clone()) }
             if outbox.navigate is .Some(target) { nav = target.clone() }
             local_changed = outbox.local_changed
+            if outbox.auth_action is .Some(act) { auth_action = .Some(act.clone()) }
         } })?
         let local_entries: Vec<LocalEntry> = []
         cx.app.update_global<LocalState, ()>({ (mut state: LocalState, mut _: bloodui.App) -> () => {
             for item in state.entries { local_entries.push(item.clone()) }
         } })?
-        let key_event = if req.pressed != "" { req.pressed.clone() } else { req.text_input.clone() }
-        if key_event != "" {
-            if keymap(key_event, effective_key) is .Some(call) { mutations.push(call) }
+        if !text_handled {
+            let key_event = if req.pressed != "" { req.pressed.clone() } else { req.text_input.clone() }
+            if key_event != "" {
+                if keymap(key_event, effective_key) is .Some(call) { mutations.push(call) }
+            }
         }
         let ViewContext { wanted, images, .. } = move view_cx
+        let batch_draw = draw_list_batches(frame.batches, images)
+        let final_draw = if batch_draw.texts.is_empty() && !frame.commands.is_empty() {
+            draw_list(frame.commands)
+        } else {
+            batch_draw
+        }
         PaintResult {
             wanted,
             mutations,
             local: local_entries,
             local_changed,
             nav,
-            draw: if images.is_empty() {
-                draw_list(frame.commands)
-            } else {
-                draw_list_with_images(frame.commands, frame.batches, images)
-            },
+            auth_action,
+            draw: final_draw,
         }
     }
     painted
@@ -656,6 +850,7 @@ pub fn run_route_with_params(
         navigate: result.nav,
         draw: result.draw,
         diagnostic: .None,
+        auth_action: result.auth_action,
     }
 }
 

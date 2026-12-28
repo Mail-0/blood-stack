@@ -1,0 +1,182 @@
+namespace actors.board_tests
+
+priv fn open_env() -> str { r#"{"STACK_AUTH_TOKEN":""}"# }
+
+priv fn board_req(
+    state: str, action: str, session: Option<stack.SessionClaims>, query_results: Vec<str>, call_results: Vec<stack.CallResult>,
+) -> stack.Response {
+    stack.run<actors.board.State, actors.board.Action>(
+        stack.Request {
+            actor: "board",
+            key: "main",
+            state: state.clone(),
+            action: action.clone(),
+            query_name: "",
+            query_args: "",
+            token: "",
+            env: open_env(),
+            query_results: query_results.clone(),
+            call_results: call_results.clone(),
+            session: session.clone(),
+        },
+        actors.board.init,
+        actors.board.handle,
+    )
+}
+
+priv fn activity_req(
+    state: str, action: str, session: Option<stack.SessionClaims>,
+) -> stack.Response {
+    stack.run<actors.activity.State, actors.activity.Action>(
+        stack.Request {
+            actor: "activity",
+            key: "main",
+            state: state.clone(),
+            action: action.clone(),
+            query_name: "",
+            query_args: "",
+            token: "",
+            env: open_env(),
+            query_results: [],
+            call_results: [],
+            session: session.clone(),
+        },
+        actors.activity.init,
+        actors.activity.handle,
+    )
+}
+
+priv fn session_for(user: str, roles: Vec<str>) -> Option<stack.SessionClaims> {
+    .Some(stack.SessionClaims { user: user.clone(), user_id: user.clone(), roles: roles.clone(), session_id: "s1" })
+}
+
+test "board actor creates notes, rejects empty titles, and records activity" {
+    let empty_action = std.json.encode(actors.board.Action.CreateNote { id: "", title: "   ", body: "ignored" })
+    let empty = board_req("", empty_action, session_for("alice", ["editor"]), [], [])
+    assert !empty.ok && empty.error == "action_rejected" && empty.writes.is_empty()
+
+    let create_action = std.json.encode(actors.board.Action.CreateNote { id: "Plan Q1", title: "Launch Plan", body: "Ship v1" })
+    let pass1 = board_req("", create_action.clone(), session_for("alice", ["editor"]), [], [])
+    assert pass1.ok && pass1.pending_query is .Some(_)
+
+    let pass2 = board_req("", create_action.clone(), session_for("alice", ["editor"]), ["[]"], [])
+    assert pass2.ok && pass2.pending_call is .Some(_)
+    if pass2.pending_call is .Some(call) {
+        assert call.actor == "activity" && call.key == "main"
+    }
+
+    let act_state = std.json.encode(actors.activity.State { total: 1 })
+    let pass3 = board_req(
+        "",
+        create_action,
+        session_for("alice", ["editor"]),
+        ["[]"],
+        [stack.CallResult { ok: true, state: act_state, error: "" }],
+    )
+    assert pass3.ok && pass3.pending_call is .None && pass3.pending_query is .None
+    assert pass3.writes.len() == 1 && pass3.writes[0].sql.contains("INSERT INTO notes")
+    assert pass3.writes[0].params[0] == "Plan-Q1"
+    let decoded: Option<actors.board.State> = try { std.json.decode<actors.board.State>(pass3.state)? }
+    if decoded is .Some(st) {
+        assert st.note_count == 1 && st.next_seq == 2 && st.last_updated_by == "alice"
+    } else {
+        assert false
+    }
+}
+
+test "board actor enforces revision concurrency and delete permissions" {
+    let row = actors.board.NoteRow {
+        id: "plan-q1",
+        title: "Launch Plan",
+        body: "Ship v1",
+        author: "alice",
+        updated_by: "alice",
+        revision: 2,
+        pinned: 0,
+    }
+    let row_list: Vec<actors.board.NoteRow> = [row]
+    let rows_json = std.json.encode(row_list)
+    let state = std.json.encode(actors.board.State { note_count: 1, next_seq: 2, last_updated_by: "alice" })
+
+    let stale_action = std.json.encode(actors.board.Action.UpdateNote {
+        id: "plan-q1",
+        title: "Updated",
+        body: "v2",
+        expected_revision: 1,
+    })
+    let stale = board_req(state.clone(), stale_action, session_for("bob", ["editor"]), [rows_json.clone()], [])
+    assert !stale.ok && stale.error == "action_rejected" && stale.writes.is_empty()
+
+    let valid_action = std.json.encode(actors.board.Action.UpdateNote {
+        id: "plan-q1",
+        title: "Updated",
+        body: "v2",
+        expected_revision: 2,
+    })
+    let act_state = std.json.encode(actors.activity.State { total: 2 })
+    let valid = board_req(
+        state.clone(),
+        valid_action,
+        session_for("bob", ["editor"]),
+        [rows_json.clone()],
+        [stack.CallResult { ok: true, state: act_state.clone(), error: "" }],
+    )
+    assert valid.ok && valid.writes.len() == 1 && valid.writes[0].sql.contains("UPDATE notes")
+
+    let del_action = std.json.encode(actors.board.Action.DeleteNote { id: "plan-q1" })
+    let denied = board_req(state.clone(), del_action.clone(), session_for("bob", ["editor"]), [rows_json.clone()], [])
+    assert !denied.ok && denied.error == "action_rejected"
+
+    let admin_del = board_req(
+        state,
+        del_action,
+        session_for("admin", ["admin"]),
+        [rows_json],
+        [stack.CallResult { ok: true, state: act_state, error: "" }],
+    )
+    assert admin_del.ok && admin_del.writes.len() == 1 && admin_del.writes[0].sql.contains("DELETE FROM notes")
+}
+
+test "activity actor records entries and restricts clear to admin or dev" {
+    let rec = activity_req(
+        "",
+        std.json.encode(actors.activity.Action.Record { note_id: "n1", actor_user: "alice", summary: "created" }),
+        session_for("alice", ["editor"]),
+    )
+    assert rec.ok && rec.writes.len() == 1
+
+    let state = std.json.encode(actors.activity.State { total: 3 })
+    let denied = activity_req(state.clone(), std.json.encode(actors.activity.Action.Clear), session_for("alice", ["editor"]))
+    assert !denied.ok && denied.error == "action_rejected"
+
+    let cleared = activity_req(state, std.json.encode(actors.activity.Action.Clear), session_for("admin", ["admin"]))
+    assert cleared.ok && cleared.writes.len() == 1
+}
+
+test "board overview query composes cross-actor activity total" {
+    let state = std.json.encode(actors.board.State { note_count: 4, next_seq: 5, last_updated_by: "alice" })
+    let req = stack.Request {
+        actor: "board",
+        key: "main",
+        state,
+        action: "",
+        query_name: "overview",
+        query_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [stack.CallResult { ok: true, state: "12", error: "" }],
+    }
+    let res = stack.run_query_noargs<actors.board.State, actors.board.Overview>(
+        req,
+        actors.board.init,
+        actors.board.query_overview,
+    )
+    assert res.ok && res.writes.is_empty()
+    let decoded: Option<actors.board.Overview> = try { std.json.decode<actors.board.Overview>(res.state)? }
+    if decoded is .Some(ov) {
+        assert ov.note_count == 4 && ov.activity_total == 12 && ov.last_updated_by == "alice"
+    } else {
+        assert false
+    }
+}

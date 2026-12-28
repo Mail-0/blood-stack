@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import type { Diagnostic } from './stack'
 
 const root = resolve(import.meta.dir, '..')
@@ -33,6 +33,7 @@ export type DeployDeps = {
   buildWasm: (jsonMode?: boolean, emitSuccess?: boolean, quiet?: boolean) => Promise<{ ok: boolean; diagnostics: Diagnostic[] }>
   verifyEnvSeparation: (checkWasm?: boolean) => Diagnostic[]
   checkProjectSql?: () => Diagnostic[]
+  projectRoot?: string
 }
 
 type Manifest = {
@@ -156,16 +157,19 @@ export function parseImageRef(image: string): { repository: string; tag: string 
   return { repository: image, tag: 'latest' }
 }
 
-export function generateDockerfile(): string {
+export function generateDockerfile(projectRoot = root): string {
+  const relProject = projectRoot === root ? '' : relative(root, projectRoot).replaceAll('\\', '/')
+  const projectPrefix = relProject && !relProject.startsWith('..') ? `${relProject}/` : ''
+  const projectEnvLine = projectPrefix ? `ENV STACK_PROJECT_DIR=/app/${relProject}\n` : ''
   return `FROM oven/bun:1-slim
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production --ignore-scripts
 COPY host ./host
 COPY web ./web
-COPY app/db/migrations ./app/db/migrations
-COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
-ENV STACK_PROD=1
+COPY ${projectPrefix}app/db/migrations ./${projectPrefix}app/db/migrations
+COPY ${projectPrefix}gen/server.wasm ${projectPrefix}gen/client.wasm ${projectPrefix}gen/manifest.json ./${projectPrefix}gen/
+${projectEnvLine}ENV STACK_PROD=1
 ENV STACK_HOST=0.0.0.0
 ENV STACK_PORT=8787
 ENV STACK_RUNNER_PORT=6421
@@ -1034,7 +1038,8 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     return result
   }
 
-  const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as Manifest
+  const projectRoot = deps.projectRoot ?? root
+  const manifest = JSON.parse(readFileSync(join(projectRoot, 'gen/manifest.json'), 'utf8')) as Manifest
   let namespace = parsedEndpoint ? decodeURIComponent(parsedEndpoint.username) || 'default' : process.env.RIVET_CLOUD_NAMESPACE ?? 'blood-stack'
   let token = parsedEndpoint ? decodeURIComponent(parsedEndpoint.password) : ''
   let origin = parsedEndpoint ? parsedEndpoint.origin : process.env.RIVET_ACTOR_API_URL ?? 'https://api.rivet.dev'
@@ -1057,10 +1062,10 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     runners_margin: 0,
   })
 
-  const deployDir = join(root, 'gen/deploy')
+  const deployDir = join(projectRoot, 'gen/deploy')
   mkdirSync(deployDir, { recursive: true })
-  const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/server.wasm'))).digest('hex')
-  const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(root, 'gen/client.wasm'))).digest('hex')
+  const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(projectRoot, 'gen/server.wasm'))).digest('hex')
+  const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(projectRoot, 'gen/client.wasm'))).digest('hex')
 
   const writeArtifacts = () => {
     const serverless = makeServerless(runnerUrl)
@@ -1071,7 +1076,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
       serverless,
     }
     writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
-    writeFileSync(join(deployDir, 'Dockerfile'), generateDockerfile())
+    writeFileSync(join(deployDir, 'Dockerfile'), generateDockerfile(projectRoot))
     const deployManifest = {
       target,
       ...(image ? { image } : {}),

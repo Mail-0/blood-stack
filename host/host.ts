@@ -15,7 +15,8 @@ import {
   type WriteEffect,
 } from './invalidation'
 
-const root = resolve(import.meta.dir, '..')
+const frameworkRoot = resolve(import.meta.dir, '..')
+const root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
 const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as {
   actors: string[]
   routes: string[]
@@ -1639,11 +1640,11 @@ async function flushSync(socket: Bun.ServerWebSocket<WsData>, data: SyncSocketDa
   }
 }
 
-const assets: Record<string, [string, string]> = {
-  '/': ['web/index.html', 'text/html; charset=utf-8'],
-  '/client.js': ['web/client.js', 'text/javascript'],
-  '/abi.js': ['web/abi.js', 'text/javascript'],
-  '/client.wasm': ['gen/client.wasm', 'application/wasm'],
+const assets: Record<string, [string, string, string]> = {
+  '/': [frameworkRoot, 'web/index.html', 'text/html; charset=utf-8'],
+  '/client.js': [frameworkRoot, 'web/client.js', 'text/javascript'],
+  '/abi.js': [frameworkRoot, 'web/abi.js', 'text/javascript'],
+  '/client.wasm': [root, 'gen/client.wasm', 'application/wasm'],
 }
 
 function matchRoutePattern(pattern: string, pathname: string): boolean {
@@ -1689,7 +1690,7 @@ Bun.serve<WsData, never>({
     }
     const page = isPageRoute(url.pathname)
     const asset = assets[page ? '/' : url.pathname]
-    if (asset) return new Response(Bun.file(join(root, asset[0])), { headers: { 'content-type': asset[1] } })
+    if (asset) return new Response(Bun.file(join(asset[0], asset[1])), { headers: { 'content-type': asset[2] } })
     const credential = extractCredential(request, url)
 
     if (url.pathname === '/api/auth/login') {
