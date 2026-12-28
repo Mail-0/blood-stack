@@ -24,7 +24,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - `bun run check` (runs compile-time SQL checking + `blood check` + env separation; add `-- --json` for structured JSON diagnostics)
 - `bun run db:diff` / `bun run db:generate` (diff `app/db/schema.blood` against `app/db/migrations/*.sql` and emit the next `NNNN_<name>.sql`)
 - `bun run test`
-- `bun run deploy` (validate prod config, emit `gen/deploy/`, build/push Docker image, deploy to Railway or Rivet Cloud managed pools, register Rivet runner, and run live `/health` + `/api/sync` smoke check; supports `--target <rivet|docker|railway|rivet-managed>`, `--image <repo:tag>`, `--dry-run`, `--no-push`, `--no-build-image`, `--skip-smoke`, `--allow-local`, `--allow-anonymous`, `--json`)
+- `bun run deploy` (validate prod config, emit `gen/deploy/`, deploy to Cloudflare Containers/Workers via `wrangler`, build/push Docker image, or deploy to Railway / Rivet Cloud managed pools, register Rivet runner, and run live `/health` + `/api/sync` smoke check; supports `--target <cloudflare|rivet|docker|railway|rivet-managed>`, `--dir <project>`, `--name <worker>`, `--image <repo:tag>`, `--dry-run`, `--no-push`, `--no-build-image`, `--skip-smoke`, `--allow-local`, `--allow-anonymous`, `--json`; auto-detects `cloudflare` when `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` are set)
 
 ## HTTP API
 

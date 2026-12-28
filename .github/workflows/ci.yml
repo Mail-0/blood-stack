@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install lld (wasm-ld)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lld
+
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$dest"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$dest"
+          if [ ! -x "$dest/blood" ]; then
+            nested="$(find "$dest" -maxdepth 2 -name blood -type f -perm -111 | head -n 1)"
+            if [ -n "$nested" ]; then
+              nested_dir="$(dirname "$nested")"
+              mv "$nested_dir"/* "$dest"/
+            fi
+          fi
+          rm -f /tmp/blood.tar.gz
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/blood" --version
+
+      - name: Install dependencies
+        run: |
+          bun install --frozen-lockfile
+          blood pkg fetch
+
+      - name: Check and build root app
+        run: |
+          bun run check
+          bun run build
+          blood check
+          blood lint
+
+      - name: Run full test suite
+        run: bun run test
+
+      - name: Check, build, and test examples/notes
+        run: |
+          bun run check -- --dir examples/notes
+          bun run build -- --dir examples/notes
+          bun test tests/notes_e2e.test.ts

@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, relative, resolve } from 'node:path'
 import type { Diagnostic } from './stack'
 
 const root = resolve(import.meta.dir, '..')
 
-export type DeployTarget = 'rivet' | 'docker' | 'railway' | 'rivet-managed'
+export type DeployTarget = 'rivet' | 'docker' | 'railway' | 'rivet-managed' | 'cloudflare'
 
 export type SmokeResult = {
   url: string
@@ -127,15 +128,18 @@ function parseUsers(raw: string): ConfiguredUser[] {
 export function resolveDeployTarget(args: string[]): { target: DeployTarget | null; error?: Diagnostic } {
   const raw = flagValue(args, '--target') ?? process.env.STACK_DEPLOY_TARGET
   if (raw) {
-    if (raw === 'rivet' || raw === 'docker' || raw === 'railway' || raw === 'rivet-managed') {
+    if (raw === 'rivet' || raw === 'docker' || raw === 'railway' || raw === 'rivet-managed' || raw === 'cloudflare') {
       return { target: raw }
     }
     return {
       target: null,
-      error: makeDiag('invalid_deploy_target', `unsupported deploy target "${raw}" (expected rivet, docker, railway, or rivet-managed)`),
+      error: makeDiag('invalid_deploy_target', `unsupported deploy target "${raw}" (expected rivet, docker, railway, rivet-managed, or cloudflare)`),
     }
   }
   const image = flagValue(args, '--image') ?? process.env.STACK_IMAGE ?? ''
+  if (process.env.CLOUDFLARE_API_TOKEN && process.env.CLOUDFLARE_ACCOUNT_ID) {
+    return { target: 'cloudflare' }
+  }
   if ((process.env.RAILWAY_API_TOKEN || process.env.RAILWAY_PROJECT_TOKEN) && (process.env.RAILWAY_SERVICE_ID || process.env.RAILWAY_PROJECT_ID)) {
     return { target: 'railway' }
   }
@@ -164,7 +168,13 @@ export function generateDockerfile(projectRoot = root): string {
   return `FROM oven/bun:1-slim
 WORKDIR /app
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production --ignore-scripts
+RUN bun install --frozen-lockfile --production --ignore-scripts --no-cache \\
+  && rm -rf /root/.bun/install/cache \\
+    node_modules/@rivet-dev/agentos-* \\
+    node_modules/@agentos-software \\
+    node_modules/@rivetkit/engine-cli-* \\
+    node_modules/googleapis \\
+    node_modules/pyodide
 COPY host ./host
 COPY web ./web
 COPY ${projectPrefix}app/db/migrations ./${projectPrefix}app/db/migrations
@@ -178,13 +188,196 @@ CMD ["sh", "-c", "export STACK_PORT=\${PORT:-\${STACK_PORT:-8787}}; exec bun hos
 `
 }
 
+export function deriveCloudflareWorkerName(args: string[], projectRoot = root): string {
+  const explicit = flagValue(args, '--name') ?? process.env.CLOUDFLARE_WORKER_NAME
+  if (explicit) {
+    return explicit.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'blood-stack'
+  }
+  if (projectRoot !== root) {
+    const slug = basename(projectRoot).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+    if (slug) return `blood-stack-${slug}`
+  }
+  return 'blood-stack'
+}
+
+export function generateCloudflareWorker(): string {
+  return `import { DurableObject } from 'cloudflare:workers'
+
+const PORT = 8787
+const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000
+
+type ContainerHandle = {
+  running: boolean
+  start: (opts: { enableInternet?: boolean; env?: Record<string, string> }) => void
+  monitor: () => Promise<void>
+  setInactivityTimeout?: (ms: number) => Promise<void>
+  getTcpPort: (port: number) => { fetch: (input: Request | string, init?: RequestInit) => Promise<Response> }
+}
+
+type Env = Record<string, unknown> & {
+  BLOOD_STACK_CONTAINER: DurableObjectNamespace<BloodStackContainer>
+}
+
+function collectContainerEnv(env: Env): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === 'string' && v.length > 0) out[k] = v
+  }
+  return out
+}
+
+let cachedEnvKey: string | undefined
+let cachedInstanceName: string | undefined
+
+async function instanceNameForEnv(env: Env): Promise<string> {
+  const containerEnv = collectContainerEnv(env)
+  const sorted = Object.keys(containerEnv)
+    .sort()
+    .map((k) => [k, containerEnv[k]])
+  const envKey = JSON.stringify(sorted)
+  if (cachedInstanceName && cachedEnvKey === envKey) return cachedInstanceName
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(envKey))
+  const hex = Array.from(new Uint8Array(digest))
+    .slice(0, 6)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+  cachedEnvKey = envKey
+  cachedInstanceName = \`v-\${hex}\`
+  return cachedInstanceName
+}
+
+export class BloodStackContainer extends DurableObject<Env> {
+  private starting: Promise<void> | undefined
+  private monitoring: Promise<void> | undefined
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    const container = (ctx as unknown as { container?: ContainerHandle }).container
+    if (container?.running) {
+      if (container.setInactivityTimeout) {
+        void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout!(INACTIVITY_TIMEOUT_MS))
+      }
+      this.observeExit()
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    this.starting ??= this.startAndWaitForPort().finally(() => {
+      this.starting = undefined
+    })
+    await this.starting
+
+    const url = new URL(request.url)
+    url.protocol = 'http:'
+    url.host = 'container'
+    const forwarded = new Request(url, request)
+    forwarded.headers.delete('host')
+    const container = (this.ctx as unknown as { container: ContainerHandle }).container
+    return container.getTcpPort(PORT).fetch(forwarded)
+  }
+
+  private async startAndWaitForPort(): Promise<void> {
+    const container = (this.ctx as unknown as { container: ContainerHandle }).container
+    if (!container.running) {
+      container.start({
+        enableInternet: true,
+        env: collectContainerEnv(this.env),
+      })
+    }
+    this.observeExit()
+    if (container.setInactivityTimeout) {
+      await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS)
+    }
+
+    const port = container.getTcpPort(PORT)
+    for (let attempt = 0; attempt < 200; attempt++) {
+      try {
+        const response = await port.fetch('http://container/health', {
+          signal: AbortSignal.timeout(1000),
+        })
+        await response.body?.cancel()
+        if (response.ok) return
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    throw new Error('blood-stack container did not become ready on port 8787')
+  }
+
+  private observeExit(): void {
+    if (this.monitoring) return
+    const container = (this.ctx as unknown as { container: ContainerHandle }).container
+    this.monitoring = container
+      .monitor()
+      .catch((err: unknown) => console.error('container exited:', err))
+      .finally(() => {
+        this.monitoring = undefined
+      })
+    this.ctx.waitUntil(this.monitoring)
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const name = await instanceNameForEnv(env)
+    return env.BLOOD_STACK_CONTAINER.getByName(name).fetch(request)
+  },
+}
+`
+}
+
+export function generateWranglerConfig(opts: {
+  workerName: string
+  accountId?: string
+  projectRoot?: string
+  instanceType?: string
+  maxInstances?: number
+}): string {
+  const projectRoot = opts.projectRoot ?? root
+  const deployDir = join(projectRoot, 'gen/deploy')
+  const buildContext = relative(deployDir, root).replaceAll('\\', '/') || '.'
+  const config: Record<string, unknown> = {
+    name: opts.workerName,
+    ...(opts.accountId ? { account_id: opts.accountId } : {}),
+    main: './worker.ts',
+    compatibility_date: '2025-10-08',
+    compatibility_flags: ['nodejs_compat'],
+    workers_dev: true,
+    observability: { enabled: true },
+    containers: [
+      {
+        class_name: 'BloodStackContainer',
+        image: './Dockerfile',
+        image_build_context: buildContext,
+        instance_type: opts.instanceType ?? process.env.CLOUDFLARE_INSTANCE_TYPE ?? 'basic',
+        max_instances: opts.maxInstances ?? Number(process.env.STACK_MAX_RUNNERS ?? 5),
+        rollout_step_percentage: 100,
+      },
+    ],
+    durable_objects: {
+      bindings: [
+        {
+          class_name: 'BloodStackContainer',
+          name: 'BLOOD_STACK_CONTAINER',
+        },
+      ],
+    },
+    migrations: [
+      {
+        tag: 'v1',
+        new_sqlite_classes: ['BloodStackContainer'],
+      },
+    ],
+  }
+  return `${JSON.stringify(config, null, 2)}\n`
+}
+
 async function runCommand(
   cmd: string[],
-  opts: { quiet: boolean; stdinText?: string } = { quiet: false },
+  opts: { quiet: boolean; stdinText?: string; cwd?: string; env?: Record<string, string> } = { quiet: false },
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number }> {
   const proc = Bun.spawn(cmd, {
-    cwd: root,
-    env: process.env as Record<string, string>,
+    cwd: opts.cwd ?? root,
+    env: opts.env ?? (process.env as Record<string, string>),
     stdin: opts.stdinText !== undefined ? new Response(opts.stdinText) : 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -493,53 +686,94 @@ async function rivetCloudFetch<T>(
   const cloudApi = process.env.RIVET_CLOUD_API_URL ?? 'https://cloud-api.rivet.dev'
   const url = new URL(`${cloudApi}/projects/${encodeURIComponent(project)}${path}`)
   if (org) url.searchParams.set('org', org)
-  let res: Response
-  try {
-    res = await fetch(url, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    })
-  } catch (err) {
-    return { ok: false, status: 0, message: err instanceof Error ? err.message : String(err) }
+  const maxAttempts = 3
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let res: Response
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await Bun.sleep(250 * attempt)
+        continue
+      }
+      return { ok: false, status: 0, message: err instanceof Error ? err.message : String(err) }
+    }
+    const text = await res.text()
+    if (!res.ok) {
+      if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+        await Bun.sleep(250 * attempt)
+        continue
+      }
+      return { ok: false, status: res.status, message: text.slice(0, 400) }
+    }
+    return { ok: true, data: (text ? JSON.parse(text) : {}) as T }
   }
-  const text = await res.text()
-  if (!res.ok) {
-    return { ok: false, status: res.status, message: text.slice(0, 400) }
-  }
-  return { ok: true, data: (text ? JSON.parse(text) : {}) as T }
+  return { ok: false, status: 0, message: 'exhausted retries' }
 }
 
-async function deployToRivetManaged(opts: {
+async function ensureRivetCloudEndpoint(opts: {
   cloudToken: string
   project: string
   org: string | null
   displayName: string
-  image: string
   existingEndpoint: string
-  runnerUrl: string
-  runtimeEnv: Record<string, string>
-}): Promise<{ ok: true; endpoint: string; namespace: string; origin: string; token: string } | { ok: false; diagnostic: Diagnostic }> {
+}): Promise<
+  | { ok: true; nsName: string; endpoint: string; namespace: string; origin: string; token: string; accessToken: string }
+  | { ok: false; diagnostic: Diagnostic }
+> {
   const actorApi = process.env.RIVET_ACTOR_API_URL ?? 'https://api.rivet.dev'
-  const listRes = await rivetCloudFetch<{
-    namespaces?: Array<{ name?: string; displayName?: string; access?: { engineNamespaceName?: string } }>
-  }>(opts.cloudToken, opts.project, opts.org, 'GET', '/namespaces?limit=100')
-  if (!listRes.ok) {
-    return {
-      ok: false,
-      diagnostic: makeDiag('rivet_cloud_failed', `failed to list Rivet Cloud namespaces (HTTP ${listRes.status}): ${listRes.message}`),
+  const existingList: Array<{ name?: string; displayName?: string; access?: { engineNamespaceName?: string } }> = []
+  const seenCursors = new Set<string>()
+  let cursor: string | null = null
+  do {
+    const query = new URLSearchParams({ limit: '100' })
+    if (cursor) query.set('cursor', cursor)
+    const listRes = await rivetCloudFetch<{
+      namespaces?: Array<{ name?: string; displayName?: string; access?: { engineNamespaceName?: string } }>
+      pagination?: { cursor?: string | null }
+    }>(opts.cloudToken, opts.project, opts.org, 'GET', `/namespaces?${query}`)
+    if (!listRes.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('rivet_cloud_failed', `failed to list Rivet Cloud namespaces (HTTP ${listRes.status}): ${listRes.message}`),
+      }
+    }
+    existingList.push(...(listRes.data.namespaces ?? []))
+    const nextCursor = listRes.data.pagination?.cursor ?? null
+    if (!nextCursor || seenCursors.has(nextCursor)) break
+    seenCursors.add(nextCursor)
+    cursor = nextCursor
+  } while (cursor)
+  let effectiveProject = opts.project
+  if (effectiveProject === 'default' && existingList.length > 0 && existingList[0]?.name) {
+    const probe = await rivetCloudFetch<{
+      namespace?: { name: string; access?: { engineNamespaceName?: string } }
+      name?: string
+      access?: { engineNamespaceName?: string }
+    }>(opts.cloudToken, effectiveProject, opts.org, 'GET', `/namespaces/${encodeURIComponent(existingList[0].name)}`)
+    if (probe.ok) {
+      const probeNs = probe.data.namespace ?? probe.data
+      const eng = probeNs?.access?.engineNamespaceName ?? ''
+      const suffix = `-${existingList[0].name}`
+      if (eng && eng.endsWith(suffix) && eng.length > suffix.length) {
+        effectiveProject = eng.slice(0, -suffix.length)
+      }
     }
   }
-  let nsRecord = (listRes.data.namespaces ?? []).find((n) => n.displayName === opts.displayName)
+  let nsRecord = existingList.find((n) => n.displayName === opts.displayName || n.name === opts.displayName)
   if (nsRecord?.name) {
     const single = await rivetCloudFetch<{
       namespace?: { name: string; displayName: string; access?: { engineNamespaceName?: string } }
       name?: string
       access?: { engineNamespaceName?: string }
-    }>(opts.cloudToken, opts.project, opts.org, 'GET', `/namespaces/${encodeURIComponent(nsRecord.name)}`)
+    }>(opts.cloudToken, effectiveProject, opts.org, 'GET', `/namespaces/${encodeURIComponent(nsRecord.name)}`)
     if (single.ok) {
       nsRecord = single.data.namespace ?? (single.data.name ? single.data : nsRecord)
     }
@@ -548,7 +782,7 @@ async function deployToRivetManaged(opts: {
       namespace?: { name: string; displayName: string; access?: { engineNamespaceName?: string } }
       name?: string
       access?: { engineNamespaceName?: string }
-    }>(opts.cloudToken, opts.project, opts.org, 'POST', '/namespaces', { displayName: opts.displayName })
+    }>(opts.cloudToken, effectiveProject, opts.org, 'POST', '/namespaces', { displayName: opts.displayName })
     if (!created.ok) {
       return {
         ok: false,
@@ -562,7 +796,8 @@ async function deployToRivetManaged(opts: {
   if (!nsName) {
     return { ok: false, diagnostic: makeDiag('rivet_cloud_failed', 'Rivet Cloud did not return a namespace name') }
   }
-  const engineNamespace = nsRecord?.access?.engineNamespaceName ?? `${opts.project}-${nsName}`
+  const engineNamespace =
+    nsRecord?.access?.engineNamespaceName ?? (effectiveProject === 'default' ? nsName : `${effectiveProject}-${nsName}`)
 
   let endpoint = opts.existingEndpoint
   let runnerToken = ''
@@ -588,7 +823,7 @@ async function deployToRivetManaged(opts: {
   } else {
     const minted = await rivetCloudFetch<{ token?: string; value?: string; secret?: { token?: string } }>(
       opts.cloudToken,
-      opts.project,
+      effectiveProject,
       opts.org,
       'POST',
       `/namespaces/${encodeURIComponent(nsName)}/tokens/secret`,
@@ -610,6 +845,156 @@ async function deployToRivetManaged(opts: {
     endpoint = parsedApi.toString().replace(/\/$/, '')
     origin = parsedApi.origin
   }
+  let accessToken = ''
+  const mintedAccess = await rivetCloudFetch<{ token?: string; value?: string }>(
+    opts.cloudToken,
+    effectiveProject,
+    opts.org,
+    'POST',
+    `/namespaces/${encodeURIComponent(nsName)}/tokens/access`,
+    {},
+  )
+  if (mintedAccess.ok) {
+    accessToken = mintedAccess.data.token ?? mintedAccess.data.value ?? ''
+  }
+  return { ok: true, nsName, endpoint, namespace: engineNamespace, origin, token: runnerToken, accessToken }
+}
+
+async function deployToCloudflare(opts: {
+  apiToken: string
+  accountId: string
+  workerName: string
+  wranglerConfigPath: string
+  runnerUrl: string
+  rivetEndpoint: string
+  runtimeEnv: Record<string, string>
+  quiet: boolean
+}): Promise<{ ok: true; runnerUrl: string } | { ok: false; diagnostic: Diagnostic }> {
+  const cfApiBase = (process.env.CLOUDFLARE_API_URL ?? 'https://api.cloudflare.com/client/v4').replace(/\/$/, '')
+  let effectiveRunnerUrl = opts.runnerUrl
+
+  if (!effectiveRunnerUrl) {
+    try {
+      const subRes = await fetch(`${cfApiBase}/accounts/${encodeURIComponent(opts.accountId)}/workers/subdomain`, {
+        headers: { authorization: `Bearer ${opts.apiToken}` },
+      })
+      if (subRes.ok) {
+        const body = (await subRes.json()) as { success?: boolean; result?: { subdomain?: string } }
+        const sub = body.result?.subdomain
+        if (sub) effectiveRunnerUrl = `https://${opts.workerName}.${sub}.workers.dev`
+      }
+    } catch {}
+  }
+
+  const secretPayload: Record<string, string> = {}
+  const mergedEnv: Record<string, string> = {
+    ...opts.runtimeEnv,
+    STACK_PROD: '1',
+    STACK_HOST: '0.0.0.0',
+    STACK_PORT: '8787',
+    STACK_RUNNER_PORT: '6421',
+    STACK_SKIP_RUNNER_REGISTRATION: '1',
+    ...(opts.rivetEndpoint ? { RIVET_ENDPOINT: opts.rivetEndpoint } : {}),
+    ...(effectiveRunnerUrl ? { STACK_RUNNER_URL: effectiveRunnerUrl } : {}),
+  }
+  for (const [k, v] of Object.entries(mergedEnv)) {
+    if (v !== '') secretPayload[k] = v
+  }
+
+  const secretsDir = mkdtempSync(join(tmpdir(), 'blood-stack-cf-'))
+  const secretsFilePath = join(secretsDir, 'secrets.json')
+  writeFileSync(secretsFilePath, JSON.stringify(secretPayload), { mode: 0o600, flag: 'wx' })
+
+  const wranglerBin = process.env.STACK_WRANGLER_BIN
+    ? [process.env.STACK_WRANGLER_BIN]
+    : Bun.which('wrangler')
+      ? ['wrangler']
+      : ['bunx', 'wrangler']
+
+  try {
+    const res = await runCommand(
+      [...wranglerBin, 'deploy', '-c', opts.wranglerConfigPath, '--secrets-file', secretsFilePath],
+      {
+        quiet: opts.quiet,
+        cwd: root,
+        env: {
+          ...(process.env as Record<string, string>),
+          CLOUDFLARE_API_TOKEN: opts.apiToken,
+          CLOUDFLARE_ACCOUNT_ID: opts.accountId,
+        },
+      },
+    )
+    if (!res.ok) {
+      return {
+        ok: false,
+        diagnostic: makeDiag(
+          'cloudflare_deploy_failed',
+          `wrangler deploy failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-600)}`,
+        ),
+      }
+    }
+    if (!effectiveRunnerUrl) {
+      const combined = `${res.stdout}\n${res.stderr}`
+      const match = combined.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/i)
+      if (match) {
+        effectiveRunnerUrl = match[0]
+        const secretRes = await runCommand(
+          [...wranglerBin, 'secret', 'put', 'STACK_RUNNER_URL', '-c', opts.wranglerConfigPath],
+          {
+            quiet: true,
+            cwd: root,
+            stdinText: `${effectiveRunnerUrl}\n`,
+            env: {
+              ...(process.env as Record<string, string>),
+              CLOUDFLARE_API_TOKEN: opts.apiToken,
+              CLOUDFLARE_ACCOUNT_ID: opts.accountId,
+            },
+          },
+        )
+        if (!secretRes.ok) {
+          return {
+            ok: false,
+            diagnostic: makeDiag(
+              'cloudflare_secret_failed',
+              `wrangler secret put STACK_RUNNER_URL failed (exit ${secretRes.code}): ${(secretRes.stderr || secretRes.stdout).trim().slice(-400)}`,
+            ),
+          }
+        }
+      }
+    }
+    if (!effectiveRunnerUrl) {
+      return {
+        ok: false,
+        diagnostic: makeDiag('cloudflare_url_missing', 'could not determine deployed Cloudflare Worker URL; set STACK_RUNNER_URL'),
+      }
+    }
+    return { ok: true, runnerUrl: effectiveRunnerUrl }
+  } finally {
+    try {
+      rmSync(secretsDir, { recursive: true, force: true })
+    } catch {}
+  }
+}
+
+async function deployToRivetManaged(opts: {
+  cloudToken: string
+  project: string
+  org: string | null
+  displayName: string
+  image: string
+  existingEndpoint: string
+  runnerUrl: string
+  runtimeEnv: Record<string, string>
+}): Promise<{ ok: true; endpoint: string; namespace: string; origin: string; token: string } | { ok: false; diagnostic: Diagnostic }> {
+  const provisioned = await ensureRivetCloudEndpoint({
+    cloudToken: opts.cloudToken,
+    project: opts.project,
+    org: opts.org,
+    displayName: opts.displayName,
+    existingEndpoint: opts.existingEndpoint,
+  })
+  if (!provisioned.ok) return provisioned
+  const { nsName, endpoint, namespace: engineNamespace, origin, token: runnerToken } = provisioned
 
   const imageRef = parseImageRef(opts.image)
   const poolEnv = {
@@ -679,9 +1064,11 @@ async function registerRivetRunner(opts: {
   origin: string
   namespace: string
   token: string
+  adminToken?: string
   serverless: Record<string, unknown>
 }): Promise<{ ok: true } | { ok: false; diagnostic: Diagnostic }> {
-  const headers = { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' }
+  const authToken = opts.adminToken || opts.token
+  const headers = { authorization: `Bearer ${authToken}`, 'content-type': 'application/json' }
   let dcRes: Response
   try {
     dcRes = await fetch(`${opts.origin}/datacenters?namespace=${encodeURIComponent(opts.namespace)}`, { headers })
@@ -699,10 +1086,18 @@ async function registerRivetRunner(opts: {
   }
   const listed = (await dcRes.json()) as { datacenters?: { name: string }[] }
   const dcNames = listed.datacenters?.map((dc) => dc.name) ?? ['default']
+  const existingHeaders = (opts.serverless.headers as Record<string, string> | undefined) ?? {}
+  const serverlessPayload = {
+    ...opts.serverless,
+    headers: {
+      ...(opts.token ? { 'x-rivet-token': opts.token } : {}),
+      ...existingHeaders,
+    },
+  }
   const putRes = await fetch(`${opts.origin}/runner-configs/default?namespace=${encodeURIComponent(opts.namespace)}`, {
     method: 'PUT',
     headers,
-    body: JSON.stringify({ datacenters: Object.fromEntries(dcNames.map((dc) => [dc, { serverless: opts.serverless }])) }),
+    body: JSON.stringify({ datacenters: Object.fromEntries(dcNames.map((dc) => [dc, { serverless: serverlessPayload }])) }),
   })
   if (!putRes.ok) {
     return {
@@ -771,6 +1166,7 @@ export async function runSmokeCheck(opts: {
   }
 
   let wsToken = opts.authToken ?? ''
+  let wsCookie = ''
   if (!wsToken && opts.hasSessionAuth && opts.users && opts.users.length > 0) {
     const firstUser = opts.users[0]
     try {
@@ -785,6 +1181,8 @@ export async function runSmokeCheck(opts: {
           diagnostic: makeDiag('smoke_auth_failed', `smoke login failed on ${baseUrl}/api/auth/login: HTTP ${loginRes.status}`),
         }
       }
+      const rawCookie = loginRes.headers.get('set-cookie') ?? ''
+      if (rawCookie) wsCookie = rawCookie.split(';')[0]?.trim() ?? ''
       const loginBody = (await loginRes.json()) as { token?: string }
       wsToken = loginBody.token ?? ''
     } catch (err) {
@@ -807,50 +1205,62 @@ export async function runSmokeCheck(opts: {
     smokeSub = { id: `${firstActor}/${smokeKey}/${qName}/`, actor: firstActor, key: smokeKey, query: qName, args: '' }
   }
 
-  const remainingMs = Math.max(5_000, deadline - Date.now())
-  const syncResult = await new Promise<{ ok: true } | { ok: false; reason: string }>((resolvePromise) => {
-    let settled = false
-    const finish = (result: { ok: true } | { ok: false; reason: string }) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      try {
-        ws.close()
-      } catch {}
-      resolvePromise(result)
-    }
-    const timer = setTimeout(() => finish({ ok: false, reason: 'timed out waiting for /api/sync transition' }), remainingMs)
-    const ws = new WebSocket(wsUrl)
-    ws.onopen = () => {
-      if (!smokeSub) {
-        finish({ ok: true })
-        return
+  const attemptSync = (attemptTimeoutMs: number) =>
+    new Promise<{ ok: true } | { ok: false; reason: string }>((resolvePromise) => {
+      let settled = false
+      const finish = (result: { ok: true } | { ok: false; reason: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          ws.close()
+        } catch {}
+        resolvePromise(result)
       }
-      ws.send(JSON.stringify({ op: 'modify', add: [smokeSub], remove: [] }))
-    }
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(String(event.data)) as {
-          op?: string
-          updates?: Array<{ id?: string; data?: string; error?: string }>
+      const timer = setTimeout(() => finish({ ok: false, reason: 'timed out waiting for /api/sync transition' }), attemptTimeoutMs)
+      const ws = wsCookie
+        ? new (WebSocket as unknown as new (url: string, opts: { headers: Record<string, string> }) => WebSocket)(wsUrl, {
+            headers: { cookie: wsCookie },
+          })
+        : new WebSocket(wsUrl)
+      ws.onopen = () => {
+        if (!smokeSub) {
+          finish({ ok: true })
+          return
         }
-        if (msg.op === 'transition' && Array.isArray(msg.updates) && msg.updates.length > 0) {
-          const matched = smokeSub ? msg.updates.find((u) => u.id === smokeSub.id) : msg.updates[0]
-          if (matched) {
-            if (matched.error && matched.error !== 'invalid_query_args') {
-              finish({ ok: false, reason: `query returned error: ${matched.error}` })
-            } else {
-              finish({ ok: true })
+        ws.send(JSON.stringify({ op: 'modify', add: [smokeSub], remove: [] }))
+      }
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            op?: string
+            updates?: Array<{ id?: string; data?: string; error?: string }>
+          }
+          if (msg.op === 'transition' && Array.isArray(msg.updates) && msg.updates.length > 0) {
+            const matched = smokeSub ? msg.updates.find((u) => u.id === smokeSub.id) : msg.updates[0]
+            if (matched) {
+              if (matched.error && matched.error !== 'invalid_query_args') {
+                finish({ ok: false, reason: `query returned error: ${matched.error}` })
+              } else {
+                finish({ ok: true })
+              }
             }
           }
-        }
-      } catch {}
-    }
-    ws.onerror = () => finish({ ok: false, reason: 'websocket connection error' })
-    ws.onclose = (ev) => {
-      if (!settled) finish({ ok: false, reason: `websocket closed before transition (code=${ev.code})` })
-    }
-  })
+        } catch {}
+      }
+      ws.onerror = () => finish({ ok: false, reason: 'websocket connection error' })
+      ws.onclose = (ev) => {
+        if (!settled) finish({ ok: false, reason: `websocket closed before transition (code=${ev.code})` })
+      }
+    })
+
+  let syncResult: { ok: true } | { ok: false; reason: string } = { ok: false, reason: 'no attempts' }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remainingMs = Math.max(5_000, deadline - Date.now())
+    syncResult = await attemptSync(Math.min(remainingMs, 15_000))
+    if (syncResult.ok || Date.now() >= deadline) break
+    await Bun.sleep(1_000)
+  }
 
   if (!syncResult.ok) {
     return {
@@ -932,7 +1342,9 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   diagnostics.push(...deps.verifyEnvSeparation(true))
 
   const rawEndpoint = process.env.RIVET_ENDPOINT ?? ''
-  const hasRivetCloudProvision = target === 'rivet-managed' && Boolean(process.env.RIVET_CLOUD_TOKEN && process.env.RIVET_CLOUD_PROJECT)
+  const hasRivetCloudProvision =
+    (target === 'rivet-managed' && Boolean(process.env.RIVET_CLOUD_TOKEN && process.env.RIVET_CLOUD_PROJECT)) ||
+    (target === 'cloudflare' && Boolean(process.env.RIVET_CLOUD_TOKEN))
   let parsedEndpoint: URL | null = null
   if (!rawEndpoint) {
     if (!hasRivetCloudProvision) {
@@ -958,7 +1370,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   }
 
   let runnerUrl = process.env.STACK_RUNNER_URL ?? ''
-  const runnerUrlOptional = target === 'railway' || target === 'rivet-managed'
+  const runnerUrlOptional = target === 'railway' || target === 'rivet-managed' || target === 'cloudflare'
   if (!runnerUrl) {
     if (!runnerUrlOptional) {
       diagnostics.push(
@@ -987,6 +1399,25 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
 
   if (target === 'docker' && !image) {
     diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target docker'))
+  }
+
+  if (target === 'cloudflare') {
+    const cfProjectRoot = deps.projectRoot ?? root
+    const relProject = relative(root, cfProjectRoot).replaceAll('\\', '/')
+    if (relProject.startsWith('..')) {
+      diagnostics.push(
+        makeDiag(
+          'external_project_dir',
+          `--dir "${cfProjectRoot}" is outside the blood-stack checkout "${root}"; Cloudflare container builds require the project inside the build context`,
+        ),
+      )
+    }
+    if (!process.env.CLOUDFLARE_API_TOKEN) {
+      diagnostics.push(makeDiag('missing_cloudflare_token', 'CLOUDFLARE_API_TOKEN is required for --target cloudflare'))
+    }
+    if (!process.env.CLOUDFLARE_ACCOUNT_ID) {
+      diagnostics.push(makeDiag('missing_cloudflare_account', 'CLOUDFLARE_ACCOUNT_ID is required for --target cloudflare'))
+    }
   }
 
   if (target === 'railway') {
@@ -1066,6 +1497,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   mkdirSync(deployDir, { recursive: true })
   const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(projectRoot, 'gen/server.wasm'))).digest('hex')
   const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(projectRoot, 'gen/client.wasm'))).digest('hex')
+  const cfWorkerName = target === 'cloudflare' ? deriveCloudflareWorkerName(args, projectRoot) : ''
 
   const writeArtifacts = () => {
     const serverless = makeServerless(runnerUrl)
@@ -1077,9 +1509,21 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     }
     writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
     writeFileSync(join(deployDir, 'Dockerfile'), generateDockerfile(projectRoot))
+    if (target === 'cloudflare') {
+      writeFileSync(join(deployDir, 'worker.ts'), generateCloudflareWorker())
+      writeFileSync(
+        join(deployDir, 'wrangler.jsonc'),
+        generateWranglerConfig({
+          workerName: cfWorkerName,
+          accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+          projectRoot,
+        }),
+      )
+    }
     const deployManifest = {
       target,
       ...(image ? { image } : {}),
+      ...(cfWorkerName ? { workerName: cfWorkerName } : {}),
       endpoint: origin,
       namespace,
       runnerUrl: serverless.url,
@@ -1095,29 +1539,37 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   }
 
   writeArtifacts()
-  const artifacts = ['gen/deploy/rivet-runner.json', 'gen/deploy/Dockerfile', 'gen/deploy/deploy.json']
+  const artifacts = [
+    'gen/deploy/rivet-runner.json',
+    'gen/deploy/Dockerfile',
+    ...(target === 'cloudflare' ? ['gen/deploy/worker.ts', 'gen/deploy/wrangler.jsonc'] : []),
+    'gen/deploy/deploy.json',
+  ]
 
   const runtimeEnv: Record<string, string> = {}
   for (const key of manifest.envKeys ?? []) {
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
   }
-  const storageEnvKeys = [
-    'STACK_S3_BUCKET',
-    'S3_BUCKET',
-    'STACK_S3_ENDPOINT',
-    'S3_ENDPOINT',
-    'STACK_S3_REGION',
-    'AWS_REGION',
-    'STACK_S3_ACCESS_KEY_ID',
-    'S3_ACCESS_KEY_ID',
-    'AWS_ACCESS_KEY_ID',
-    'STACK_S3_SECRET_ACCESS_KEY',
-    'S3_SECRET_ACCESS_KEY',
-    'AWS_SECRET_ACCESS_KEY',
-    'STACK_S3_PREFIX',
-    'STACK_STORAGE_DIR',
-  ]
+  const hasS3Bucket = Boolean(effectiveEnv('STACK_S3_BUCKET') || effectiveEnv('S3_BUCKET'))
+  const storageEnvKeys = hasS3Bucket
+    ? [
+        'STACK_S3_BUCKET',
+        'S3_BUCKET',
+        'STACK_S3_ENDPOINT',
+        'S3_ENDPOINT',
+        'STACK_S3_REGION',
+        'AWS_REGION',
+        'STACK_S3_ACCESS_KEY_ID',
+        'S3_ACCESS_KEY_ID',
+        'AWS_ACCESS_KEY_ID',
+        'STACK_S3_SECRET_ACCESS_KEY',
+        'S3_SECRET_ACCESS_KEY',
+        'AWS_SECRET_ACCESS_KEY',
+        'STACK_S3_PREFIX',
+        'STACK_STORAGE_DIR',
+      ]
+    : ['STACK_STORAGE_DIR']
   for (const key of storageEnvKeys) {
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
@@ -1129,6 +1581,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
 
   let smoke: SmokeResult | undefined
 
+  let adminToken = ''
   if (!dryRun) {
     const shouldBuildDocker = Boolean(image) && !noBuildImage && (target === 'docker' || target === 'railway' || target === 'rivet-managed')
     const shouldPushDocker = Boolean(image) && !noPush && (shouldBuildDocker || target === 'docker')
@@ -1149,6 +1602,64 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
         emitResult(result, jsonMode)
         return result
       }
+    }
+
+    if (target === 'cloudflare') {
+      let effectiveRivetEndpoint = rawEndpoint
+      if (!effectiveRivetEndpoint && process.env.RIVET_CLOUD_TOKEN) {
+        const provisioned = await ensureRivetCloudEndpoint({
+          cloudToken: process.env.RIVET_CLOUD_TOKEN,
+          project: process.env.RIVET_CLOUD_PROJECT ?? 'default',
+          org: process.env.RIVET_CLOUD_ORG ?? null,
+          displayName: process.env.RIVET_CLOUD_NAMESPACE ?? cfWorkerName,
+          existingEndpoint: '',
+        })
+        if (!provisioned.ok) {
+          const result: DeployResult = {
+            ok: false,
+            stage: 'deploy',
+            dryRun,
+            target,
+            endpoint: origin,
+            namespace,
+            artifacts,
+            diagnostics: [provisioned.diagnostic],
+          }
+          emitResult(result, jsonMode)
+          return result
+        }
+        effectiveRivetEndpoint = provisioned.endpoint
+        origin = provisioned.origin
+        namespace = provisioned.namespace
+        token = provisioned.token
+        adminToken = provisioned.accessToken
+      }
+      const cfRes = await deployToCloudflare({
+        apiToken: process.env.CLOUDFLARE_API_TOKEN!,
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+        workerName: cfWorkerName,
+        wranglerConfigPath: join(deployDir, 'wrangler.jsonc'),
+        runnerUrl,
+        rivetEndpoint: effectiveRivetEndpoint,
+        runtimeEnv,
+        quiet: jsonMode,
+      })
+      if (!cfRes.ok) {
+        const result: DeployResult = {
+          ok: false,
+          stage: 'deploy',
+          dryRun,
+          target,
+          endpoint: origin,
+          namespace,
+          artifacts,
+          diagnostics: [cfRes.diagnostic],
+        }
+        emitResult(result, jsonMode)
+        return result
+      }
+      runnerUrl = cfRes.runnerUrl
+      writeArtifacts()
     }
 
     if (target === 'railway') {
@@ -1216,11 +1727,12 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
       writeArtifacts()
     }
 
-    if (target !== 'docker' && runnerUrl && token) {
+    if (target !== 'docker' && runnerUrl && (token || adminToken)) {
       const regRes = await registerRivetRunner({
         origin,
         namespace,
         token,
+        adminToken,
         serverless: makeServerless(runnerUrl),
       })
       if (!regRes.ok) {
@@ -1249,6 +1761,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
         users: configuredUsers,
         hasSessionAuth,
         manifest,
+        ...(target === 'cloudflare' && !process.env.STACK_SMOKE_TIMEOUT_MS ? { timeoutMs: 90_000 } : {}),
       })
       if (!smokeRes.ok) {
         const result: DeployResult = {
