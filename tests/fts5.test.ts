@@ -268,6 +268,7 @@ test('E2E: audit_entries_fts MATCH query and reactive /api/sync invalidation on 
     }),
   )
   await waitFor(() => messages.some((m) => m.updates?.some((u) => u.id === subId)))
+  await Bun.sleep(200)
 
   const r2 = await fetch(`${host.url}/api/actors/audit/${key}`, {
     method: 'POST',
