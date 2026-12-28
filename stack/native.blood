@@ -316,11 +316,12 @@ priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, 
     }
 }
 
-priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool, Option<AuthAction>) {
+priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool, Option<AuthAction>, Option<str>) {
     let mutations: Vec<MutationCall> = []
     let nav: Option<str> = .None
     let local_changed = false
     let auth_action: Option<AuthAction> = .None
+    let clipboard_copy: Option<str> = .None
     let _: Result<(), bloodui.AppError> = try {
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for item in outbox.mutations { mutations.push(item.clone()) }
@@ -335,9 +336,13 @@ priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool, Op
                 auth_action = .Some(act.clone())
                 outbox.auth_action = .None
             }
+            if outbox.clipboard_copy is .Some(text) {
+                clipboard_copy = .Some(text.clone())
+                outbox.clipboard_copy = .None
+            }
         } })?
     }
-    (mutations, nav, local_changed, auth_action)
+    (mutations, nav, local_changed, auth_action, clipboard_copy)
 }
 
 pub struct Input {
@@ -347,6 +352,13 @@ pub struct Input {
     pub mutations: Vec<MutationCall>
     pub navigate: Option<str>
     pub auth_action: Option<AuthAction> = .None
+}
+
+priv fn load_scroll_regions(mut app: bloodui.App) -> Vec<ScrollRegion> {
+    let loaded: Option<Vec<ScrollRegion>> = try {
+        app.update_global<ScrollRegionsGlobal, Vec<ScrollRegion>>({ (mut sr: ScrollRegionsGlobal, mut _: bloodui.App) -> Vec<ScrollRegion> => sr.regions.clone() })?
+    }
+    loaded ?? []
 }
 
 priv fn pump(
@@ -360,11 +372,25 @@ priv fn pump(
         for event in native.poll_events(window, 16)? {
             input.active = true
             if event is .Close { input.open = false }
+            if event is .Mouse(.Scroll(scroll)) {
+                let regions = load_scroll_regions(mut native.app)
+                let _ = apply_scroll(mut native.app, regions, "", scroll.delta.x.value, scroll.delta.y.value)
+            }
             if event is .KeyDown(down) {
-                let text = down.keystroke.key_char ?? ""
-                let handled = apply_text_input(mut native.app, down.keystroke.key, text)
-                if !handled && keymap(down.keystroke.key, key) is .Some(call) {
-                    input.mutations.push(call)
+                let mod_cmd = down.keystroke.modifiers.control || down.keystroke.modifiers.platform
+                if mod_cmd && (down.keystroke.key == "v" || down.keystroke.key == "V") {
+                    let pasted: Option<str> = native.update_window(window, |mut w| w.read_clipboard())?
+                    if pasted is .Some(text) {
+                        let _ = apply_clipboard_paste(mut native.app, text)
+                    }
+                } else if mod_cmd && (down.keystroke.key == "c" || down.keystroke.key == "C") {
+                    let _ = apply_clipboard_copy(mut native.app)
+                } else {
+                    let text = down.keystroke.key_char ?? ""
+                    let handled = apply_text_input(mut native.app, down.keystroke.key, text)
+                    if !handled && keymap(down.keystroke.key, key) is .Some(call) {
+                        input.mutations.push(call)
+                    }
                 }
             }
             if event is .Ime(.Commit(text)) {
@@ -372,7 +398,10 @@ priv fn pump(
             }
             let _ = native.dispatch_event(window, event.clone())?
         }
-        let (mutations, nav, local_changed, auth_action) = drain(mut native.app)
+        let (mutations, nav, local_changed, auth_action, clipboard_copy) = drain(mut native.app)
+        if clipboard_copy is .Some(text) {
+            let _: bool = native.update_window(window, |mut w| w.write_clipboard(text.clone()))?
+        }
         for item in mutations { input.mutations.push(item.clone()) }
         if nav is .Some(target) { input.navigate = .Some(target) }
         if auth_action is .Some(act) { input.auth_action = .Some(act) }
@@ -457,8 +486,10 @@ priv fn present(
         }
     }
     let wanted_out: Vec<QuerySub> = []
+    let scroll_regions_initial = view_cx.scroll_regions.clone()
     let drawn: Option<()> = try {
         native.app.set_global(QueryCacheGlobal { entries: cache.clone() })?
+        native.app.set_global(ScrollRegionsGlobal { regions: scroll_regions_initial })?
         native.update_window(window, |mut target| {
             for i in 0..fetched_urls.len() {
                 let url = fetched_urls[i].clone()
@@ -475,6 +506,7 @@ priv fn present(
                 local: local.clone(),
                 wanted: [],
                 images: [],
+                scroll_regions: [],
                 viewport_width: vp.width.value,
                 viewport_height: vp.height.value,
                 auth: auth.clone(),
@@ -565,6 +597,11 @@ pub fn run_native_route_with_params(
                         disconnected = true
                         next_retry = std.sys.Clock.now() + 250_000_000
                     }
+                    dirty = true
+                }
+                .OAuth { provider } => {
+                    let _ = set_local<str>(mut native.app, "auth_error", "open ${cfg.base}/api/auth/oauth/$provider in a browser to sign in")
+                    sync_local_from_app(mut native.app, mut session)
                     dirty = true
                 }
             }

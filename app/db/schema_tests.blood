@@ -5,11 +5,15 @@ test "app schema declares counter_events and audit_entries tables with valid SQL
     assert s.tables.len() == 2
     assert s.tables[0].name == "counter_events"
     assert s.tables[1].name == "audit_entries"
+    assert s.fts_tables.len() == 1
+    assert s.fts_tables[0].name == "audit_entries_fts"
     let ddl = stack.schema_ddl(s)
-    assert ddl.len() == 2
+    assert ddl.len() == 6
     assert ddl[0].contains("CREATE TABLE IF NOT EXISTS counter_events")
     assert ddl[0].contains("id INTEGER PRIMARY KEY AUTOINCREMENT")
     assert ddl[1].contains("CREATE TABLE IF NOT EXISTS audit_entries")
+    assert ddl[2].contains("CREATE VIRTUAL TABLE IF NOT EXISTS audit_entries_fts USING fts5")
+    assert ddl[3].contains("CREATE TRIGGER IF NOT EXISTS audit_entries_fts_ai")
 
     let idx = stack.Index { name: "idx_events_action", columns: ["action"], unique: false }
     assert idx.create_sql("counter_events") == "CREATE INDEX IF NOT EXISTS idx_events_action ON counter_events (action)"

@@ -25,5 +25,13 @@ pub fn schema() -> stack.Schema {
                 indexes: [],
             },
         ],
+        fts_tables: [
+            stack.FtsTable {
+                name: "audit_entries_fts",
+                columns: ["source_actor", "source_key", "summary", "user"],
+                content_table: "audit_entries",
+                content_rowid: "id",
+            },
+        ],
     }
 }

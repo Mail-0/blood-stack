@@ -202,6 +202,7 @@ test('typed DB queries, cross-actor reads, and tracked migrations survive a host
   expect(appliedMigrations.map((row: { name: string }) => row.name)).toEqual([
     '0001_counter_events.sql',
     '0002_audit_entries.sql',
+    '0003_audit_entries_fts.sql',
   ])
 
   const stateRows = (await client.counter.getOrCreate([key]).inspectRows('_stack_state')) as Array<{ id: number; json: string }>
