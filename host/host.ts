@@ -1848,6 +1848,30 @@ function authorizeDashboard(credential: string): Response | null {
   return errorResponse(401, makeDiag('host', 'unauthorized', 'admin authentication required for dashboard'))
 }
 
+function decodeRivetActorKey(keyString: string): string | null {
+  if (!keyString || keyString === '\0') return null
+  const parts: string[] = []
+  let current = ''
+  let escaping = false
+  for (let i = 0; i < keyString.length; i++) {
+    const ch = keyString[i]
+    if (escaping) {
+      if (ch !== '0') current += ch
+      escaping = false
+    } else if (ch === '\\') {
+      escaping = true
+    } else if (ch === '/') {
+      parts.push(current)
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  parts.push(current)
+  if (parts.length !== 1 || !parts[0]) return null
+  return parts[0]
+}
+
 async function discoverActorKeys(): Promise<Map<string, string[]>> {
   const byActor = new Map<string, Set<string>>()
   for (const entry of dashboard.getKnownKeys()) {
@@ -1865,7 +1889,7 @@ async function discoverActorKeys(): Promise<Map<string, string[]>> {
         const body = (await res.json()) as { actors?: { key?: string; destroy_ts?: number | null }[] }
         for (const actor of body.actors ?? []) {
           if (actor.destroy_ts) continue
-          const key = typeof actor.key === 'string' ? actor.key : ''
+          const key = typeof actor.key === 'string' ? decodeRivetActorKey(actor.key) : null
           if (!key || key === '__auth') continue
           let set = byActor.get(name)
           if (!set) {
