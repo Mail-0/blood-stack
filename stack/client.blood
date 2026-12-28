@@ -571,7 +571,7 @@ pub fn copy_to_clipboard(mut app: bloodui.App, move text: str) -> bool {
 
 pub fn apply_clipboard_copy(mut app: bloodui.App) -> bool {
     let field = focused_input(mut app)
-    if field == "" { return false }
+    if field == "" || field.contains("password") { return false }
     let value = get_local<str>(mut app, field, "")
     copy_to_clipboard(mut app, value)
 }

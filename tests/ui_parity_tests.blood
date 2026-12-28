@@ -118,6 +118,26 @@ test "clipboard paste and copy operate on the focused text input" {
     )
     assert copied.ok
     assert copied.clipboard_copy is .Some(text) && text == "hello world"
+
+    let pw_local: Vec<stack.LocalEntry> = [
+        stack.LocalEntry { key: "__focus", value: std.json.encode("login_password") },
+        stack.LocalEntry { key: "login_password", value: std.json.encode("top-secret") },
+    ]
+    let pw_copied = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: pw_local,
+            click: [],
+            pressed: "",
+            copy_requested: true,
+        },
+        input_view,
+        no_keys,
+    )
+    assert pw_copied.ok
+    assert pw_copied.clipboard_copy is .None
 }
 
 test "AuthAction.OAuth serializes and deserializes cleanly" {
