@@ -976,8 +976,9 @@ async function main(args: string[]) {
     if (jsonMode) {
       console.log(JSON.stringify({ ok: true, stage: 'init', dir: result.dir, packageName: result.packageName, files: result.files }))
     } else {
+      const displayTarget = /[\s"'$`\\]/.test(target) ? JSON.stringify(target) : target
       console.log(`scaffolded blood-stack app "${result.packageName}" in ${result.dir}`)
-      console.log(`next:\n  bun cli/stack.ts dev --dir ${target}\n  bun cli/stack.ts build --dir ${target}`)
+      console.log(`next:\n  bun cli/stack.ts dev --dir ${displayTarget}\n  bun cli/stack.ts build --dir ${displayTarget}`)
     }
     return
   }
