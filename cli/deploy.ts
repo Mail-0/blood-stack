@@ -1091,6 +1091,26 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
   }
+  const storageEnvKeys = [
+    'STACK_S3_BUCKET',
+    'S3_BUCKET',
+    'STACK_S3_ENDPOINT',
+    'S3_ENDPOINT',
+    'STACK_S3_REGION',
+    'AWS_REGION',
+    'STACK_S3_ACCESS_KEY_ID',
+    'S3_ACCESS_KEY_ID',
+    'AWS_ACCESS_KEY_ID',
+    'STACK_S3_SECRET_ACCESS_KEY',
+    'S3_SECRET_ACCESS_KEY',
+    'AWS_SECRET_ACCESS_KEY',
+    'STACK_S3_PREFIX',
+    'STACK_STORAGE_DIR',
+  ]
+  for (const key of storageEnvKeys) {
+    const val = effectiveEnv(key)
+    if (val) runtimeEnv[key] = val
+  }
   if (rawEndpoint) runtimeEnv.RIVET_ENDPOINT = rawEndpoint
   if (effectiveToken) runtimeEnv.STACK_AUTH_TOKEN = effectiveToken
   if (effectiveSecret) runtimeEnv.STACK_AUTH_SECRET = effectiveSecret
