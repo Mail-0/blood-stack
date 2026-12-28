@@ -13,6 +13,7 @@ stack/                      framework code in Blood (server, web client, native 
 host/host.ts                TypeScript host: RivetKit, SQLite, HTTP, WebSocket, scheduler, crons, blob storage, sessions
 web/                        responsive DPR canvas renderer with images, IME, and accessibility tree
 cli/stack.ts                dev (with file watching), build, check, test, deploy
+cli/deploy.ts               end-to-end deploy pipeline (Docker, Railway, Rivet Cloud, live smoke checks)
 gen/                        generated, never edit
 ```
 
@@ -22,7 +23,7 @@ gen/                        generated, never edit
 
 `bun run dev` watches `app/`, `stack/`, and `host/`, rebuilds WASM, and restarts the host while keeping the Rivet engine alive so actor state persists across reloads.
 
-`bun run deploy` validates env separation, builds production WASM, checks `RIVET_ENDPOINT`, `STACK_RUNNER_URL`, and auth config, writes `gen/deploy/rivet-runner.json`, `gen/deploy/Dockerfile`, and `gen/deploy/deploy.json`, and registers the runner config with Rivet Cloud (pass `--dry-run` to validate and emit artifacts without calling Rivet).
+`bun run deploy` validates env separation, builds production WASM, checks auth and target config, writes `gen/deploy/rivet-runner.json`, `gen/deploy/Dockerfile`, and `gen/deploy/deploy.json`, optionally builds/pushes the container image (`--target docker`, `--image` / `STACK_IMAGE`), deploys to Railway (`--target railway` via `RAILWAY_API_TOKEN` + `RAILWAY_PROJECT_ID`) or Rivet Cloud managed pools (`--target rivet-managed` via `RIVET_CLOUD_TOKEN` + `RIVET_CLOUD_PROJECT`), registers the Rivet serverless runner against the live URL, and runs a live `/health`, web asset, and `/api/sync` WebSocket smoke check (pass `--dry-run` to validate and emit artifacts without external calls, `--skip-smoke` to skip the post-deploy check).
 
 ## Actors
 
@@ -84,7 +85,7 @@ Dynamic routes live under `app/routes/` using bracket segments such as `app/rout
 | scheduling | `ctx.scheduler.run_after(delay_ms, actor, key, action)` + `app/crons.blood` | SQLite `_stack_scheduled_jobs` + Rivet actor alarms (`c.schedule.after`) and file-based recurring crons | cron expression syntax |
 | http actions | `action_<name>(mut ctx: stack.ActionContext[, args])` | outbound `ctx.http.fetch` / `get` / `post` outside deterministic mutations, with `ctx.actors` and `ctx.storage` via `POST /api/action/{actor}/{key}/{action}` | |
 | storage | `ctx.storage` + `/api/storage` | local disk (`.stack-storage/` / `STACK_STORAGE_DIR`) in dev, S3/R2-compatible (`STACK_S3_BUCKET` / `S3_BUCKET`) in prod | signed direct-upload URLs |
-| deploy | `bun run deploy` (`cli/stack.ts deploy`) | production validation, Rivet Cloud runner registration, generated `gen/deploy/` Dockerfile and runner config | automated container image push |
+| deploy | `bun run deploy` (`cli/deploy.ts`) | production validation, Docker build/push, Railway and Rivet Cloud managed-pool deploys, Rivet runner registration, live `/health` + `/api/sync` smoke checks, `--dry-run` and `--json` | |
 | web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, `cx.image(url, w, h, alt)` image rendering on web and native BloodUI, IME composition/text input, semantic `#a11y-tree` mirror | rich text editing |
 | diagnostics | compiler, WASM, and HTTP host | structured JSON `Diagnostic` across `blood check --json`, WASM responses, deploy checks, and Rivet/HTTP errors | |
 
@@ -97,7 +98,6 @@ Rules:
 
 ## Current limits
 
-- Deploy registers the Rivet runner config and emits `gen/deploy/Dockerfile`, but building/pushing the container image to a registry is left to your CI/platform.
 - Text size on web is fixed at 14px. Native widens text boxes because BloodUI's measurements are narrower than the native font.
 
 ## Code rules
