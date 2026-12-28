@@ -1,0 +1,11 @@
+namespace crons
+
+pub fn register(mut crons: stack.Crons) {
+    crons.every<actors.counter.Action>(
+        "counter_heartbeat",
+        1500,
+        "counter",
+        "cron-heartbeat",
+        actors.counter.Action.Add { by: 1 },
+    )
+}

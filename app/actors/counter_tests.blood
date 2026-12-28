@@ -208,3 +208,195 @@ test "middleware requires the configured token" {
     assert run_with("", action, "wrong", locked_env(), [], []).error == "unauthorized"
     assert run_with("", action, "s3cret", locked_env(), [], []).ok
 }
+
+test "ScheduleAdd enqueues a typed scheduled job" {
+    let action = std.json.encode(actors.counter.Action.ScheduleAdd { by: 7, delay_ms: 250 })
+    let res = run_with("", action, "", open_env(), [], [])
+    assert res.ok && res.scheduled.len() == 1
+    assert res.scheduled[0].delay_ms == 250
+    assert res.scheduled[0].actor == "counter"
+    assert res.scheduled[0].key == "k"
+    assert res.scheduled[0].action == std.json.encode(actors.counter.Action.Add { by: 7 })
+}
+
+test "crons.register emits configured cron jobs" {
+    let res = stack.run_crons(crons.register)
+    assert res.ok
+    let decoded: Option<Vec<stack.CronJob>> = try { std.json.decode<Vec<stack.CronJob>>(res.state)? }
+    if decoded is .Some(jobs) {
+        assert jobs.len() == 1
+        assert jobs[0].name == "counter_heartbeat"
+        assert jobs[0].interval_ms == 1500
+        assert jobs[0].actor == "counter"
+        assert jobs[0].key == "cron-heartbeat"
+    } else {
+        assert false
+    }
+}
+
+test "action_fetch_and_add yields http fetch then actor call and handles http errors" {
+    let args = std.json.encode(actors.counter.FetchAddArgs { url: "https://example.test/delta" })
+    let req1 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: "",
+        query_name: "",
+        query_args: "",
+        action_name: "fetch_and_add",
+        action_args: args.clone(),
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        http_results: [],
+        storage_results: [],
+    }
+    let pass1 = stack.run_action<actors.counter.FetchAddArgs, actors.counter.FetchAddResult>(req1, actors.counter.action_fetch_and_add)
+    assert pass1.ok && pass1.pending_http is .Some(_)
+    if pass1.pending_http is .Some(h) {
+        assert h.method == "GET" && h.url == "https://example.test/delta"
+    }
+
+    let ok_http = stack.HttpResponse { ok: true, status: 200, body: r#"{"by":4}"#, headers: [], error: "" }
+    let req2 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: "",
+        query_name: "",
+        query_args: "",
+        action_name: "fetch_and_add",
+        action_args: args.clone(),
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        http_results: [ok_http.clone()],
+        storage_results: [],
+    }
+    let pass2 = stack.run_action<actors.counter.FetchAddArgs, actors.counter.FetchAddResult>(req2, actors.counter.action_fetch_and_add)
+    assert pass2.ok && pass2.pending_call is .Some(_)
+    if pass2.pending_call is .Some(call) {
+        assert call.actor == "counter" && call.key == "k"
+    }
+
+    let updated_state = std.json.encode(actors.counter.State { count: 4, total_events: 1 })
+    let req3 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: "",
+        query_name: "",
+        query_args: "",
+        action_name: "fetch_and_add",
+        action_args: args.clone(),
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [stack.CallResult { ok: true, state: updated_state, error: "" }],
+        http_results: [ok_http],
+        storage_results: [],
+    }
+    let pass3 = stack.run_action<actors.counter.FetchAddArgs, actors.counter.FetchAddResult>(req3, actors.counter.action_fetch_and_add)
+    assert pass3.ok
+    let decoded: Option<actors.counter.FetchAddResult> = try { std.json.decode<actors.counter.FetchAddResult>(pass3.state)? }
+    if decoded is .Some(out) {
+        assert out.status == 200 && out.new_count == 4
+    } else {
+        assert false
+    }
+
+    let err_http = stack.HttpResponse { ok: false, status: 0, body: "", headers: [], error: "connection refused" }
+    let req_err = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: "",
+        query_name: "",
+        query_args: "",
+        action_name: "fetch_and_add",
+        action_args: args,
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        http_results: [err_http],
+        storage_results: [],
+    }
+    let pass_err = stack.run_action<actors.counter.FetchAddArgs, actors.counter.FetchAddResult>(req_err, actors.counter.action_fetch_and_add)
+    assert !pass_err.ok && pass_err.error == "http_fetch_failed" && pass_err.diagnostic is .Some(_)
+}
+
+test "SaveNote yields storage put_text and stores returned url" {
+    let action = std.json.encode(actors.counter.Action.SaveNote { text: "hello blob" })
+    let req1 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: action.clone(),
+        query_name: "",
+        query_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        storage_results: [],
+    }
+    let pass1 = stack.run<actors.counter.State, actors.counter.Action>(req1, actors.counter.init, actors.counter.handle)
+    assert pass1.ok && pass1.pending_storage is .Some(_)
+    if pass1.pending_storage is .Some(op) {
+        assert op.op == "put_text" && op.data == "hello blob"
+    }
+
+    let stored = stack.StorageResult {
+        ok: true,
+        found: true,
+        id: "abc12345",
+        url: "/api/storage/abc12345",
+        content_type: "text/plain; charset=utf-8",
+        data_base64: "",
+        size: 10,
+        error: "",
+    }
+    let req2 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action,
+        query_name: "",
+        query_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        storage_results: [stored],
+    }
+    let pass2 = stack.run<actors.counter.State, actors.counter.Action>(req2, actors.counter.init, actors.counter.handle)
+    assert pass2.ok && pass2.pending_storage is .None
+    let decoded: Option<actors.counter.State> = try { std.json.decode<actors.counter.State>(pass2.state)? }
+    if decoded is .Some(s) {
+        assert s.badge_url == "/api/storage/abc12345"
+    } else {
+        assert false
+    }
+}
+
+test "index route emits ImageDraw when badge url is ready" {
+    let badge_sub = stack.sub_id("counter", "main", "badge", "")
+    let res = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [stack.QueryEntry { id: badge_sub, data: "\"/api/storage/testimg1234\"", error: "" }],
+            click: [],
+            pressed: "",
+        },
+        routes.index.view,
+        routes.index.keymap,
+    )
+    assert res.ok && res.draw.images.len() == 1
+    assert res.draw.images[0].url == "/api/storage/testimg1234"
+    assert res.draw.images[0].alt == "Counter badge"
+    assert res.draw.images[0].w == 64.0 && res.draw.images[0].h == 64.0
+}
