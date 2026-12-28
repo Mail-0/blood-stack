@@ -143,8 +143,7 @@ async function handleAuthAction(action) {
       history.replaceState(null, '', qs ? `${currentPath}?${qs}` : currentPath)
     }
     currentAuth = null
-    setLocalEntry('auth_error', '')
-    setLocalEntry('__focus', '')
+    localState = []
     serverCache.clear()
     pendingOptimistic.length = 0
     disconnectSync()

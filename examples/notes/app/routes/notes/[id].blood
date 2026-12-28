@@ -207,14 +207,21 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
         .Ready(.Some(row)) => {
             let pin_tag = if row.pinned == 1 { "Pinned" } else { "Unpinned" }
             let pin_btn_label = if row.pinned == 1 { "Unpin" } else { "Pin" }
+            let editor_w: f32 = if cx.viewport_width > 560.0 {
+                520.0
+            } else if cx.viewport_width > 64.0 {
+                cx.viewport_width - 32.0
+            } else {
+                240.0
+            }
             root = root
                 .child(bloodui.text("Title: ${row.title}").font_size(bloodui.px(16.0)).text_color(bloodui.rgb(0xf8fafc)))
                 .child(bloodui.text("Body: ${row.body}").font_size(bloodui.px(14.0)).text_color(bloodui.rgb(0xe2e8f0)))
                 .child(bloodui.text("Author: ${row.author} | Updated by: ${row.updated_by} | Rev: ${row.revision} | $pin_tag").font_size(bloodui.px(12.0)).text_color(bloodui.rgb(0x94a3b8)))
                 .child(
-                    bloodui.div().flex().flex_row().gap(8.0)
-                        .child(input_box("input-edit-title", "Edit Title", edit_title, cx.is_focused(title_key(id)), 200.0, focus_edit_title))
-                        .child(input_box("input-edit-body", "Edit Body", edit_body, cx.is_focused(body_key(id)), 240.0, focus_edit_body)),
+                    bloodui.div().flex().flex_col().gap(8.0)
+                        .child(input_box("input-edit-title", "Edit Title", edit_title, cx.is_focused(title_key(id)), editor_w, focus_edit_title))
+                        .child(input_box("input-edit-body", "Edit Body", edit_body, cx.is_focused(body_key(id)), editor_w, focus_edit_body)),
                 )
                 .child(
                     bloodui.div().flex().flex_row().gap(8.0)

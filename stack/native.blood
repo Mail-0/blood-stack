@@ -504,8 +504,8 @@ pub fn run_native_route_with_params(
                     session.auth = fetch_auth_me(cfg.base, "")
                     session.cache.clear()
                     session.pending.clear()
-                    let _ = set_local<str>(mut native.app, "auth_error", "")
-                    sync_local_from_app(mut native.app, mut session)
+                    session.local.clear()
+                    let _: Option<()> = try { native.app.set_global(LocalState { entries: [] })? }
                     if reconnect_sync(mut session, cfg.base) {
                         disconnected = false
                     } else {
