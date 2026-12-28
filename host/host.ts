@@ -1848,6 +1848,40 @@ function authorizeDashboard(credential: string): Response | null {
   return errorResponse(401, makeDiag('host', 'unauthorized', 'admin authentication required for dashboard'))
 }
 
+async function discoverActorKeys(): Promise<Map<string, string[]>> {
+  const byActor = new Map<string, Set<string>>()
+  for (const entry of dashboard.getKnownKeys()) {
+    byActor.set(entry.actor, new Set(entry.keys))
+  }
+  const headers = { authorization: `Bearer ${token}` }
+  await Promise.all(
+    manifest.actors.map(async (name) => {
+      try {
+        const res = await fetch(
+          `${engine}/actors?namespace=${encodeURIComponent(namespace)}&name=${encodeURIComponent(name)}`,
+          { headers },
+        )
+        if (!res.ok) return
+        const body = (await res.json()) as { actors?: { key?: string; destroy_ts?: number | null }[] }
+        for (const actor of body.actors ?? []) {
+          if (actor.destroy_ts) continue
+          const key = typeof actor.key === 'string' ? actor.key : ''
+          if (!key || key === '__auth') continue
+          let set = byActor.get(name)
+          if (!set) {
+            set = new Set()
+            byActor.set(name, set)
+          }
+          set.add(key)
+        }
+      } catch {}
+    }),
+  )
+  const result = new Map<string, string[]>()
+  for (const [name, set] of byActor) result.set(name, [...set].sort())
+  return result
+}
+
 async function handleDashboardRequest(request: Request, url: URL, credential: string): Promise<Response> {
   const denied = authorizeDashboard(credential)
   if (denied) return denied
@@ -1889,7 +1923,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     if (request.method !== 'GET') {
       return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
     }
-    const knownMap = new Map(dashboard.getKnownKeys().map((entry) => [entry.actor, entry.keys]))
+    const knownMap = await discoverActorKeys()
     return Response.json({
       actors: manifest.actors.map((name) => ({
         name,
@@ -1925,8 +1959,9 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       }
       targets.push({ actor: actorParam, key: keyParam })
     } else {
-      for (const entry of dashboard.getKnownKeys()) {
-        for (const k of entry.keys) targets.push({ actor: entry.actor, key: k })
+      const discovered = await discoverActorKeys()
+      for (const [actorName, keys] of discovered) {
+        for (const k of keys) targets.push({ actor: actorName, key: k })
       }
     }
     for (const target of targets.slice(0, 20)) {
@@ -2037,8 +2072,9 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       }
       targets.push({ actor: actorParam, key: keyParam })
     } else {
-      for (const entry of dashboard.getKnownKeys()) {
-        for (const k of entry.keys) targets.push({ actor: entry.actor, key: k })
+      const discovered = await discoverActorKeys()
+      for (const [actorName, keys] of discovered) {
+        for (const k of keys) targets.push({ actor: actorName, key: k })
       }
     }
     const scheduledJobs: Record<string, unknown>[] = []
