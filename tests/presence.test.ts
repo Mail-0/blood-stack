@@ -77,13 +77,23 @@ describe('PresenceHub unit tests', () => {
     const updated = hub.update(a, 'room:1', JSON.stringify({ x: 10, y: 20, typing: true }), 300)
     expect(updated?.peers.find((p) => p.client_id === 's1')?.data).toBe('{"x":10,"y":20,"typing":true}')
 
-    hub.heartbeat('s2', ['room:1'], 900)
+    hub.heartbeat(b, ['room:1'], 900)
     const expired = hub.sweepExpired(1_500)
     expect(expired).toEqual(['room:1'])
     expect(hub.getPeers('room:1').map((p) => p.client_id)).toEqual(['s2'])
 
+    const restored = hub.heartbeat(a, ['room:1'], 1_600)
+    expect(restored.restoredRooms).toEqual(['room:1'])
+    expect(hub.getPeers('room:1').map((p) => p.client_id)).toEqual(['s1', 's2'])
+
+    const boundedHub = new PresenceHub(1_000, 2, 64)
+    boundedHub.syncRooms(a, ['r1', 'r2', 'r3'], 100)
+    expect(boundedHub.stats().rooms).toBe(2)
+    expect(boundedHub.update(a, 'r1', 'x'.repeat(128), 200)).toBeNull()
+
     const disconnected = hub.disconnect('s2')
     expect(disconnected).toEqual(['room:1'])
+    hub.disconnect('s1')
     expect(hub.listRooms()).toEqual([])
     expect(hub.stats()).toEqual({ rooms: 0, peers: 0 })
   })

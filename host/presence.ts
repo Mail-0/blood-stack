@@ -24,13 +24,17 @@ type StoredPeer = {
 
 export class PresenceHub {
   private readonly ttlMs: number
+  private readonly maxRoomsPerSocket: number
+  private readonly maxPayloadBytes: number
   private readonly rooms = new Map<string, Map<string, StoredPeer>>()
   private readonly subscribers = new Map<string, Set<string>>()
   private readonly socketSubs = new Map<string, Set<string>>()
   private readonly socketPeers = new Map<string, Set<string>>()
 
-  constructor(ttlMs = 30_000) {
+  constructor(ttlMs = 30_000, maxRoomsPerSocket = 64, maxPayloadBytes = 16_384) {
     this.ttlMs = Math.max(50, ttlMs)
+    this.maxRoomsPerSocket = Math.max(1, maxRoomsPerSocket)
+    this.maxPayloadBytes = Math.max(64, maxPayloadBytes)
   }
 
   getTtlMs(): number {
@@ -76,7 +80,12 @@ export class PresenceHub {
     wantedRooms: string[],
     now = Date.now(),
   ): { changedRooms: string[]; snapshotsForSelf: PresenceRoomSnapshot[] } {
-    const normalized = new Set(wantedRooms.map((r) => r.trim()).filter((r) => r.length > 0))
+    const normalized = new Set<string>()
+    for (const raw of wantedRooms) {
+      if (normalized.size >= this.maxRoomsPerSocket) break
+      const room = raw.trim()
+      if (room) normalized.add(room)
+    }
     const current = this.socketSubs.get(identity.socketId) ?? new Set<string>()
     const changed = new Set<string>()
     const joined: string[] = []
@@ -140,7 +149,11 @@ export class PresenceHub {
   ): PresenceRoomSnapshot | null {
     const trimmed = room.trim()
     if (!trimmed) return null
-    this.ensureSocketSet(this.socketSubs, identity.socketId).add(trimmed)
+    const encoded = data || '{}'
+    if (encoded.length > this.maxPayloadBytes) return null
+    const subs = this.ensureSocketSet(this.socketSubs, identity.socketId)
+    if (!subs.has(trimmed) && subs.size >= this.maxRoomsPerSocket) return null
+    subs.add(trimmed)
     this.ensureSubscribers(trimmed).add(identity.socketId)
     this.ensureSocketSet(this.socketPeers, identity.socketId).add(trimmed)
     const peerMap = this.ensureRoomMap(trimmed)
@@ -149,7 +162,7 @@ export class PresenceHub {
         client_id: identity.socketId,
         user: identity.user,
         user_id: identity.userId,
-        data: data || '{}',
+        data: encoded,
         updated_at: now,
       },
       lastSeen: now,
@@ -171,20 +184,41 @@ export class PresenceHub {
     return removed
   }
 
-  heartbeat(socketId: string, rooms?: string[], now = Date.now()): number {
+  heartbeat(
+    identity: PresenceSocketIdentity,
+    rooms?: string[],
+    now = Date.now(),
+  ): { refreshed: number; restoredRooms: string[] } {
+    const subs = this.socketSubs.get(identity.socketId)
     const targetRooms =
       Array.isArray(rooms) && rooms.length > 0
-        ? rooms
-        : [...(this.socketPeers.get(socketId) ?? [])]
+        ? rooms.map((r) => r.trim()).filter(Boolean)
+        : [...(subs ?? this.socketPeers.get(identity.socketId) ?? [])]
     let refreshed = 0
+    const restoredRooms: string[] = []
     for (const room of targetRooms) {
-      const entry = this.rooms.get(room)?.get(socketId)
+      const entry = this.rooms.get(room)?.get(identity.socketId)
       if (entry) {
         entry.lastSeen = now
         refreshed++
+      } else if (subs?.has(room)) {
+        const peerMap = this.ensureRoomMap(room)
+        peerMap.set(identity.socketId, {
+          peer: {
+            client_id: identity.socketId,
+            user: identity.user,
+            user_id: identity.userId,
+            data: '{}',
+            updated_at: now,
+          },
+          lastSeen: now,
+        })
+        this.ensureSocketSet(this.socketPeers, identity.socketId).add(room)
+        restoredRooms.push(room)
+        refreshed++
       }
     }
-    return refreshed
+    return { refreshed, restoredRooms }
   }
 
   disconnect(socketId: string): string[] {

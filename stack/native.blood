@@ -63,6 +63,7 @@ pub struct SyncPresenceMessage {
     pub op: str
     pub room: str
     pub peers: Vec<PresencePeer>
+    pub heartbeat_ms: u64 = 0
 }
 
 pub enum RouteExit {
@@ -192,6 +193,7 @@ pub struct SyncSession {
     pub presence: Vec<PresenceRoom> = []
     pub active_presence: Vec<str> = []
     pub last_presence_heartbeat: u64 = 0
+    pub presence_heartbeat_ms: u64 = 10000
     pub token: str = ""
     pub auth: Option<Auth> = .None
     pub loaded_images: Vec<str> = []
@@ -344,6 +346,9 @@ priv fn apply_presence_message(mut session: SyncSession, text: str) -> bool {
     let parsed: Option<SyncPresenceMessage> = try { std.json.decode<SyncPresenceMessage>(text)? }
     let .Some(msg) = move parsed else { return false }
     if msg.op != "presence" { return false }
+    if msg.heartbeat_ms >= 50 {
+        session.presence_heartbeat_ms = msg.heartbeat_ms
+    }
     let replaced = false
     for i in 0..session.presence.len() {
         if session.presence[i].room == msg.room {
@@ -814,7 +819,8 @@ pub fn run_native_route_with_params(
                 .Idle => ()
             }
             let now = std.sys.Clock.now()
-            if !disconnected && !session.active_presence.is_empty() && now >= session.last_presence_heartbeat + 10_000_000_000 {
+            let heartbeat_ns = session.presence_heartbeat_ms * 1_000_000
+            if !disconnected && !session.active_presence.is_empty() && now >= session.last_presence_heartbeat + heartbeat_ns {
                 if !send_presence_heartbeat(mut session) {
                     disconnected = true
                     session.active.clear()

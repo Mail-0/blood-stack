@@ -1660,6 +1660,7 @@ let nextSyncSocketId = 1
 const activeSyncSockets = new Map<string, SyncSocketData>()
 const activeSyncWs = new Map<string, Bun.ServerWebSocket<WsData>>()
 const presenceTtlMs = Math.max(50, Number(process.env.STACK_PRESENCE_TTL_MS ?? 30_000))
+const presenceHeartbeatMs = Math.max(50, Math.min(10_000, Math.floor(presenceTtlMs / 3)))
 const presenceHub = new PresenceHub(presenceTtlMs)
 
 function resolvePresenceIdentity(socketId: string, credential: string): PresenceSocketIdentity {
@@ -1678,6 +1679,7 @@ function broadcastPresence(room: string) {
     op: 'presence',
     room,
     peers: presenceHub.getPeers(room),
+    heartbeat_ms: presenceHeartbeatMs,
   })
   for (const subscriberId of presenceHub.getSubscribers(room)) {
     const ws = activeSyncWs.get(subscriberId)
@@ -2659,7 +2661,14 @@ Bun.serve<WsData, never>({
         for (const snap of snapshotsForSelf) {
           if (!changedSet.has(snap.room)) {
             try {
-              socket.send(JSON.stringify({ op: 'presence', room: snap.room, peers: snap.peers }))
+              socket.send(
+                JSON.stringify({
+                  op: 'presence',
+                  room: snap.room,
+                  peers: snap.peers,
+                  heartbeat_ms: presenceHeartbeatMs,
+                }),
+              )
             } catch {}
           }
         }
@@ -2685,7 +2694,11 @@ Bun.serve<WsData, never>({
       }
       if (msg.op === 'presence_heartbeat') {
         const rooms = Array.isArray(msg.rooms) ? msg.rooms.filter((r): r is string => typeof r === 'string') : undefined
-        presenceHub.heartbeat(data.socketId, rooms)
+        const { restoredRooms } = presenceHub.heartbeat(
+          { socketId: data.socketId, user: data.user, userId: data.userId },
+          rooms,
+        )
+        for (const room of restoredRooms) broadcastPresence(room)
         return
       }
       if (msg.op !== 'modify') return

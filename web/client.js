@@ -64,6 +64,7 @@ const activeSubs = new Map()
 const presenceRooms = new Map()
 const activePresenceRooms = new Set()
 let presenceHeartbeatTimer = null
+let presenceHeartbeatMs = 10_000
 const imageCache = new Map()
 
 function requestImage(url) {
@@ -440,7 +441,7 @@ function startPresenceHeartbeat() {
     if (!socket || socket.readyState !== WebSocket.OPEN) return
     if (activePresenceRooms.size === 0) return
     socket.send(JSON.stringify({ op: 'presence_heartbeat', rooms: [...activePresenceRooms] }))
-  }, 10_000)
+  }, presenceHeartbeatMs)
 }
 
 function show() {
@@ -528,6 +529,10 @@ function connectSync(gen = ++syncGen) {
     if (socket !== ws || gen !== syncGen) return
     const msg = JSON.parse(event.data)
     if (msg.op === 'presence' && typeof msg.room === 'string' && Array.isArray(msg.peers)) {
+      if (typeof msg.heartbeat_ms === 'number' && msg.heartbeat_ms >= 50 && msg.heartbeat_ms !== presenceHeartbeatMs) {
+        presenceHeartbeatMs = msg.heartbeat_ms
+        startPresenceHeartbeat()
+      }
       presenceRooms.set(msg.room, msg.peers)
       show()
       return
