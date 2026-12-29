@@ -2603,7 +2603,8 @@ Bun.serve<WsData, never>({
       }
       if (request.method === 'GET' || request.method === 'HEAD') {
         const hasSigParams = url.searchParams.has('sig') || url.searchParams.has('expires')
-        if (hasSigParams || STORAGE_REQUIRE_SIGNED_GET) {
+        const isSignedRequest = hasSigParams || STORAGE_REQUIRE_SIGNED_GET
+        if (isSignedRequest) {
           const expiresAt = Number(url.searchParams.get('expires') ?? '')
           const sig = url.searchParams.get('sig') ?? ''
           const check = verifyLocalStorageToken(storageSigningSecret, 'GET', id, expiresAt, sig)
@@ -2628,7 +2629,7 @@ Bun.serve<WsData, never>({
         const headers: Record<string, string> = {
           'content-type': blob.contentType,
           'content-length': String(blob.size),
-          'cache-control': 'public, max-age=31536000, immutable',
+          'cache-control': isSignedRequest ? 'private, no-store' : 'public, max-age=31536000, immutable',
           'x-content-type-options': 'nosniff',
           'content-security-policy': "default-src 'none'; sandbox",
         }
