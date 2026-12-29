@@ -372,6 +372,13 @@ pub fn ViewContext.text_input(
     let sel = if focused { cx.text_selection(field, value) } else { TextSelection { anchor: 0, head: 0 } }
     let sel_lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
     let sel_hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+    let head_for_display = if masked {
+        char_count_utf8(value, 0, clamp_char_boundary(value, sel.head))
+    } else {
+        clamp_char_boundary(display_value, sel.head)
+    }
+    let (caret_row, caret_col) = line_and_col_for_offset(display_value, lines, head_for_display)
+    let scroll_y = if focused { text_input_scroll_y(ti, caret_row, lines.len()) } else { 0.0 }
     let border_col = if focused { bloodui.rgb(0x2563EB) } else { bloodui.rgb(0xCBD5E1) }
     let box = bloodui.div()
         .id(bloodui.ElementId.new("input:$id"))
@@ -392,7 +399,7 @@ pub fn ViewContext.text_input(
                 let col_start = char_count_utf8(display_value, line.start, seg_lo)
                 let col_end = char_count_utf8(display_value, line.start, seg_hi) + (if spans_newline { 1 } else { 0 })
                 let sx = pad + col_start.to_f32() * char_width
-                let sy = pad + row.to_f32() * line_height
+                let sy = pad + row.to_f32() * line_height - scroll_y
                 let sw = std.num.max(char_width, (col_end - col_start).to_f32() * char_width)
                 box = box.child(
                     bloodui.div()
@@ -419,7 +426,7 @@ pub fn ViewContext.text_input(
             let line = lines[row]
             let text_slice = slice_utf8(display_value, line.start, line.end)
             if text_slice != "" {
-                let ly = pad + row.to_f32() * line_height
+                let ly = pad + row.to_f32() * line_height - scroll_y
                 box = box.child(
                     bloodui.div()
                         .absolute()
@@ -432,14 +439,8 @@ pub fn ViewContext.text_input(
         }
     }
     if focused {
-        let head_for_display = if masked {
-            char_count_utf8(value, 0, clamp_char_boundary(value, sel.head))
-        } else {
-            clamp_char_boundary(display_value, sel.head)
-        }
-        let (caret_row, caret_col) = line_and_col_for_offset(display_value, lines, head_for_display)
         let cx_pos = pad + caret_col.to_f32() * char_width
-        let cy_pos = pad + caret_row.to_f32() * line_height
+        let cy_pos = pad + caret_row.to_f32() * line_height - scroll_y
         box = box.child(
             bloodui.div()
                 .absolute()
@@ -884,7 +885,20 @@ pub fn line_and_col_for_offset(text: str, lines: Vec<VisualLine>, offset: u64) -
     (last, char_count_utf8(text, lines[last].start, lines[last].end))
 }
 
-pub fn offset_for_point(text: str, ti: TextInputRegion, px_x: f32, px_y: f32) -> u64 {
+priv fn text_input_scroll_y(ti: TextInputRegion, caret_row: u64, line_count: u64) -> f32 {
+    if !ti.multiline { return 0.0 }
+    let lh = if ti.line_height > 0.0 { ti.line_height } else { 20.0 }
+    let inner_h = std.num.max(lh, ti.height - ti.padding * 2.0)
+    let total_h = line_count.to_f32() * lh
+    if total_h <= inner_h { return 0.0 }
+    let caret_bottom = (caret_row + 1).to_f32() * lh
+    if caret_bottom <= inner_h { return 0.0 }
+    let max_scroll = total_h - inner_h
+    let needed = caret_bottom - inner_h
+    if needed > max_scroll { max_scroll } else { needed }
+}
+
+priv fn offset_for_point_scrolled(text: str, ti: TextInputRegion, px_x: f32, px_y: f32, scroll_y: f32) -> u64 {
     let max_chars = max_chars_for_region(ti)
     let lines: Vec<VisualLine> = if ti.multiline {
         wrap_text_lines(text, max_chars)
@@ -893,13 +907,17 @@ pub fn offset_for_point(text: str, ti: TextInputRegion, px_x: f32, px_y: f32) ->
     }
     let lh = if ti.line_height > 0.0 { ti.line_height } else { 20.0 }
     let cw = if ti.char_width > 0.0 { ti.char_width } else { 7.0 }
-    let rel_y = px_y - (ti.y + ti.padding)
+    let rel_y = px_y - (ti.y + ti.padding) + scroll_y
     let raw_row = if rel_y <= 0.0 { 0 } else { (rel_y / lh).to_i64() }
     let row = if raw_row < 0 { 0 } else if raw_row.to_u64() >= lines.len() { lines.len() - 1 } else { raw_row.to_u64() }
     let rel_x = px_x - (ti.x + ti.padding)
     let raw_col = if rel_x <= 0.0 { 0 } else { ((rel_x + cw * 0.5) / cw).to_i64() }
     let col = if raw_col < 0 { 0 } else { raw_col.to_u64() }
     byte_offset_for_col(text, lines[row], col)
+}
+
+pub fn offset_for_point(text: str, ti: TextInputRegion, px_x: f32, px_y: f32) -> u64 {
+    offset_for_point_scrolled(text, ti, px_x, px_y, 0.0)
 }
 
 pub fn resolve_text_input_regions(
@@ -1052,9 +1070,16 @@ pub fn apply_text_click(
             let _ = set_local<str>(mut app, "__focus", ti.field.clone())
             let _ = set_input_multiline(mut app, ti.field, ti.multiline)
             let value = get_local<str>(mut app, ti.field.clone(), "")
-            let pos = offset_for_point(value, ti, x, y)
+            let cur_sel = get_selection(mut app, ti.field, value)
+            let scroll_y = if prev_focus == ti.field && ti.multiline {
+                let lines = wrap_text_lines(value, max_chars_for_region(ti))
+                let (caret_row, _) = line_and_col_for_offset(value, lines, cur_sel.head)
+                text_input_scroll_y(ti, caret_row, lines.len())
+            } else {
+                0.0
+            }
+            let pos = offset_for_point_scrolled(value, ti, x, y, scroll_y)
             let sel = if shift && prev_focus == ti.field {
-                let cur_sel = get_selection(mut app, ti.field, value)
                 TextSelection { anchor: cur_sel.anchor, head: pos }
             } else {
                 TextSelection { anchor: pos, head: pos }
@@ -1076,11 +1101,20 @@ pub fn apply_text_drag(
 ) -> bool {
     for ti in regions {
         if start_x >= ti.x && start_x <= ti.x + ti.width && start_y >= ti.y && start_y <= ti.y + ti.height {
+            let prev_focus = focused_input(mut app)
             let _ = set_local<str>(mut app, "__focus", ti.field.clone())
             let _ = set_input_multiline(mut app, ti.field, ti.multiline)
             let value = get_local<str>(mut app, ti.field.clone(), "")
-            let anchor = offset_for_point(value, ti, start_x, start_y)
-            let head = offset_for_point(value, ti, cur_x, cur_y)
+            let scroll_y = if prev_focus == ti.field && ti.multiline {
+                let cur_sel = get_selection(mut app, ti.field, value)
+                let lines = wrap_text_lines(value, max_chars_for_region(ti))
+                let (caret_row, _) = line_and_col_for_offset(value, lines, cur_sel.head)
+                text_input_scroll_y(ti, caret_row, lines.len())
+            } else {
+                0.0
+            }
+            let anchor = offset_for_point_scrolled(value, ti, start_x, start_y, scroll_y)
+            let head = offset_for_point_scrolled(value, ti, cur_x, cur_y, scroll_y)
             let _ = set_selection(mut app, ti.field, TextSelection { anchor, head })
             return true
         }
