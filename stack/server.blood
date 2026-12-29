@@ -123,6 +123,29 @@ pub fn run_crons(register: fn(mut Crons)) -> Response {
     let crons = Crons.new()
     register(mut crons)
     let Crons { jobs } = move crons
+    for i in 0..jobs.len() {
+        let job = jobs[i].clone()
+        if job.schedule != "" {
+            match validate_cron_expr(job.schedule) {
+                .Ok(_) => ()
+                .Err(msg) => {
+                    return refuse_diag(
+                        "invalid_cron_expression",
+                        "cron ${job.name}: $msg",
+                        "__crons",
+                        job.name,
+                    )
+                }
+            }
+        } else if job.interval_ms == 0 {
+            return refuse_diag(
+                "invalid_cron_interval",
+                "cron ${job.name}: interval_ms must be > 0",
+                "__crons",
+                job.name,
+            )
+        }
+    }
     ok_response(std.json.encode(jobs), [], [])
 }
 

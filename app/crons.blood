@@ -8,4 +8,11 @@ pub fn register(mut crons: stack.Crons) {
         "cron-heartbeat",
         actors.counter.Action.Add { by: 1 },
     )
+    crons.cron<actors.counter.Action>(
+        "counter_five_min",
+        "*/5 * * * *",
+        "counter",
+        "cron-schedule",
+        actors.counter.Action.Add { by: 1 },
+    )
 }

@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import { signSession } from '../host/auth'
+import { checkCronsSource } from '../host/cron'
+import { parseEnvSchema, resolveEnv, type EnvFieldSpec } from '../host/env'
 import type { Diagnostic } from './stack'
 
 const root = resolve(import.meta.dir, '..')
@@ -43,6 +45,7 @@ type Manifest = {
   routes: string[]
   routePatterns: string[]
   envKeys: string[]
+  envSchema?: EnvFieldSpec[]
   migrations: string[]
   queries?: Record<string, string[]>
 }
@@ -83,6 +86,23 @@ const STORAGE_ENV_KEYS = [
   'AWS_SECRET_ACCESS_KEY',
   'STACK_S3_PREFIX',
   'STACK_STORAGE_DIR',
+  'STACK_STORAGE_PUBLIC_URL',
+  'STACK_STORAGE_SIGNING_SECRET',
+  'STACK_STORAGE_SIGNED_URL_TTL_SECS',
+  'STACK_STORAGE_REQUIRE_SIGNED_GET',
+]
+
+const LOCAL_STORAGE_ENV_KEYS = [
+  'STACK_STORAGE_DIR',
+  'STACK_STORAGE_PUBLIC_URL',
+  'STACK_STORAGE_SIGNING_SECRET',
+  'STACK_STORAGE_SIGNED_URL_TTL_SECS',
+  'STACK_STORAGE_REQUIRE_SIGNED_GET',
+]
+
+const DATABASE_ENV_KEYS = [
+  'STACK_DATABASE_URL',
+  'STACK_DATABASE_SCHEMA',
 ]
 
 const OAUTH_ENV_KEYS = [
@@ -1582,8 +1602,24 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     }
   }
 
+  const projectRoot = deps.projectRoot ?? root
   const deploySecrets = loadDeploySecrets()
   const effectiveEnv = (key: string) => process.env[key] || deploySecrets[key] || ''
+  const envFilePath = join(projectRoot, 'app/env.blood')
+  if (existsSync(envFilePath)) {
+    const parsedEnv = parseEnvSchema(readFileSync(envFilePath, 'utf8'), 'app/env.blood')
+    diagnostics.push(...parsedEnv.diagnostics)
+    const resolvedEnv = resolveEnv(parsedEnv.fields, (key) => effectiveEnv(key) || undefined, {
+      strictRequired: true,
+      source: 'cli',
+      file: 'app/env.blood',
+    })
+    diagnostics.push(...resolvedEnv.diagnostics)
+  }
+  const cronsFilePath = join(projectRoot, 'app/crons.blood')
+  if (existsSync(cronsFilePath)) {
+    diagnostics.push(...checkCronsSource(readFileSync(cronsFilePath, 'utf8'), 'app/crons.blood'))
+  }
   const effectiveToken = effectiveEnv('STACK_AUTH_TOKEN')
   const effectiveSecret = effectiveEnv('STACK_AUTH_SECRET')
   const effectiveUsersRaw = effectiveEnv('STACK_USERS')
@@ -1606,7 +1642,6 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     return result
   }
 
-  const projectRoot = deps.projectRoot ?? root
   const manifest = JSON.parse(readFileSync(join(projectRoot, 'gen/manifest.json'), 'utf8')) as Manifest
   let namespace = parsedEndpoint ? decodeURIComponent(parsedEndpoint.username) || 'default' : process.env.RIVET_CLOUD_NAMESPACE ?? 'blood-stack'
   let token = parsedEndpoint ? decodeURIComponent(parsedEndpoint.password) : ''
@@ -1703,8 +1738,12 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     if (val) runtimeEnv[key] = val
   }
   const hasS3Bucket = Boolean(effectiveEnv('STACK_S3_BUCKET') || effectiveEnv('S3_BUCKET'))
-  const storageEnvKeys = hasS3Bucket ? STORAGE_ENV_KEYS : ['STACK_STORAGE_DIR']
+  const storageEnvKeys = hasS3Bucket ? STORAGE_ENV_KEYS : LOCAL_STORAGE_ENV_KEYS
   for (const key of storageEnvKeys) {
+    const val = effectiveEnv(key)
+    if (val) runtimeEnv[key] = val
+  }
+  for (const key of DATABASE_ENV_KEYS) {
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
   }

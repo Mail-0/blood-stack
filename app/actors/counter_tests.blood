@@ -224,11 +224,72 @@ test "crons.register emits configured cron jobs" {
     assert res.ok
     let decoded: Option<Vec<stack.CronJob>> = try { std.json.decode<Vec<stack.CronJob>>(res.state)? }
     if decoded is .Some(jobs) {
-        assert jobs.len() == 1
+        assert jobs.len() == 2
         assert jobs[0].name == "counter_heartbeat"
         assert jobs[0].interval_ms == 1500
+        assert jobs[0].schedule == ""
         assert jobs[0].actor == "counter"
         assert jobs[0].key == "cron-heartbeat"
+        assert jobs[1].name == "counter_five_min"
+        assert jobs[1].interval_ms == 0
+        assert jobs[1].schedule == "*/5 * * * *"
+        assert jobs[1].actor == "counter"
+        assert jobs[1].key == "cron-schedule"
+    } else {
+        assert false
+    }
+}
+
+priv fn bad_cron_register(mut c: stack.Crons) {
+    c.cron<actors.counter.Action>(
+        "broken",
+        "99 * * * *",
+        "counter",
+        "k",
+        actors.counter.Action.Add { by: 1 },
+    )
+}
+
+test "validate_cron_expr accepts valid 5-field expressions and rejects invalid ones" {
+    assert stack.validate_cron_expr("*/5 * * * *") is .Ok(_)
+    assert stack.validate_cron_expr("0 9 * * 1-5") is .Ok(_)
+    assert stack.validate_cron_expr("15,45 8-17/2 1,15 1-12 0,6") is .Ok(_)
+    assert stack.validate_cron_expr("* * * *") is .Err(_)
+    assert stack.validate_cron_expr("60 * * * *") is .Err(_)
+    assert stack.validate_cron_expr("* 24 * * *") is .Err(_)
+    assert stack.validate_cron_expr("* * 0 * *") is .Err(_)
+    assert stack.validate_cron_expr("* * * 13 *") is .Err(_)
+    assert stack.validate_cron_expr("* * * * 8") is .Err(_)
+    assert stack.validate_cron_expr("*/0 * * * *") is .Err(_)
+    assert stack.validate_cron_expr("5-2 * * * *") is .Err(_)
+
+    let bad = stack.run_crons(bad_cron_register)
+    assert !bad.ok
+    if bad.diagnostic is .Some(d) {
+        assert d.code == "invalid_cron_expression"
+    } else {
+        assert false
+    }
+}
+
+test "env.Env decodes typed non-string fields and defaults" {
+    let raw = "{\"STACK_AUTH_TOKEN\":\"tok\",\"STACK_MAX_STEP\":42,\"STACK_DEBUG_MODE\":true,\"STACK_APP_LABEL\":\"prod\"}"
+    let decoded: Option<env.Env> = try { std.json.decode<env.Env>(raw)? }
+    if decoded is .Some(e) {
+        assert e.STACK_AUTH_TOKEN == "tok"
+        assert e.STACK_MAX_STEP == 42
+        assert e.STACK_DEBUG_MODE
+        assert e.STACK_APP_LABEL == .Some("prod")
+    } else {
+        assert false
+    }
+
+    let defaults_raw = "{\"STACK_AUTH_TOKEN\":\"\"}"
+    let decoded_defaults: Option<env.Env> = try { std.json.decode<env.Env>(defaults_raw)? }
+    if decoded_defaults is .Some(e) {
+        assert e.STACK_MAX_STEP == 100
+        assert !e.STACK_DEBUG_MODE
+        assert e.STACK_APP_LABEL is .None
     } else {
         assert false
     }
@@ -399,4 +460,130 @@ test "index route emits ImageDraw when badge url is ready" {
     assert res.draw.images[0].url == "/api/storage/testimg1234"
     assert res.draw.images[0].alt == "Counter badge"
     assert res.draw.images[0].w == 64.0 && res.draw.images[0].h == 64.0
+}
+
+test "ctx.storage signed upload and download URLs yield and decode SignedUrl" {
+    let req1 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: "",
+        query_name: "",
+        query_args: "",
+        action_name: "create_badge_upload_url",
+        action_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        http_results: [],
+        storage_results: [],
+    }
+    let pass1 = stack.run_action_noargs<stack.SignedUrl>(req1, actors.counter.action_create_badge_upload_url)
+    assert pass1.ok
+    if pass1.pending_storage is .Some(op) {
+        assert op.op == "generate_upload_url"
+        assert op.content_type == "image/png"
+        assert op.expires_in_secs == 300
+    } else {
+        assert false
+    }
+    let req2 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: "",
+        action: "",
+        query_name: "",
+        query_args: "",
+        action_name: "create_badge_upload_url",
+        action_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        http_results: [],
+        storage_results: [stack.StorageResult {
+            ok: true,
+            id: "blob123",
+            url: "/api/storage/upload/blob123?expires=9999&sig=abc",
+            method: "PUT",
+            content_type: "image/png",
+            expires_at: 9999,
+            error: "",
+        }],
+    }
+    let pass2 = stack.run_action_noargs<stack.SignedUrl>(req2, actors.counter.action_create_badge_upload_url)
+    assert pass2.ok && pass2.pending_storage is .None
+    let decoded: Option<stack.SignedUrl> = try { std.json.decode<stack.SignedUrl>(pass2.state)? }
+    if decoded is .Some(signed) {
+        assert signed.id == "blob123"
+        assert signed.method == "PUT"
+        assert signed.expires_at == 9999
+    } else {
+        assert false
+    }
+
+    let st = actors.counter.init()
+    st.badge_url = "/api/storage/blob123?expires=9999&sig=abc"
+    let badge_state = std.json.encode(st)
+    let qreq1 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: badge_state.clone(),
+        action: "",
+        query_name: "signed_badge",
+        query_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        storage_results: [],
+    }
+    let qpass1 = stack.run_query_noargs<actors.counter.State, Option<stack.SignedUrl>>(
+        qreq1,
+        actors.counter.init,
+        actors.counter.query_signed_badge,
+    )
+    assert qpass1.ok
+    if qpass1.pending_storage is .Some(op) {
+        assert op.op == "get_signed_url"
+        assert op.id == "blob123"
+        assert op.expires_in_secs == 300
+    } else {
+        assert false
+    }
+    let qreq2 = stack.Request {
+        actor: "counter",
+        key: "k",
+        state: badge_state,
+        action: "",
+        query_name: "signed_badge",
+        query_args: "",
+        token: "",
+        env: open_env(),
+        query_results: [],
+        call_results: [],
+        storage_results: [stack.StorageResult {
+            ok: true,
+            id: "blob123",
+            url: "/api/storage/blob123?expires=9999&sig=xyz",
+            method: "GET",
+            content_type: "image/png",
+            expires_at: 9999,
+            error: "",
+        }],
+    }
+    let qpass2 = stack.run_query_noargs<actors.counter.State, Option<stack.SignedUrl>>(
+        qreq2,
+        actors.counter.init,
+        actors.counter.query_signed_badge,
+    )
+    assert qpass2.ok && qpass2.pending_storage is .None
+    let qdecoded: Option<Option<stack.SignedUrl>> = try { std.json.decode<Option<stack.SignedUrl>>(qpass2.state)? }
+    if qdecoded is .Some(.Some(signed)) {
+        assert signed.id == "blob123"
+        assert signed.method == "GET"
+    } else {
+        assert false
+    }
 }

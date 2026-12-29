@@ -31,6 +31,22 @@ import {
   type WriteEffect,
 } from './invalidation'
 import { DashboardTracker, sanitizeScheduledJobRows, validateReadOnlySql } from './dashboard'
+import { nextCronRun, parseCronExpression } from './cron'
+import { fallbackEnvSchema, resolveEnv, type EnvFieldSpec } from './env'
+import {
+  createSqlDriverFromEnv,
+  createSqliteConnection,
+  type SqlConnection,
+  type SqlDriver,
+} from './sql'
+import {
+  createLocalStorageBackend,
+  createS3StorageBackend,
+  formatBlobPublicUrl,
+  isValidBlobId,
+  verifyLocalStorageToken,
+  type StorageBackend,
+} from './storage'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 const root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
@@ -39,6 +55,7 @@ const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8'
   routes: string[]
   routePatterns?: string[]
   envKeys: string[]
+  envSchema?: EnvFieldSpec[]
   queries?: Record<string, string[]>
   queryMeta?: Record<string, Record<string, { readsState: boolean }>>
   schema?: {
@@ -93,24 +110,34 @@ function loadSecretStore(): Record<string, string> {
 }
 
 const secretStore = loadSecretStore()
-const resolvedEnv = Object.fromEntries(
-  manifest.envKeys.map((key) => [key, process.env[key] ?? secretStore[key] ?? '']),
-)
+const envSchema = manifest.envSchema ?? fallbackEnvSchema(manifest.envKeys)
+const envResolution = resolveEnv(envSchema, (key) => process.env[key] ?? secretStore[key], {
+  strictRequired: true,
+  source: 'host',
+})
+if (envResolution.diagnostics.length > 0) {
+  for (const diag of envResolution.diagnostics) {
+    console.error(JSON.stringify({ ...diag, actor: '', key: '' }))
+  }
+  process.exit(1)
+}
+const resolvedEnv = envResolution.values
 
 const isProd = process.env.STACK_PROD === '1' || process.env.NODE_ENV === 'production'
 const dashboardEnabled = process.env.STACK_DASHBOARD === '0' ? false : !isProd || process.env.STACK_DASHBOARD === '1'
 const dashboard = new DashboardTracker()
 const getHostEnv = (key: string) => process.env[key] ?? secretStore[key] ?? ''
-const configuredUsers = loadConfiguredUsers(resolvedEnv.STACK_USERS)
+const configuredUsers = loadConfiguredUsers(typeof resolvedEnv.STACK_USERS === 'string' ? resolvedEnv.STACK_USERS : '')
 const oauthProviders = loadOAuthProviders(getHostEnv)
 const oauthDefaultRoles = (getHostEnv('STACK_OAUTH_DEFAULT_ROLES') || 'user')
   .split(',')
   .map((r) => r.trim())
   .filter(Boolean)
+const authSecretEnv = typeof resolvedEnv.STACK_AUTH_SECRET === 'string' ? resolvedEnv.STACK_AUTH_SECRET : ''
 const sessionSecret =
-  resolvedEnv.STACK_AUTH_SECRET ||
+  authSecretEnv ||
   ((configuredUsers.length > 0 || oauthProviders.size > 0) && !isProd ? randomBytes(32).toString('hex') : '')
-if (!resolvedEnv.STACK_AUTH_SECRET && sessionSecret) {
+if (!authSecretEnv && sessionSecret) {
   resolvedEnv.STACK_AUTH_SECRET = sessionSecret
 }
 const env = JSON.stringify(resolvedEnv)
@@ -371,19 +398,21 @@ type Sql = { sql: string; params: string[] }
 type ActorCall = { actor: string; key: string; action: string; query_name?: string; query_args?: string }
 type CallResult = { ok: boolean; state: string; error: string }
 type ScheduledJob = { delay_ms: number; actor: string; key: string; action: string }
-type CronJob = { name: string; interval_ms: number; actor: string; key: string; action: string }
+type CronJob = { name: string; interval_ms: number; schedule?: string; actor: string; key: string; action: string }
 type HttpHeader = { name: string; value: string }
 type HttpRequest = { method: string; url: string; headers?: HttpHeader[]; body?: string }
 type HttpResponse = { ok: boolean; status: number; body: string; headers: HttpHeader[]; error: string }
-type StorageOp = { op: string; id?: string; content_type?: string; data?: string }
+type StorageOp = { op: string; id?: string; content_type?: string; data?: string; expires_in_secs?: number }
 type StorageResult = {
   ok: boolean
   found: boolean
   id: string
   url: string
+  method: string
   content_type: string
   data_base64: string
   size: number
+  expires_at: number
   error: string
 }
 type Reduced = {
@@ -404,260 +433,191 @@ const MAX_CALL_DEPTH = 8
 const HTTP_ACTION_TIMEOUT_MS = Number(process.env.STACK_HTTP_TIMEOUT_MS ?? 15_000)
 const STORAGE_MAX_BYTES = Number(process.env.STACK_STORAGE_MAX_BYTES ?? 10 * 1024 * 1024)
 const STORAGE_PUBLIC_URL = (process.env.STACK_STORAGE_PUBLIC_URL ?? '').replace(/\/+$/, '')
-
-type StoredBlobMeta = { id: string; contentType: string; size: number; createdAt: number; owner?: string }
-
-interface StorageBackend {
-  mode: 'local' | 's3'
-  put(contentType: string, bytes: Uint8Array, owner?: string): Promise<{ id: string; url: string; contentType: string; size: number }>
-  get(id: string): Promise<{ bytes: Uint8Array; contentType: string; size: number } | null>
-  getMeta(id: string): Promise<StoredBlobMeta | null>
-  getUrl(id: string): Promise<{ url: string; contentType: string; size: number } | null>
-  delete(id: string): Promise<boolean>
-}
-
-function isValidBlobId(id: string): boolean {
-  return /^[a-zA-Z0-9_-]{8,128}$/.test(id)
-}
+const STORAGE_SIGNED_URL_TTL_SECS = Number(process.env.STACK_STORAGE_SIGNED_URL_TTL_SECS ?? 300)
+const STORAGE_REQUIRE_SIGNED_GET = process.env.STACK_STORAGE_REQUIRE_SIGNED_GET === '1'
+const storageSigningSecret =
+  getHostEnv('STACK_STORAGE_SIGNING_SECRET') || sessionSecret || randomBytes(32).toString('hex')
 
 function blobPublicUrl(id: string): string {
-  return STORAGE_PUBLIC_URL ? `${STORAGE_PUBLIC_URL}/${id}` : `/api/storage/${id}`
+  return formatBlobPublicUrl(STORAGE_PUBLIC_URL, id)
 }
 
-function createLocalStorageBackend(dir: string): StorageBackend {
-  mkdirSync(dir, { recursive: true })
-  const dataPath = (id: string) => join(dir, `${id}.bin`)
-  const metaPath = (id: string) => join(dir, `${id}.meta.json`)
-  return {
-    mode: 'local',
-    async put(contentType: string, bytes: Uint8Array, owner = '') {
-      if (bytes.byteLength > STORAGE_MAX_BYTES) {
-        throw new Error(`blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`)
-      }
-      const id = randomBytes(16).toString('hex')
-      const ct = contentType || 'application/octet-stream'
-      const meta: StoredBlobMeta = { id, contentType: ct, size: bytes.byteLength, createdAt: Date.now(), owner }
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(dataPath(id), bytes)
-      writeFileSync(metaPath(id), JSON.stringify(meta))
-      return { id, url: blobPublicUrl(id), contentType: ct, size: bytes.byteLength }
-    },
-    async get(id: string) {
-      if (!isValidBlobId(id)) return null
-      const dp = dataPath(id)
-      const mp = metaPath(id)
-      if (!existsSync(dp) || !existsSync(mp)) return null
-      const meta = JSON.parse(readFileSync(mp, 'utf8')) as StoredBlobMeta
-      const bytes = new Uint8Array(readFileSync(dp))
-      return { bytes, contentType: meta.contentType || 'application/octet-stream', size: bytes.byteLength }
-    },
-    async getMeta(id: string) {
-      if (!isValidBlobId(id)) return null
-      const mp = metaPath(id)
-      if (!existsSync(mp)) return null
-      return JSON.parse(readFileSync(mp, 'utf8')) as StoredBlobMeta
-    },
-    async getUrl(id: string) {
-      if (!isValidBlobId(id)) return null
-      const mp = metaPath(id)
-      if (!existsSync(mp)) return null
-      const meta = JSON.parse(readFileSync(mp, 'utf8')) as StoredBlobMeta
-      return { url: blobPublicUrl(id), contentType: meta.contentType || 'application/octet-stream', size: meta.size }
-    },
-    async delete(id: string) {
-      if (!isValidBlobId(id)) return false
-      const dp = dataPath(id)
-      const mp = metaPath(id)
-      const existed = existsSync(dp) || existsSync(mp)
-      if (existsSync(dp)) rmSync(dp, { force: true })
-      if (existsSync(mp)) rmSync(mp, { force: true })
-      return existed
-    },
-  }
+async function resolveReadableBlobUrl(id: string, fallbackUrl: string): Promise<string> {
+  if (!STORAGE_REQUIRE_SIGNED_GET) return fallbackUrl
+  const signed = await storageBackend.getSignedUrl(id)
+  return signed ? signed.url : fallbackUrl
 }
 
-function createS3StorageBackend(): StorageBackend {
-  const bucket = process.env.STACK_S3_BUCKET ?? process.env.S3_BUCKET ?? ''
-  const endpointUrl = process.env.STACK_S3_ENDPOINT ?? process.env.S3_ENDPOINT
-  const region = process.env.STACK_S3_REGION ?? process.env.AWS_REGION ?? 'auto'
-  const accessKeyId = process.env.STACK_S3_ACCESS_KEY_ID ?? process.env.S3_ACCESS_KEY_ID ?? process.env.AWS_ACCESS_KEY_ID
-  const secretAccessKey =
-    process.env.STACK_S3_SECRET_ACCESS_KEY ?? process.env.S3_SECRET_ACCESS_KEY ?? process.env.AWS_SECRET_ACCESS_KEY
-  const prefix = (process.env.STACK_S3_PREFIX ?? 'blobs').replace(/^\/+|\/+$/g, '')
-  const s3 = new Bun.S3Client({
-    bucket,
-    endpoint: endpointUrl,
-    region,
-    accessKeyId,
-    secretAccessKey,
-  })
-  const objectKey = (id: string) => (prefix ? `${prefix}/${id}` : id)
-  const metaKey = (id: string) => (prefix ? `${prefix}/${id}.meta.json` : `${id}.meta.json`)
-  return {
-    mode: 's3',
-    async put(contentType: string, bytes: Uint8Array, owner = '') {
-      if (bytes.byteLength > STORAGE_MAX_BYTES) {
-        throw new Error(`blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`)
-      }
-      const id = randomBytes(16).toString('hex')
-      const ct = contentType || 'application/octet-stream'
-      const meta: StoredBlobMeta = { id, contentType: ct, size: bytes.byteLength, createdAt: Date.now(), owner }
-      await s3.file(objectKey(id)).write(bytes, { type: ct })
-      await s3.file(metaKey(id)).write(JSON.stringify(meta), { type: 'application/json' })
-      return { id, url: blobPublicUrl(id), contentType: ct, size: bytes.byteLength }
-    },
-    async get(id: string) {
-      if (!isValidBlobId(id)) return null
-      const file = s3.file(objectKey(id))
-      if (!(await file.exists())) return null
-      const bytes = new Uint8Array(await file.arrayBuffer())
-      let contentType = 'application/octet-stream'
-      const mf = s3.file(metaKey(id))
-      if (await mf.exists()) {
-        const meta = (await mf.json()) as StoredBlobMeta
-        if (meta.contentType) contentType = meta.contentType
-      }
-      return { bytes, contentType, size: bytes.byteLength }
-    },
-    async getMeta(id: string) {
-      if (!isValidBlobId(id)) return null
-      const mf = s3.file(metaKey(id))
-      if (!(await mf.exists())) return null
-      return (await mf.json()) as StoredBlobMeta
-    },
-    async getUrl(id: string) {
-      if (!isValidBlobId(id)) return null
-      const file = s3.file(objectKey(id))
-      if (!(await file.exists())) return null
-      const stat = await file.stat()
-      let contentType = 'application/octet-stream'
-      const mf = s3.file(metaKey(id))
-      if (await mf.exists()) {
-        const meta = (await mf.json()) as StoredBlobMeta
-        if (meta.contentType) contentType = meta.contentType
-      }
-      return { url: blobPublicUrl(id), contentType, size: stat.size }
-    },
-    async delete(id: string) {
-      if (!isValidBlobId(id)) return false
-      const file = s3.file(objectKey(id))
-      const existed = await file.exists()
-      if (existed) await file.delete()
-      const mf = s3.file(metaKey(id))
-      if (await mf.exists()) await mf.delete()
-      return existed
-    },
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const clHeader = request.headers.get('content-length')
+  if (clHeader !== null) {
+    const declared = Number(clHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return null
+    }
   }
+  if (!request.body) return new Uint8Array(0)
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value) continue
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      return null
+    }
+    chunks.push(value)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 const storageBackend: StorageBackend =
   process.env.STACK_S3_BUCKET || process.env.S3_BUCKET
-    ? createS3StorageBackend()
-    : createLocalStorageBackend(process.env.STACK_STORAGE_DIR ?? join(root, '.stack-storage'))
+    ? createS3StorageBackend({
+        bucket: process.env.STACK_S3_BUCKET ?? process.env.S3_BUCKET ?? '',
+        endpoint: process.env.STACK_S3_ENDPOINT ?? process.env.S3_ENDPOINT,
+        region: process.env.STACK_S3_REGION ?? process.env.AWS_REGION ?? 'auto',
+        accessKeyId: process.env.STACK_S3_ACCESS_KEY_ID ?? process.env.S3_ACCESS_KEY_ID ?? process.env.AWS_ACCESS_KEY_ID,
+        secretAccessKey:
+          process.env.STACK_S3_SECRET_ACCESS_KEY ?? process.env.S3_SECRET_ACCESS_KEY ?? process.env.AWS_SECRET_ACCESS_KEY,
+        prefix: process.env.STACK_S3_PREFIX ?? 'blobs',
+        maxBytes: STORAGE_MAX_BYTES,
+        publicUrl: STORAGE_PUBLIC_URL,
+        defaultSignedUrlTtlSecs: STORAGE_SIGNED_URL_TTL_SECS,
+      })
+    : createLocalStorageBackend({
+        dir: process.env.STACK_STORAGE_DIR ?? join(root, '.stack-storage'),
+        maxBytes: STORAGE_MAX_BYTES,
+        publicUrl: STORAGE_PUBLIC_URL,
+        signingSecret: storageSigningSecret,
+        defaultSignedUrlTtlSecs: STORAGE_SIGNED_URL_TTL_SECS,
+      })
 
-async function executeStorageOp(op: StorageOp, readOnly: boolean): Promise<StorageResult> {
+async function executeStorageOp(op: StorageOp, readOnly: boolean, owner = ''): Promise<StorageResult> {
+  const emptyResult = (overrides: Partial<StorageResult>): StorageResult => ({
+    ok: false,
+    found: false,
+    id: '',
+    url: '',
+    method: '',
+    content_type: '',
+    data_base64: '',
+    size: 0,
+    expires_at: 0,
+    error: '',
+    ...overrides,
+  })
   try {
     if (op.op === 'put_base64' || op.op === 'put_text') {
       if (readOnly) {
-        return {
-          ok: false,
-          found: false,
-          id: '',
-          url: '',
-          content_type: '',
-          data_base64: '',
-          size: 0,
-          error: 'storage write not allowed in read-only query',
-        }
+        return emptyResult({ error: 'storage write not allowed in read-only query' })
       }
       const bytes =
         op.op === 'put_base64'
           ? new Uint8Array(Buffer.from(op.data ?? '', 'base64'))
           : new TextEncoder().encode(op.data ?? '')
-      const stored = await storageBackend.put(op.content_type || 'application/octet-stream', bytes)
-      return {
+      const stored = await storageBackend.put(op.content_type || 'application/octet-stream', bytes, owner)
+      const url = await resolveReadableBlobUrl(stored.id, stored.url)
+      return emptyResult({
         ok: true,
         found: true,
         id: stored.id,
-        url: stored.url,
+        url,
         content_type: stored.contentType,
-        data_base64: '',
         size: stored.size,
-        error: '',
-      }
+      })
     }
     if (op.op === 'get') {
       const id = op.id ?? ''
       const blob = await storageBackend.get(id)
       if (!blob) {
-        return { ok: true, found: false, id, url: '', content_type: '', data_base64: '', size: 0, error: '' }
+        return emptyResult({ ok: true, found: false, id })
       }
-      return {
+      const url = await resolveReadableBlobUrl(id, blobPublicUrl(id))
+      return emptyResult({
         ok: true,
         found: true,
         id,
-        url: blobPublicUrl(id),
+        url,
         content_type: blob.contentType,
         data_base64: Buffer.from(blob.bytes).toString('base64'),
         size: blob.size,
-        error: '',
-      }
+      })
     }
     if (op.op === 'get_url') {
       const id = op.id ?? ''
       const info = await storageBackend.getUrl(id)
       if (!info) {
-        return { ok: true, found: false, id, url: '', content_type: '', data_base64: '', size: 0, error: '' }
+        return emptyResult({ ok: true, found: false, id })
       }
-      return {
+      const url = await resolveReadableBlobUrl(id, info.url)
+      return emptyResult({
         ok: true,
         found: true,
         id,
-        url: info.url,
+        url,
         content_type: info.contentType,
-        data_base64: '',
         size: info.size,
-        error: '',
+      })
+    }
+    if (op.op === 'generate_upload_url') {
+      if (readOnly) {
+        return emptyResult({ error: 'storage upload URL generation not allowed in read-only query' })
       }
+      const signed = await storageBackend.generateUploadUrl(
+        op.content_type || 'application/octet-stream',
+        op.expires_in_secs,
+        owner,
+      )
+      return emptyResult({
+        ok: true,
+        found: true,
+        id: signed.id,
+        url: signed.url,
+        method: signed.method,
+        content_type: signed.contentType,
+        expires_at: signed.expiresAt,
+      })
+    }
+    if (op.op === 'get_signed_url') {
+      const id = op.id ?? ''
+      const signed = await storageBackend.getSignedUrl(id, op.expires_in_secs)
+      if (!signed) {
+        return emptyResult({ ok: true, found: false, id })
+      }
+      return emptyResult({
+        ok: true,
+        found: true,
+        id: signed.id,
+        url: signed.url,
+        method: signed.method,
+        content_type: signed.contentType,
+        expires_at: signed.expiresAt,
+      })
     }
     if (op.op === 'delete') {
       if (readOnly) {
-        return {
-          ok: false,
-          found: false,
-          id: op.id ?? '',
-          url: '',
-          content_type: '',
-          data_base64: '',
-          size: 0,
-          error: 'storage delete not allowed in read-only query',
-        }
+        return emptyResult({ id: op.id ?? '', error: 'storage delete not allowed in read-only query' })
       }
       const id = op.id ?? ''
       const existed = await storageBackend.delete(id)
-      return { ok: true, found: existed, id, url: '', content_type: '', data_base64: '', size: 0, error: '' }
+      return emptyResult({ ok: true, found: existed, id })
     }
-    return {
-      ok: false,
-      found: false,
-      id: '',
-      url: '',
-      content_type: '',
-      data_base64: '',
-      size: 0,
-      error: `unknown storage op: ${op.op}`,
-    }
+    return emptyResult({ error: `unknown storage op: ${op.op}` })
   } catch (err) {
-    return {
-      ok: false,
-      found: false,
+    return emptyResult({
       id: op.id ?? '',
-      url: '',
-      content_type: '',
-      data_base64: '',
-      size: 0,
       error: err instanceof Error ? err.message : String(err),
-    }
+    })
   }
 }
 
@@ -871,9 +831,44 @@ function extractWriteTables(writes: Sql[]): string[] {
   return [...tables]
 }
 
-async function loadActorState(c: any): Promise<string> {
+const sqlDriver: SqlDriver = (() => {
+  try {
+    return createSqlDriverFromEnv(getHostEnv('STACK_DATABASE_URL'), getHostEnv('STACK_DATABASE_SCHEMA'))
+  } catch (err) {
+    const diag = makeDiag('db', 'invalid_database_url', err instanceof Error ? err.message : String(err))
+    logDiagnostic(diag)
+    process.exit(1)
+  }
+})()
+
+const migratedExternalActors = new Map<string, Promise<void>>()
+
+async function getActorDb(c: any, actorName: string): Promise<SqlConnection> {
+  const actorKey = c.key.join('/')
+  const conn = sqlDriver.forActor(actorName, actorKey, c.db)
+  if (conn.dialect === 'postgres') {
+    const cacheKey = `${actorName}:${actorKey}`
+    let pending = migratedExternalActors.get(cacheKey)
+    if (!pending) {
+      pending = conn.migrate(migrations).catch((err) => {
+        migratedExternalActors.delete(cacheKey)
+        const code = (err as { code?: string }).code === 'migration_checksum_mismatch'
+          ? 'migration_checksum_mismatch'
+          : 'migration_failed'
+        logDiagnostic(makeDiag('db', code, err instanceof Error ? err.message : String(err), actorName, actorKey))
+        throw err
+      })
+      migratedExternalActors.set(cacheKey, pending)
+    }
+    await pending
+  }
+  return conn
+}
+
+async function loadActorState(c: any, actorName: string): Promise<string> {
   if (c.vars.stateJson !== null) return c.vars.stateJson
-  const rows = (await c.db.execute('SELECT json FROM _stack_state WHERE id = 1')) as { json: string }[]
+  const conn = await getActorDb(c, actorName)
+  const rows = await conn.execute<{ json: string }>('SELECT json FROM _stack_state WHERE id = 1')
   const loaded = rows?.[0]?.json ?? c.state.json ?? ''
   c.vars.stateJson = loaded
   return loaded
@@ -884,57 +879,17 @@ const stackActor = (name: string) =>
     state: { json: '' },
     db: db({
       onMigrate: async (database) => {
-        await database.execute(
-          'CREATE TABLE IF NOT EXISTS _stack_migrations (name TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)',
-        )
-        await database.execute(
-          'CREATE TABLE IF NOT EXISTS _stack_state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL)',
-        )
-        await database.execute(
-          'CREATE TABLE IF NOT EXISTS _stack_scheduled_jobs (id TEXT PRIMARY KEY, run_at INTEGER NOT NULL, actor TEXT NOT NULL, actor_key TEXT NOT NULL, action TEXT NOT NULL, credential TEXT NOT NULL, status TEXT NOT NULL DEFAULT \'pending\', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL)',
-        )
-        const applied = (await database.execute('SELECT name, checksum FROM _stack_migrations')) as {
-          name: string
-          checksum: string
-        }[]
-        const byName = new Map(applied.map((row) => [row.name, row.checksum]))
-        for (const migration of migrations) {
-          const existing = byName.get(migration.name)
-          if (existing !== undefined) {
-            if (existing !== migration.checksum) {
-              const diag = makeDiag(
-                'db',
-                'migration_checksum_mismatch',
-                `migration ${migration.name} was modified after being applied`,
-                name,
-              )
-              logDiagnostic(diag)
-              throw new Error(diag.message)
-            }
-            continue
-          }
-          await database.execute('SAVEPOINT stack_migration')
-          try {
-            for (const stmt of migration.statements) await database.execute(stmt)
-            await database.execute(
-              'INSERT INTO _stack_migrations (name, checksum, applied_at) VALUES (?, ?, ?)',
-              migration.name,
-              migration.checksum,
-              Date.now(),
-            )
-            await database.execute('RELEASE SAVEPOINT stack_migration')
-          } catch (err) {
-            await database.execute('ROLLBACK TO SAVEPOINT stack_migration')
-            await database.execute('RELEASE SAVEPOINT stack_migration')
-            const diag = makeDiag(
-              'db',
-              'migration_failed',
-              `migration ${migration.name} failed: ${err instanceof Error ? err.message : String(err)}`,
-              name,
-            )
-            logDiagnostic(diag)
-            throw err
-          }
+        if (sqlDriver.dialect !== 'sqlite') return
+        const conn = createSqliteConnection(database)
+        try {
+          await conn.migrate(migrations)
+        } catch (err) {
+          const code = (err as { code?: string }).code === 'migration_checksum_mismatch'
+            ? 'migration_checksum_mismatch'
+            : 'migration_failed'
+          const diag = makeDiag('db', code, err instanceof Error ? err.message : String(err), name)
+          logDiagnostic(diag)
+          throw err
         }
       },
     }),
@@ -944,9 +899,10 @@ const stackActor = (name: string) =>
       queryExecCounts: new Map<string, number>(),
     }),
     onWake: async (c) => {
-      const pending = (await c.db.execute(
+      const conn = await getActorDb(c, name)
+      const pending = await conn.execute<{ id: string; run_at: number }>(
         "SELECT id, run_at FROM _stack_scheduled_jobs WHERE status = 'pending'",
-      )) as { id: string; run_at: number }[]
+      )
       const now = Date.now()
       for (const row of pending ?? []) {
         await c.schedule.after(Math.max(0, row.run_at - now), 'runScheduledJob', row.id)
@@ -959,7 +915,8 @@ const stackActor = (name: string) =>
           const actorKey = c.key.join('/')
           dashboard.recordActorKey(name, actorKey)
           const selfId = `${name}:${actorKey}`
-          const currentState = await loadActorState(c)
+          const conn = await getActorDb(c, name)
+          const currentState = await loadActorState(c, name)
           const session = verifySession(credential)
           const queryResults: string[] = []
           const callResults: CallResult[] = []
@@ -1003,7 +960,7 @@ const stackActor = (name: string) =>
 
             if (res.pending_query) {
               try {
-                const rows = await c.db.execute(res.pending_query.sql, ...res.pending_query.params)
+                const rows = await conn.execute(res.pending_query.sql, ...res.pending_query.params)
                 queryResults.push(JSON.stringify(rows ?? []))
               } catch (err) {
                 const diagnostic = makeDiag(
@@ -1020,7 +977,7 @@ const stackActor = (name: string) =>
             }
 
             if (res.pending_storage) {
-              storageResults.push(await executeStorageOp(res.pending_storage, false))
+              storageResults.push(await executeStorageOp(res.pending_storage, false, session?.user_id ?? ''))
               continue
             }
 
@@ -1064,37 +1021,36 @@ const stackActor = (name: string) =>
               const scheduled = res.scheduled ?? []
               const scheduledRows: { id: string; delayMs: number }[] = []
               const now = Date.now()
-              await c.db.execute('BEGIN')
               try {
-                for (const write of res.writes) await c.db.execute(write.sql, ...write.params)
-                await c.db.execute(
-                  'INSERT INTO _stack_state (id, json, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at',
-                  res.state,
-                  now,
-                )
-                for (const job of scheduled) {
-                  if (!manifest.actors.includes(job.actor)) {
-                    throw new Error(`scheduled job targets unknown actor: ${job.actor}`)
-                  }
-                  const jobId = randomBytes(16).toString('hex')
-                  const delayMs = Math.max(0, Math.floor(job.delay_ms))
-                  await c.db.execute(
-                    'INSERT INTO _stack_scheduled_jobs (id, run_at, actor, actor_key, action, credential, status, attempts, last_error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)',
-                    jobId,
-                    now + delayMs,
-                    job.actor,
-                    job.key,
-                    job.action,
-                    credential,
-                    'pending',
-                    '',
+                await conn.transaction(async (tx) => {
+                  for (const write of res.writes) await tx.execute(write.sql, ...write.params)
+                  await tx.execute(
+                    'INSERT INTO _stack_state (id, json, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at',
+                    res.state,
                     now,
                   )
-                  scheduledRows.push({ id: jobId, delayMs })
-                }
-                await c.db.execute('COMMIT')
+                  for (const job of scheduled) {
+                    if (!manifest.actors.includes(job.actor)) {
+                      throw new Error(`scheduled job targets unknown actor: ${job.actor}`)
+                    }
+                    const jobId = randomBytes(16).toString('hex')
+                    const delayMs = Math.max(0, Math.floor(job.delay_ms))
+                    await tx.execute(
+                      'INSERT INTO _stack_scheduled_jobs (id, run_at, actor, actor_key, action, credential, status, attempts, last_error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)',
+                      jobId,
+                      now + delayMs,
+                      job.actor,
+                      job.key,
+                      job.action,
+                      credential,
+                      'pending',
+                      '',
+                      now,
+                    )
+                    scheduledRows.push({ id: jobId, delayMs })
+                  }
+                })
               } catch (err) {
-                await c.db.execute('ROLLBACK').catch(() => {})
                 const diagnostic = makeDiag(
                   'db',
                   'db_write_failed',
@@ -1141,13 +1097,14 @@ const stackActor = (name: string) =>
       },
       runScheduledJob: async (c, jobId: string) => {
         const actorKey = c.key.join('/')
-        const rows = (await c.db.execute(
+        const conn = await getActorDb(c, name)
+        const rows = await conn.execute<{ id: string; actor: string; actor_key: string; action: string; credential: string }>(
           "SELECT id, actor, actor_key, action, credential FROM _stack_scheduled_jobs WHERE id = ? AND status = 'pending'",
           jobId,
-        )) as { id: string; actor: string; actor_key: string; action: string; credential: string }[]
+        )
         const job = rows?.[0]
         if (!job) return
-        await c.db.execute(
+        await conn.execute(
           "UPDATE _stack_scheduled_jobs SET status = 'running', attempts = attempts + 1 WHERE id = ?",
           job.id,
         )
@@ -1156,10 +1113,10 @@ const stackActor = (name: string) =>
             throw new Error(`unknown actor: ${job.actor}`)
           }
           await withActorHandle(job.actor, job.actor_key, (h) => h.dispatch(job.action, job.credential, []))
-          await c.db.execute("UPDATE _stack_scheduled_jobs SET status = 'completed' WHERE id = ?", job.id)
+          await conn.execute("UPDATE _stack_scheduled_jobs SET status = 'completed' WHERE id = ?", job.id)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          await c.db.execute(
+          await conn.execute(
             "UPDATE _stack_scheduled_jobs SET status = 'failed', last_error = ? WHERE id = ?",
             msg,
             job.id,
@@ -1172,7 +1129,8 @@ const stackActor = (name: string) =>
           const actorKey = c.key.join('/')
           dashboard.recordActorKey(name, actorKey)
           const selfId = `${name}:${actorKey}`
-          const currentState = await loadActorState(c)
+          const conn = await getActorDb(c, name)
+          const currentState = await loadActorState(c, name)
           const session = verifySession(credential)
           const queryResults: string[] = []
           const callResults: CallResult[] = []
@@ -1216,7 +1174,7 @@ const stackActor = (name: string) =>
                 reads.push(access)
               }
               try {
-                const rows = await c.db.execute(res.pending_query.sql, ...res.pending_query.params)
+                const rows = await conn.execute(res.pending_query.sql, ...res.pending_query.params)
                 queryResults.push(JSON.stringify(rows ?? []))
               } catch (err) {
                 const diagnostic = makeDiag(
@@ -1291,22 +1249,21 @@ const stackActor = (name: string) =>
         dashboardInspect: async (c: any) => {
           const actorKey = c.key.join('/')
           dashboard.recordActorKey(name, actorKey)
-          const stateJson = await loadActorState(c)
-          const appliedMigrations = (await c.db.execute(
+          const conn = await getActorDb(c, name)
+          const stateJson = await loadActorState(c, name)
+          const appliedMigrations = await conn.execute<{ name: string; checksum: string; applied_at: number }>(
             'SELECT name, checksum, applied_at FROM _stack_migrations ORDER BY name',
-          )) as { name: string; checksum: string; applied_at: number }[]
-          const rawTables = (await c.db.execute(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-          )) as { name: string; sql: string }[]
+          )
+          const rawTables = await conn.listTables()
           const tables: { name: string; sql: string; rowCount: number }[] = []
           for (const tbl of rawTables ?? []) {
             if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tbl.name)) continue
-            const cntRows = (await c.db.execute(`SELECT COUNT(*) AS count FROM "${tbl.name}"`)) as { count: number }[]
+            const cntRows = await conn.execute<{ count: number }>(`SELECT COUNT(*) AS count FROM "${tbl.name}"`)
             tables.push({ name: tbl.name, sql: tbl.sql ?? '', rowCount: Number(cntRows?.[0]?.count ?? 0) })
           }
-          const scheduledJobs = (await c.db.execute(
+          const scheduledJobs = await conn.execute<Record<string, unknown>>(
             'SELECT id, run_at, actor, actor_key, action, status, attempts, last_error, created_at FROM _stack_scheduled_jobs ORDER BY created_at DESC LIMIT 100',
-          )) as Record<string, unknown>[]
+          )
           return {
             actor: name,
             key: actorKey,
@@ -1320,25 +1277,22 @@ const stackActor = (name: string) =>
           if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(table)) {
             throw new UserError('invalid table name', { code: 'invalid_request' })
           }
-          const existing = (await c.db.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-            table,
-          )) as { name: string }[]
-          if (!existing || existing.length === 0) {
+          const conn = await getActorDb(c, name)
+          const existingTables = await conn.listTables()
+          if (!existingTables.some((t) => t.name === table)) {
             throw new UserError(`unknown table: ${table}`, { code: 'not_found' })
           }
           const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)))
           const safeOffset = Math.max(0, Math.floor(Number(offset) || 0))
-          const info = (await c.db.execute(`PRAGMA table_info("${table}")`)) as { name: string }[]
-          const allCols = (info ?? []).map((col) => col.name).filter((col) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(col))
+          const allCols = await conn.getTableColumns(table)
           const columns = table === '_stack_scheduled_jobs' ? allCols.filter((col) => col !== 'credential') : allCols
           const selectList = columns.length > 0 ? columns.map((col) => `"${col}"`).join(', ') : '*'
-          const rows = (await c.db.execute(
+          const rows = await conn.execute<Record<string, unknown>>(
             `SELECT ${selectList} FROM "${table}" LIMIT ? OFFSET ?`,
             safeLimit,
             safeOffset,
-          )) as Record<string, unknown>[]
-          const cntRows = (await c.db.execute(`SELECT COUNT(*) AS count FROM "${table}"`)) as { count: number }[]
+          )
+          const cntRows = await conn.execute<{ count: number }>(`SELECT COUNT(*) AS count FROM "${table}"`)
           return {
             table,
             columns,
@@ -1353,12 +1307,13 @@ const stackActor = (name: string) =>
           if (!validated.ok) {
             throw new UserError(validated.error, { code: 'invalid_request' })
           }
+          const conn = await getActorDb(c, name)
           const startedAt = Date.now()
           try {
-            const rawRows = (await c.db.execute(validated.sql, ...(Array.isArray(params) ? params : []))) as Record<
-              string,
-              unknown
-            >[]
+            const rawRows = await conn.execute<Record<string, unknown>>(
+              validated.sql,
+              ...(Array.isArray(params) ? params : []),
+            )
             const rows = sanitizeScheduledJobRows(Array.isArray(rawRows) ? rawRows : [])
             const columns = rows.length > 0 && rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : []
             return {
@@ -1376,7 +1331,8 @@ const stackActor = (name: string) =>
       ...(process.env.STACK_INSPECT === '1' && {
         inspectRows: async (c: any, table: string) => {
           if (!/^[a-z_]+$/.test(table)) throw new UserError('invalid table', { code: 'invalid_table' })
-          return await c.db.execute(`SELECT * FROM ${table}`)
+          const conn = await getActorDb(c, name)
+          return await conn.execute(`SELECT * FROM ${table}`)
         },
         inspectQueryCount: (c: any, queryName: string, queryArgs = '') => {
           return c.vars.queryExecCounts.get(`${queryName}:${queryArgs}`) ?? 0
@@ -1546,7 +1502,7 @@ async function runActionHttp(name: string, key: string, actionName: string, acti
     }
 
     if (res.pending_storage) {
-      storageResults.push(await executeStorageOp(res.pending_storage, false))
+      storageResults.push(await executeStorageOp(res.pending_storage, false, session?.user_id ?? ''))
       continue
     }
 
@@ -1596,20 +1552,26 @@ function internalCronCredential(): string {
 }
 
 type CronStatus = CronJob & {
+  schedule: string
   enabled: boolean
   runCount: number
   lastRunAt: number | null
+  nextRunAt: number | null
   lastError: string
 }
 
 const registeredCrons: CronStatus[] = []
 const cronTimers: ReturnType<typeof setInterval>[] = []
+const cronTimeouts: ReturnType<typeof setTimeout>[] = []
 let shuttingDown = false
+const MAX_TIMEOUT_MS = 2_147_483_647
 
 function stopCrons() {
   shuttingDown = true
   for (const timer of cronTimers) clearInterval(timer)
   cronTimers.length = 0
+  for (const timer of cronTimeouts) clearTimeout(timer)
+  cronTimeouts.length = 0
 }
 
 function startCrons() {
@@ -1632,8 +1594,9 @@ function startCrons() {
     session: null,
   }) as Reduced
   if (!res.ok) {
-    logDiagnostic(res.diagnostic ?? makeDiag('wasm', res.error, res.error, '__crons'))
-    return
+    const diag = res.diagnostic ?? makeDiag('wasm', res.error, res.error, '__crons')
+    logDiagnostic(diag)
+    throw new Error(`cron registration failed: ${diag.message}`)
   }
   let jobs: CronJob[] = []
   try {
@@ -1642,18 +1605,87 @@ function startCrons() {
     return
   }
   for (const job of jobs) {
-    if (!job || !job.actor || !job.key || !job.action || typeof job.interval_ms !== 'number' || job.interval_ms <= 0) {
+    if (!job || !job.actor || !job.key || !job.action) {
       continue
+    }
+    const scheduleExpr = (job.schedule ?? '').trim()
+    const isCronExpr = scheduleExpr.length > 0
+    if (!isCronExpr && (typeof job.interval_ms !== 'number' || job.interval_ms <= 0)) {
+      const diag = makeDiag('host', 'invalid_cron_interval', `cron ${job.name}: interval_ms must be > 0`, '__crons', job.name)
+      logDiagnostic(diag)
+      throw new Error(diag.message)
     }
     if (!manifest.actors.includes(job.actor)) {
       logDiagnostic(makeDiag('host', 'unknown_actor', `cron ${job.name} targets unknown actor: ${job.actor}`, job.actor, job.key))
       continue
     }
+    if (isCronExpr) {
+      const parsed = parseCronExpression(scheduleExpr)
+      if (!parsed.ok) {
+        const diag = makeDiag('host', 'invalid_cron_expression', `cron ${job.name}: ${parsed.error}`, '__crons', job.name)
+        logDiagnostic(diag)
+        throw new Error(diag.message)
+      }
+      const nextDate = nextCronRun(parsed.schedule, new Date())
+      const statusEntry: CronStatus = {
+        ...job,
+        interval_ms: 0,
+        schedule: parsed.schedule.expression,
+        enabled: cronsEnabled,
+        runCount: 0,
+        lastRunAt: null,
+        nextRunAt: cronsEnabled ? nextDate.getTime() : null,
+        lastError: '',
+      }
+      registeredCrons.push(statusEntry)
+      if (!cronsEnabled) continue
+      let running = false
+      const scheduleNext = (targetAt: number) => {
+        if (shuttingDown) return
+        statusEntry.nextRunAt = targetAt
+        const delay = Math.max(0, targetAt - Date.now())
+        if (delay > MAX_TIMEOUT_MS) {
+          const t = setTimeout(() => scheduleNext(targetAt), MAX_TIMEOUT_MS)
+          if (typeof t.unref === 'function') t.unref()
+          cronTimeouts.push(t)
+          return
+        }
+        const t = setTimeout(async () => {
+          if (shuttingDown) return
+          const upcoming = nextCronRun(parsed.schedule, new Date(Math.max(Date.now(), targetAt))).getTime()
+          scheduleNext(upcoming)
+          if (running) return
+          running = true
+          try {
+            await client[job.actor].getOrCreate([job.key]).dispatch(job.action, internalCronCredential(), [])
+            statusEntry.runCount += 1
+            statusEntry.lastRunAt = Date.now()
+            statusEntry.lastError = ''
+          } catch (err) {
+            if (!shuttingDown) {
+              const msg = err instanceof Error ? err.message : String(err)
+              statusEntry.lastError = msg
+              logDiagnostic(makeDiag('host', 'cron_job_failed', `cron ${job.name}: ${msg}`, job.actor, job.key))
+            }
+          } finally {
+            running = false
+          }
+        }, delay)
+        if (typeof t.unref === 'function') t.unref()
+        cronTimeouts.push(t)
+      }
+      scheduleNext(nextDate.getTime())
+      continue
+    }
+
+    const intervalMs = Math.max(50, Math.floor(job.interval_ms))
     const statusEntry: CronStatus = {
       ...job,
+      schedule: '',
       enabled: cronsEnabled,
       runCount: 0,
       lastRunAt: null,
+      nextRunAt: cronsEnabled ? Date.now() + intervalMs : null,
       lastError: '',
     }
     registeredCrons.push(statusEntry)
@@ -1666,6 +1698,7 @@ function startCrons() {
         await withActorHandle(job.actor, job.key, (h) => h.dispatch(job.action, internalCronCredential(), []))
         statusEntry.runCount += 1
         statusEntry.lastRunAt = Date.now()
+        statusEntry.nextRunAt = Date.now() + intervalMs
         statusEntry.lastError = ''
       } catch (err) {
         if (!shuttingDown) {
@@ -1676,7 +1709,7 @@ function startCrons() {
       } finally {
         running = false
       }
-    }, Math.max(50, Math.floor(job.interval_ms)))
+    }, intervalMs)
     if (typeof timer.unref === 'function') timer.unref()
     cronTimers.push(timer)
   }
@@ -2000,6 +2033,8 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       migrations: migrations.map((m) => ({ name: m.name, checksum: m.checksum, statementCount: m.statements.length })),
       schema: manifest.schema ?? { tables: {} },
       crons: registeredCrons,
+      sqlDialect: sqlDriver.dialect,
+      storageMode: storageBackend.mode,
       activeSyncSockets: activeSyncSockets.size,
       activeSubscriptions,
       knownActors: dashboard.getKnownKeys(),
@@ -2513,7 +2548,14 @@ Bun.serve<WsData, never>({
             ? new Uint8Array(Buffer.from(body.data_base64, 'base64'))
             : new TextEncoder().encode(body.text!)
       } else {
-        bytes = new Uint8Array(await request.arrayBuffer())
+        const bounded = await readBoundedBytes(request, STORAGE_MAX_BYTES)
+        if (!bounded) {
+          return errorResponse(
+            413,
+            makeDiag('host', 'payload_too_large', `blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`),
+          )
+        }
+        bytes = bounded
       }
       if (bytes.byteLength > STORAGE_MAX_BYTES) {
         return errorResponse(
@@ -2524,10 +2566,139 @@ Bun.serve<WsData, never>({
       try {
         const owner = verifySession(credential)?.user_id ?? ''
         const stored = await storageBackend.put(contentType, bytes, owner)
+        const readableUrl = await resolveReadableBlobUrl(stored.id, stored.url)
         return Response.json(
-          { id: stored.id, url: stored.url, content_type: stored.contentType, size: stored.size },
+          { id: stored.id, url: readableUrl, content_type: stored.contentType, size: stored.size },
           { status: 201 },
         )
+      } catch (err) {
+        return errorResponse(
+          500,
+          makeDiag('host', 'storage_error', err instanceof Error ? err.message : String(err)),
+        )
+      }
+    }
+
+    if (url.pathname === '/api/storage/upload-url') {
+      if (request.method !== 'POST') {
+        return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+      }
+      const checkActor = manifest.actors[0]
+      if (checkActor) {
+        const check = await dispatch(checkActor, '__auth', '', credential)
+        if (!check.ok) return check
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        content_type?: string
+        contentType?: string
+        expires_in_secs?: number
+        expiresInSecs?: number
+      } | null
+      const rawCt = body?.content_type ?? body?.contentType
+      const contentType = typeof rawCt === 'string' && rawCt.trim()
+        ? rawCt.trim()
+        : 'application/octet-stream'
+      const rawExp = body?.expires_in_secs ?? body?.expiresInSecs
+      const expiresInSecs = typeof rawExp === 'number' ? rawExp : undefined
+      try {
+        const owner = verifySession(credential)?.user_id ?? ''
+        const signed = await storageBackend.generateUploadUrl(contentType, expiresInSecs, owner)
+        return Response.json(
+          {
+            id: signed.id,
+            url: signed.url,
+            method: signed.method,
+            content_type: signed.contentType,
+            expires_at: signed.expiresAt,
+          },
+          { status: 200 },
+        )
+      } catch (err) {
+        return errorResponse(
+          500,
+          makeDiag('host', 'storage_error', err instanceof Error ? err.message : String(err)),
+        )
+      }
+    }
+
+    const storageUploadMatch = url.pathname.match(/^\/api\/storage\/upload\/([^/]+)$/)
+    if (storageUploadMatch) {
+      if (request.method !== 'PUT') {
+        return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+      }
+      const id = decodeURIComponent(storageUploadMatch[1])
+      if (!isValidBlobId(id)) {
+        return errorResponse(400, makeDiag('host', 'invalid_request', `invalid storage id: ${id}`))
+      }
+      const expiresAt = Number(url.searchParams.get('expires') ?? '')
+      const signedCt = url.searchParams.get('ct') ?? ''
+      const signedOwner = url.searchParams.get('owner') ?? ''
+      const sig = url.searchParams.get('sig') ?? ''
+      const check = verifyLocalStorageToken(storageSigningSecret, 'PUT', id, expiresAt, sig, signedCt, signedOwner)
+      if (!check.ok) {
+        return errorResponse(403, makeDiag('host', check.code, check.message))
+      }
+      const reqCt = request.headers.get('content-type')
+      if (signedCt && reqCt) {
+        const expectedType = signedCt.split(';')[0].trim().toLowerCase()
+        const actualType = reqCt.split(';')[0].trim().toLowerCase()
+        if (actualType && actualType !== expectedType) {
+          return errorResponse(
+            403,
+            makeDiag('host', 'content_type_mismatch', `expected content-type ${expectedType}, got ${actualType}`),
+          )
+        }
+      }
+      const bytes = await readBoundedBytes(request, STORAGE_MAX_BYTES)
+      if (!bytes) {
+        return errorResponse(
+          413,
+          makeDiag('host', 'payload_too_large', `blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`),
+        )
+      }
+      try {
+        const stored = await storageBackend.putWithId(id, signedCt || 'application/octet-stream', bytes, signedOwner)
+        const readableUrl = await resolveReadableBlobUrl(stored.id, stored.url)
+        return Response.json(
+          { id: stored.id, url: readableUrl, content_type: stored.contentType, size: stored.size },
+          { status: 201 },
+        )
+      } catch (err) {
+        return errorResponse(
+          500,
+          makeDiag('host', 'storage_error', err instanceof Error ? err.message : String(err)),
+        )
+      }
+    }
+
+    const storageSignedUrlMatch = url.pathname.match(/^\/api\/storage\/([^/]+)\/signed-url$/)
+    if (storageSignedUrlMatch) {
+      if (request.method !== 'GET') {
+        return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
+      }
+      const id = decodeURIComponent(storageSignedUrlMatch[1])
+      if (!isValidBlobId(id)) {
+        return errorResponse(400, makeDiag('host', 'invalid_request', `invalid storage id: ${id}`))
+      }
+      const checkActor = manifest.actors[0]
+      if (checkActor) {
+        const check = await dispatch(checkActor, '__auth', '', credential)
+        if (!check.ok) return check
+      }
+      const expiresParam = url.searchParams.get('expires_in_secs') ?? url.searchParams.get('expiresInSecs')
+      const expiresInSecs = expiresParam ? Number(expiresParam) : undefined
+      try {
+        const signed = await storageBackend.getSignedUrl(id, expiresInSecs)
+        if (!signed) {
+          return errorResponse(404, makeDiag('host', 'storage_not_found', `blob not found: ${id}`))
+        }
+        return Response.json({
+          id: signed.id,
+          url: signed.url,
+          method: signed.method,
+          content_type: signed.contentType,
+          expires_at: signed.expiresAt,
+        })
       } catch (err) {
         return errorResponse(
           500,
@@ -2543,6 +2714,16 @@ Bun.serve<WsData, never>({
         return errorResponse(400, makeDiag('host', 'invalid_request', `invalid storage id: ${id}`))
       }
       if (request.method === 'GET' || request.method === 'HEAD') {
+        const hasSigParams = url.searchParams.has('sig') || url.searchParams.has('expires')
+        const isSignedRequest = hasSigParams || STORAGE_REQUIRE_SIGNED_GET
+        if (isSignedRequest) {
+          const expiresAt = Number(url.searchParams.get('expires') ?? '')
+          const sig = url.searchParams.get('sig') ?? ''
+          const check = verifyLocalStorageToken(storageSigningSecret, 'GET', id, expiresAt, sig)
+          if (!check.ok) {
+            return errorResponse(403, makeDiag('host', check.code, check.message))
+          }
+        }
         const blob = await storageBackend.get(id)
         if (!blob) {
           return errorResponse(404, makeDiag('host', 'storage_not_found', `blob not found: ${id}`))
@@ -2560,7 +2741,7 @@ Bun.serve<WsData, never>({
         const headers: Record<string, string> = {
           'content-type': blob.contentType,
           'content-length': String(blob.size),
-          'cache-control': 'public, max-age=31536000, immutable',
+          'cache-control': isSignedRequest ? 'private, no-store' : 'public, max-age=31536000, immutable',
           'x-content-type-options': 'nosniff',
           'content-security-policy': "default-src 'none'; sandbox",
         }
@@ -2675,6 +2856,13 @@ Bun.serve<WsData, never>({
 })
 
 startCrons()
+
+const shutdownHost = () => {
+  stopCrons()
+  void sqlDriver.close().finally(() => process.exit(0))
+}
+process.on('SIGINT', shutdownHost)
+process.on('SIGTERM', shutdownHost)
 
 if (process.env.STACK_JSON === '1') {
   console.error(JSON.stringify({ ok: true, stage: 'ready', url: `http://127.0.0.1:${port}` }))
