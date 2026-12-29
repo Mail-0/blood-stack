@@ -136,6 +136,8 @@ describe('cron expressions (unit)', () => {
     expect(parseCronExpression('60 * * * *').ok).toBe(false)
     expect(parseCronExpression('*/0 * * * *').ok).toBe(false)
     expect(parseCronExpression('10-5 * * * *').ok).toBe(false)
+    expect(parseCronExpression('0 0 31 2 *').ok).toBe(false)
+    expect(parseCronExpression('0 0 31 4 *').ok).toBe(false)
 
     const badSrc = `
       pub fn register(mut crons: stack.Crons) {
@@ -210,33 +212,39 @@ describe('typed env schema (unit)', () => {
 })
 
 describe('SQL driver and Postgres adapter (unit)', () => {
-  test('translates ? placeholders to $1..$n without touching strings or comments', () => {
-    const sql = `SELECT id, 'what?' AS q, "col?" FROM items WHERE a = ? AND b = ? -- ?\n/* ? */ AND c = ?`
+  test('translates ? placeholders to $1..$n and quotes reserved user identifier', () => {
+    const sql = `SELECT id, user, 'what?' AS q, "col?" FROM items WHERE a = ? AND b = ? -- ?\n/* ? */ AND c = ?`
     expect(translatePlaceholdersToPostgres(sql)).toBe(
-      `SELECT id, 'what?' AS q, "col?" FROM items WHERE a = $1 AND b = $2 -- ?\n/* ? */ AND c = $3`,
+      `SELECT id, "user", 'what?' AS q, "col?" FROM items WHERE a = $1 AND b = $2 -- ?\n/* ? */ AND c = $3`,
     )
   })
 
-  test('translates SQLite migrations for Postgres and skips FTS5 virtual tables/triggers', () => {
+  test('translates SQLite migrations for Postgres and skips FTS5 virtual tables, triggers, and rebuilds', () => {
     expect(
-      translateMigrationForPostgres('CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)'),
-    ).toBe('CREATE TABLE items (id BIGSERIAL PRIMARY KEY, body TEXT NOT NULL)')
+      translateMigrationForPostgres('CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL)'),
+    ).toBe('CREATE TABLE items (id BIGSERIAL PRIMARY KEY, "user" TEXT NOT NULL)')
     expect(
       translateMigrationForPostgres('CREATE VIRTUAL TABLE items_fts USING fts5(body)'),
     ).toBeNull()
     expect(
       translateMigrationForPostgres('CREATE TRIGGER items_fts_ai AFTER INSERT ON items BEGIN INSERT INTO items_fts(rowid) VALUES (new.id); END'),
     ).toBeNull()
+    expect(
+      translateMigrationForPostgres("INSERT INTO audit_entries_fts(audit_entries_fts) VALUES('rebuild')"),
+    ).toBeNull()
   })
 
-  test('derives deterministic Postgres schema names and validates STACK_DATABASE_URL', () => {
+  test('derives deterministic isolated Postgres schema names and validates STACK_DATABASE_URL', () => {
     const s1 = actorSchemaName('counter', 'main')
     const s2 = actorSchemaName('counter', 'main')
     const s3 = actorSchemaName('counter', 'other')
     expect(s1).toBe(s2)
     expect(s1).not.toBe(s3)
     expect(s1).toMatch(/^stack_[a-z0-9_]+_[0-9a-f]{12}$/)
-    expect(actorSchemaName('counter', 'main', 'custom_schema')).toBe('custom_schema')
+    const c1 = actorSchemaName('counter', 'main', 'custom_schema')
+    const c2 = actorSchemaName('counter', 'other', 'custom_schema')
+    expect(c1).toMatch(/^custom_schema_counter_[0-9a-f]{12}$/)
+    expect(c1).not.toBe(c2)
 
     expect(createSqlDriverFromEnv(undefined).dialect).toBe('sqlite')
     expect(() => createSqlDriverFromEnv('mysql://localhost/db')).toThrow()
@@ -380,6 +388,12 @@ describe('primitives E2E (signed storage, 5-field crons, typed env, SQL overview
       body: 'direct-upload-payload',
     })
     expect(putRes.status).toBe(201)
+    const putBody = (await putRes.json()) as { id: string; url: string }
+    expect(putBody.url).toContain('sig=')
+    const directRead = await fetch(`${host.url}${putBody.url}`)
+    expect(directRead.status).toBe(200)
+    expect(directRead.headers.get('cache-control')).toBe('private, no-store')
+    expect(await directRead.text()).toBe('direct-upload-payload')
 
     const unsignedGet = await fetch(`${host.url}/api/storage/${upload.id}`)
     expect(unsignedGet.status).toBe(403)
@@ -391,6 +405,7 @@ describe('primitives E2E (signed storage, 5-field crons, typed env, SQL overview
 
     const getRes = await fetch(`${host.url}${signedGet.url}`)
     expect(getRes.status).toBe(200)
+    expect(getRes.headers.get('cache-control')).toBe('private, no-store')
     expect(await getRes.text()).toBe('direct-upload-payload')
 
     const tamperedGet = await fetch(`${host.url}${signedGet.url}tampered`)

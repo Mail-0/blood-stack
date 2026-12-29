@@ -524,7 +524,7 @@ test "ctx.storage signed upload and download URLs yield and decode SignedUrl" {
     }
 
     let st = actors.counter.init()
-    st.badge_url = "blob123"
+    st.badge_url = "/api/storage/blob123?expires=9999&sig=abc"
     let badge_state = std.json.encode(st)
     let qreq1 = stack.Request {
         actor: "counter",
