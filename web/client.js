@@ -264,6 +264,20 @@ function pointInInput(x, y) {
   return lastDrawInputs.find((inp) => x >= inp.x && x <= inp.x + inp.w && y >= inp.y && y <= inp.y + inp.h) ?? null
 }
 
+let restoringA11yFocus = false
+
+function syncMirroredInput(nextVal) {
+  const selAll = run(currentPath, [], '', '', [], false, '', { selectAll: true })
+  if (selAll.ok && selAll.local_changed) {
+    localState = selAll.local ?? []
+  }
+  if (nextVal === '') {
+    void input([], 'Backspace', '')
+  } else {
+    void input([], '', nextVal)
+  }
+}
+
 function syncA11yTree(quads, texts, images = [], inputs = []) {
   if (!a11yTree) return
   const signature =
@@ -316,10 +330,22 @@ function syncA11yTree(quads, texts, images = [], inputs = []) {
     const cx = inp.x + Math.min(12, inp.w / 2)
     const cy = inp.y + Math.min(12, inp.h / 2)
     el.addEventListener('focus', () => {
+      if (restoringA11yFocus || inp.focused) return
       void input([cx, cy], '', '')
     })
     el.addEventListener('click', () => {
       void input([cx, cy], '', '')
+    })
+    el.addEventListener('compositionstart', () => {
+      isComposing = true
+    })
+    el.addEventListener('compositionend', () => {
+      isComposing = false
+      syncMirroredInput(el.value)
+    })
+    el.addEventListener('input', () => {
+      if (isComposing) return
+      syncMirroredInput(el.value)
     })
     frag.appendChild(el)
   }
@@ -334,6 +360,10 @@ function syncA11yTree(quads, texts, images = [], inputs = []) {
   const active = document.activeElement
   const prevButtons = sameRoute && active && a11yTree.contains(active) ? [...a11yTree.querySelectorAll('button')] : []
   const focusedIndex = sameRoute && active ? prevButtons.indexOf(active) : -1
+  const focusedField =
+    sameRoute && active && a11yTree.contains(active) && active.dataset && active.dataset.field
+      ? active.dataset.field
+      : null
 
   a11yTree.replaceChildren(frag)
 
@@ -341,6 +371,21 @@ function syncA11yTree(quads, texts, images = [], inputs = []) {
     const nextButtons = a11yTree.querySelectorAll('button')
     const target = nextButtons[Math.min(focusedIndex, nextButtons.length - 1)]
     if (target) target.focus({ preventScroll: true })
+  } else if (focusedField) {
+    const nextInputs = [...a11yTree.querySelectorAll('input, textarea')]
+    const target = nextInputs.find((node) => node.dataset.field === focusedField)
+    if (target) {
+      restoringA11yFocus = true
+      target.focus({ preventScroll: true })
+      const s = Number(target.dataset.selectionStart ?? 0)
+      const e = Number(target.dataset.selectionEnd ?? s)
+      if (typeof target.setSelectionRange === 'function') {
+        try {
+          target.setSelectionRange(s, e)
+        } catch {}
+      }
+      restoringA11yFocus = false
+    }
   }
 }
 
@@ -823,8 +868,18 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.altKey) return
   if (event.isComposing || isComposing) return
-  if (document.activeElement === imeInput && event.key.length === 1) return
-  if (navKeys.has(event.key) && (document.activeElement === imeInput || lastDrawInputs.some((inp) => inp.focused))) {
+  const activeA11yInput = Boolean(
+    a11yTree &&
+      document.activeElement &&
+      a11yTree.contains(document.activeElement) &&
+      document.activeElement.dataset &&
+      document.activeElement.dataset.field,
+  )
+  if ((document.activeElement === imeInput || activeA11yInput) && event.key.length === 1) return
+  if (
+    navKeys.has(event.key) &&
+    (document.activeElement === imeInput || activeA11yInput || lastDrawInputs.some((inp) => inp.focused))
+  ) {
     event.preventDefault()
   }
   void input([], keys[event.key] ?? event.key, '', [], false, '', { shift: event.shiftKey })
