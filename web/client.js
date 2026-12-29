@@ -220,7 +220,16 @@ function removePending(id) {
   return true
 }
 
-const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRequested = false, pasteText = '') =>
+const run = (
+  path,
+  click = [],
+  pressed = '',
+  textInput = '',
+  scroll = [],
+  copyRequested = false,
+  pasteText = '',
+  opts = {},
+) =>
   render({
     path,
     key,
@@ -235,6 +244,10 @@ const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRe
     scroll,
     copy_requested: copyRequested,
     auth: currentAuth,
+    shift: Boolean(opts.shift),
+    select_all: Boolean(opts.selectAll),
+    cut_requested: Boolean(opts.cutRequested),
+    drag: Array.isArray(opts.drag) ? opts.drag : [],
   })
 
 const rgba = ([r, g, b, a], opacity = 1) =>
@@ -250,12 +263,43 @@ function drawRoundedRect(x, y, w, h, r) {
   }
 }
 
-function syncA11yTree(quads, texts, images = []) {
+let lastDrawInputs = []
+
+function pointInInput(x, y) {
+  return lastDrawInputs.find((inp) => x >= inp.x && x <= inp.x + inp.w && y >= inp.y && y <= inp.y + inp.h) ?? null
+}
+
+const utf8Encoder = new TextEncoder()
+const utf8Decoder = new TextDecoder()
+
+function utf8OffsetToUtf16(str, byteOffset) {
+  const bytes = utf8Encoder.encode(str)
+  const clamped = Math.max(0, Math.min(byteOffset, bytes.length))
+  return utf8Decoder.decode(bytes.subarray(0, clamped)).length
+}
+
+let restoringA11yFocus = false
+
+function syncMirroredInput(nextVal) {
+  const selAll = run(currentPath, [], '', '', [], false, '', { selectAll: true })
+  if (selAll.ok && selAll.local_changed) {
+    localState = selAll.local ?? []
+  }
+  if (nextVal === '') {
+    void input([], 'Backspace', '')
+  } else {
+    void input([], '', nextVal)
+  }
+}
+
+function syncA11yTree(quads, texts, images = [], inputs = []) {
   if (!a11yTree) return
   const signature =
     texts.map((t) => `${t.x}:${t.y}:${t.text}`).join('|') +
     '##' +
-    images.map((im) => `${im.x}:${im.y}:${im.url}:${im.alt}`).join('|')
+    images.map((im) => `${im.x}:${im.y}:${im.url}:${im.alt}`).join('|') +
+    '##' +
+    inputs.map((inp) => `${inp.field}:${inp.multiline}:${inp.focused}:${inp.sel_start}:${inp.sel_end}:${inp.value}`).join('|')
   if (signature === lastA11ySignature) return
   lastA11ySignature = signature
 
@@ -283,6 +327,42 @@ function syncA11yTree(quads, texts, images = []) {
       frag.appendChild(node)
     }
   }
+  for (const inp of inputs) {
+    const el = document.createElement(inp.multiline ? 'textarea' : 'input')
+    if (!inp.multiline) {
+      el.type = inp.field.includes('password') ? 'password' : 'text'
+    } else {
+      el.setAttribute('aria-multiline', 'true')
+    }
+    el.value = inp.value ?? ''
+    el.placeholder = inp.placeholder ?? ''
+    el.setAttribute('aria-label', inp.placeholder || inp.field)
+    el.dataset.field = inp.field
+    el.dataset.focused = inp.focused ? 'true' : 'false'
+    el.dataset.selectionStart = String(inp.sel_start ?? 0)
+    el.dataset.selectionEnd = String(inp.sel_end ?? 0)
+    const cx = inp.x + Math.min(12, inp.w / 2)
+    const cy = inp.y + Math.min(12, inp.h / 2)
+    el.addEventListener('focus', () => {
+      if (restoringA11yFocus || inp.focused) return
+      void input([cx, cy], '', '')
+    })
+    el.addEventListener('click', () => {
+      void input([cx, cy], '', '')
+    })
+    el.addEventListener('compositionstart', () => {
+      isComposing = true
+    })
+    el.addEventListener('compositionend', () => {
+      isComposing = false
+      syncMirroredInput(el.value)
+    })
+    el.addEventListener('input', () => {
+      if (isComposing) return
+      syncMirroredInput(el.value)
+    })
+    frag.appendChild(el)
+  }
   for (const im of images) {
     const node = document.createElement('img')
     node.src = im.url
@@ -294,6 +374,10 @@ function syncA11yTree(quads, texts, images = []) {
   const active = document.activeElement
   const prevButtons = sameRoute && active && a11yTree.contains(active) ? [...a11yTree.querySelectorAll('button')] : []
   const focusedIndex = sameRoute && active ? prevButtons.indexOf(active) : -1
+  const focusedField =
+    sameRoute && active && a11yTree.contains(active) && active.dataset && active.dataset.field
+      ? active.dataset.field
+      : null
 
   a11yTree.replaceChildren(frag)
 
@@ -301,6 +385,21 @@ function syncA11yTree(quads, texts, images = []) {
     const nextButtons = a11yTree.querySelectorAll('button')
     const target = nextButtons[Math.min(focusedIndex, nextButtons.length - 1)]
     if (target) target.focus({ preventScroll: true })
+  } else if (focusedField) {
+    const nextInputs = [...a11yTree.querySelectorAll('input, textarea')]
+    const target = nextInputs.find((node) => node.dataset.field === focusedField)
+    if (target) {
+      restoringA11yFocus = true
+      target.focus({ preventScroll: true })
+      const s = utf8OffsetToUtf16(target.value, Number(target.dataset.selectionStart ?? 0))
+      const e = utf8OffsetToUtf16(target.value, Number(target.dataset.selectionEnd ?? 0))
+      if (typeof target.setSelectionRange === 'function') {
+        try {
+          target.setSelectionRange(s, e)
+        } catch {}
+      }
+      restoringA11yFocus = false
+    }
   }
 }
 
@@ -317,7 +416,8 @@ function withClip(clip, drawFn) {
   }
 }
 
-function paint({ quads, texts, images = [] }) {
+function paint({ quads, texts, images = [], inputs = [] }) {
+  lastDrawInputs = Array.isArray(inputs) ? inputs : []
   context.setTransform(dpr, 0, 0, dpr, 0, 0)
   context.clearRect(0, 0, viewportWidth, viewportHeight)
   for (const quad of quads) {
@@ -368,7 +468,7 @@ function paint({ quads, texts, images = [] }) {
   }
   canvas.dataset.text = texts.map((label) => label.text).join(' | ')
   canvas.dataset.images = images.map((im) => im.url).join(' | ')
-  syncA11yTree(quads, texts, images)
+  syncA11yTree(quads, texts, images, lastDrawInputs)
 }
 
 function syncSubscriptions(wanted) {
@@ -581,16 +681,26 @@ function navigateTo(path) {
 }
 
 async function writeClipboardText(text) {
-  if (typeof text !== 'string') return
+  if (typeof text !== 'string') return false
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       await navigator.clipboard.writeText(text)
+      return true
     }
   } catch {}
+  return false
 }
 
-async function input(click, pressed, textInput = '', scroll = [], copyRequested = false, pasteText = '') {
-  const res = run(currentPath, click, pressed, textInput, scroll, copyRequested, pasteText)
+async function input(
+  click,
+  pressed,
+  textInput = '',
+  scroll = [],
+  copyRequested = false,
+  pasteText = '',
+  opts = {},
+) {
+  const res = run(currentPath, click, pressed, textInput, scroll, copyRequested, pasteText, opts)
   if (!res.ok) return
   if (typeof res.clipboard_copy === 'string') {
     void writeClipboardText(res.clipboard_copy)
@@ -630,12 +740,59 @@ async function input(click, pressed, textInput = '', scroll = [], copyRequested 
 
 let activeTouch = null
 let lastTouchEndAt = 0
+let pointerDrag = null
+let skipNextClick = false
+
+canvas.addEventListener('mousedown', (event) => {
+  if (event.button !== 0 || Date.now() - lastTouchEndAt < 400) return
+  const rect = canvas.getBoundingClientRect()
+  const x = event.clientX - rect.left
+  const y = event.clientY - rect.top
+  const hit = pointInInput(x, y)
+  pointerDrag = { startX: x, startY: y, active: Boolean(hit), moved: false }
+  if (hit) {
+    event.preventDefault()
+    skipNextClick = true
+    if (imeInput) imeInput.focus({ preventScroll: true })
+    void input([x, y], '', '', [], false, '', { shift: event.shiftKey })
+  } else {
+    skipNextClick = false
+  }
+})
+
+window.addEventListener('mousemove', (event) => {
+  if (!pointerDrag || !pointerDrag.active) return
+  const rect = canvas.getBoundingClientRect()
+  const curX = event.clientX - rect.left
+  const curY = event.clientY - rect.top
+  if (!pointerDrag.moved && Math.hypot(curX - pointerDrag.startX, curY - pointerDrag.startY) >= 3) {
+    pointerDrag.moved = true
+  }
+  if (pointerDrag.moved) {
+    void input([], '', '', [], false, '', {
+      shift: true,
+      drag: [pointerDrag.startX, pointerDrag.startY, curX, curY],
+    })
+  }
+})
+
+window.addEventListener('mouseup', () => {
+  if (pointerDrag) {
+    pointerDrag = null
+  }
+})
 
 canvas.addEventListener('click', (event) => {
   if (Date.now() - lastTouchEndAt < 400) return
+  if (skipNextClick) {
+    skipNextClick = false
+    return
+  }
   const rect = canvas.getBoundingClientRect()
   if (imeInput) imeInput.focus({ preventScroll: true })
-  void input([event.clientX - rect.left, event.clientY - rect.top], '', '')
+  void input([event.clientX - rect.left, event.clientY - rect.top], '', '', [], false, '', {
+    shift: event.shiftKey,
+  })
 })
 
 canvas.addEventListener(
@@ -745,20 +902,73 @@ window.addEventListener('copy', (event) => {
   }
 })
 
+window.addEventListener('cut', (event) => {
+  const res = run(currentPath, [], '', '', [], false, '', { cutRequested: true })
+  if (res.ok && typeof res.clipboard_copy === 'string') {
+    event.preventDefault()
+    if (event.clipboardData) {
+      event.clipboardData.setData('text/plain', res.clipboard_copy)
+      if (res.local_changed) {
+        localState = res.local ?? []
+        show()
+      }
+    } else {
+      void writeClipboardText(res.clipboard_copy).then((ok) => {
+        if (ok && res.local_changed) {
+          localState = res.local ?? []
+          show()
+        }
+      })
+    }
+  }
+})
+
 const keys = { ArrowUp: 'up', ArrowDown: 'down' }
+const navKeys = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Backspace', 'Delete', 'Enter'])
 window.addEventListener('keydown', (event) => {
   if (event.ctrlKey || event.metaKey) {
     const lower = event.key.toLowerCase()
+    if (lower === 'a') {
+      event.preventDefault()
+      void input([], '', '', [], false, '', { selectAll: true })
+      return
+    }
     if (lower === 'c') {
       void input([], '', '', [], true)
+      return
+    }
+    if (lower === 'x') {
+      event.preventDefault()
+      const res = run(currentPath, [], '', '', [], false, '', { cutRequested: true })
+      if (res.ok && typeof res.clipboard_copy === 'string') {
+        void writeClipboardText(res.clipboard_copy).then((ok) => {
+          if (ok && res.local_changed) {
+            localState = res.local ?? []
+            show()
+          }
+        })
+      }
       return
     }
     return
   }
   if (event.altKey) return
   if (event.isComposing || isComposing) return
-  if (document.activeElement === imeInput && event.key.length === 1) return
-  void input([], keys[event.key] ?? event.key, '')
+  const activeA11yInput = Boolean(
+    a11yTree &&
+      document.activeElement &&
+      a11yTree.contains(document.activeElement) &&
+      document.activeElement.dataset &&
+      document.activeElement.dataset.field,
+  )
+  if ((document.activeElement === imeInput || activeA11yInput) && event.key.length === 1) return
+  if (
+    navKeys.has(event.key) &&
+    (document.activeElement === imeInput || activeA11yInput || lastDrawInputs.some((inp) => inp.focused))
+  ) {
+    event.preventDefault()
+  }
+  void input([], keys[event.key] ?? event.key, '', [], false, '', { shift: event.shiftKey })
 })
 
 if (imeInput) {

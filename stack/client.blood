@@ -82,6 +82,41 @@ pub struct ImageSlot {
     pub height: f32
 }
 
+@derive(std.Json, Copy)
+pub struct TextSelection {
+    pub anchor: u64 = 0
+    pub head: u64 = 0
+}
+
+@derive(Copy)
+pub struct VisualLine {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct TextInputRegion {
+    pub id: str
+    pub field: str
+    pub placeholder: str
+    pub multiline: bool
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32
+    pub height: f32
+    pub padding: f32 = 8.0
+    pub font_size: f32 = 14.0
+    pub line_height: f32 = 20.0
+    pub char_width: f32 = 7.0
+}
+
+pub struct TextInputRegionsGlobal {
+    pub regions: Vec<TextInputRegion>
+}
+
+impl bloodui.Global for TextInputRegionsGlobal {
+    fn key() -> str { "stack.text_inputs" }
+}
+
 @derive(std.Json)
 pub struct PresencePeer {
     pub client_id: str
@@ -121,6 +156,7 @@ pub struct ViewContext {
     pub wanted_presence: Vec<str> = []
     pub images: Vec<ImageSlot> = []
     pub scroll_regions: Vec<ScrollRegion> = []
+    pub text_inputs: Vec<TextInputRegion> = []
     pub viewport_width: f32 = 420.0
     pub viewport_height: f32 = 280.0
     pub auth: Option<Auth> = .None
@@ -308,6 +344,155 @@ pub fn ViewContext.local<T: std.Json>(cx: ViewContext, key: str, move default: T
 
 pub fn ViewContext.is_focused(cx: ViewContext, field: str) -> bool {
     cx.local<str>("__focus", "") == field
+}
+
+pub fn ViewContext.text_selection(cx: ViewContext, field: str, text: str) -> TextSelection {
+    let end = std.bytes.of_str(text).len()
+    let raw = cx.local<TextSelection>("__sel:$field", TextSelection { anchor: end, head: end })
+    TextSelection {
+        anchor: clamp_char_boundary(text, raw.anchor),
+        head: clamp_char_boundary(text, raw.head),
+    }
+}
+
+pub fn ViewContext.text_input(
+    mut cx: ViewContext,
+    move id: str,
+    move field: str,
+    move placeholder: str,
+    width: f32,
+    height: f32,
+    multiline: bool,
+) -> bloodui.Div {
+    let pad: f32 = 8.0
+    let font_size: f32 = 14.0
+    let line_height: f32 = 20.0
+    let char_width: f32 = 7.0
+    let ti = TextInputRegion {
+        id: id.clone(),
+        field: field.clone(),
+        placeholder: placeholder.clone(),
+        multiline,
+        x: 0.0,
+        y: 0.0,
+        width,
+        height,
+        padding: pad,
+        font_size,
+        line_height,
+        char_width,
+    }
+    cx.text_inputs.push(ti.clone())
+    let value = cx.local<str>(field.clone(), "")
+    let focused = cx.is_focused(field)
+    let masked = field.contains("password")
+    let display_value = if masked {
+        let count = char_count_utf8(value, 0, std.bytes.of_str(value).len())
+        let stars = ""
+        for _ in 0..count { stars = "$stars*" }
+        stars
+    } else {
+        value.clone()
+    }
+    let max_chars = max_chars_for_region(ti)
+    let lines: Vec<VisualLine> = if multiline {
+        wrap_text_lines(display_value, max_chars)
+    } else {
+        [VisualLine { start: 0, end: std.bytes.of_str(display_value).len() }]
+    }
+    let sel = if focused { cx.text_selection(field, value) } else { TextSelection { anchor: 0, head: 0 } }
+    let sel_lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
+    let sel_hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+    let head_for_display = if masked {
+        char_count_utf8(value, 0, clamp_char_boundary(value, sel.head))
+    } else {
+        clamp_char_boundary(display_value, sel.head)
+    }
+    let (caret_row, caret_col) = line_and_col_for_offset(display_value, lines, head_for_display)
+    let scroll_y = if focused { text_input_scroll_y(ti, caret_row, lines.len()) } else { 0.0 }
+    let border_col = if focused { bloodui.rgb(0x2563EB) } else { bloodui.rgb(0xCBD5E1) }
+    let box = bloodui.div()
+        .id(bloodui.ElementId.new("input:$id"))
+        .relative()
+        .size(.Px(width), .Px(height))
+        .bg(bloodui.rgb(0xFFFFFF))
+        .border_1()
+        .border_color(border_col)
+        .rounded(6.0)
+        .overflow_hidden()
+    if focused && sel_lo < sel_hi {
+        for row in 0..lines.len() {
+            let line = lines[row]
+            let seg_lo = if sel_lo > line.start { sel_lo } else { line.start }
+            let seg_hi = if sel_hi < line.end { sel_hi } else { line.end }
+            let spans_newline = line.end < sel_hi && line.end < std.bytes.of_str(display_value).len()
+            if seg_lo < seg_hi || (spans_newline && seg_lo == line.end) {
+                let col_start = char_count_utf8(display_value, line.start, seg_lo)
+                let col_end = char_count_utf8(display_value, line.start, seg_hi) + (if spans_newline { 1 } else { 0 })
+                let sx = pad + col_start.to_f32() * char_width
+                let sy = pad + row.to_f32() * line_height - scroll_y
+                let sw = std.num.max(char_width, (col_end - col_start).to_f32() * char_width)
+                box = box.child(
+                    bloodui.div()
+                        .absolute()
+                        .left(.Px(sx))
+                        .top(.Px(sy))
+                        .size(.Px(sw), .Px(line_height))
+                        .bg(bloodui.rgba(0x2563EB59))
+                )
+            }
+        }
+    }
+    if display_value == "" {
+        box = box.child(
+            bloodui.div()
+                .absolute()
+                .left(.Px(pad))
+                .top(.Px(pad))
+                .text_color(bloodui.rgb(0x94A3B8))
+                .child(bloodui.text(placeholder))
+        )
+    } else {
+        for row in 0..lines.len() {
+            let line = lines[row]
+            let text_slice = slice_utf8(display_value, line.start, line.end)
+            if text_slice != "" {
+                let ly = pad + row.to_f32() * line_height - scroll_y
+                box = box.child(
+                    bloodui.div()
+                        .absolute()
+                        .left(.Px(pad))
+                        .top(.Px(ly))
+                        .text_color(bloodui.rgb(0x0F172A))
+                        .child(bloodui.text(text_slice))
+                )
+            }
+        }
+    }
+    if focused {
+        let cx_pos = pad + caret_col.to_f32() * char_width
+        let cy_pos = pad + caret_row.to_f32() * line_height - scroll_y
+        box = box.child(
+            bloodui.div()
+                .absolute()
+                .left(.Px(cx_pos))
+                .top(.Px(cy_pos))
+                .size(.Px(2.0), .Px(line_height))
+                .bg(bloodui.rgb(0x2563EB))
+        )
+    }
+    box
+}
+
+pub fn ViewContext.textarea(
+    mut cx: ViewContext,
+    move id: str,
+    move field: str,
+    move placeholder: str,
+    width: f32,
+    height: f32,
+) -> bloodui.Div {
+    cx.text_input(id, field, placeholder, width, height, true)
 }
 
 pub fn ViewContext.subscribe<R: std.Json>(
@@ -639,6 +824,274 @@ pub fn copy_to_clipboard(mut app: bloodui.App, move text: str) -> bool {
     sent is .Ok(_)
 }
 
+pub fn clamp_char_boundary(text: str, offset: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() { return 0 }
+    let pos = if offset > bytes.len() { bytes.len() } else { offset }
+    while pos > 0 && pos < bytes.len() && (bytes[pos] & 192) == 128 {
+        pos -= 1
+    }
+    pos
+}
+
+pub fn prev_utf8_char(text: str, offset: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let pos = clamp_char_boundary(text, offset)
+    if pos == 0 { return 0 }
+    pos -= 1
+    while pos > 0 && (bytes[pos] & 192) == 128 {
+        pos -= 1
+    }
+    pos
+}
+
+pub fn next_utf8_char(text: str, offset: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let pos = clamp_char_boundary(text, offset)
+    if pos >= bytes.len() { return bytes.len() }
+    pos += 1
+    while pos < bytes.len() && (bytes[pos] & 192) == 128 {
+        pos += 1
+    }
+    pos
+}
+
+pub fn slice_utf8(text: str, start: u64, end: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let lo = clamp_char_boundary(text, start)
+    let hi = clamp_char_boundary(text, end)
+    if lo >= hi || lo >= bytes.len() { return "" }
+    let out: Vec<u8> = []
+    for i in lo..hi { out.push(bytes[i]) }
+    let decoded: Option<str> = try { std.text.from_utf8(out)? }
+    decoded ?? ""
+}
+
+pub fn char_count_utf8(text: str, start: u64, end: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let lo = clamp_char_boundary(text, start)
+    let hi = clamp_char_boundary(text, end)
+    if lo >= hi { return 0 }
+    let count: u64 = 0
+    for i in lo..hi {
+        if (bytes[i] & 192) != 128 { count += 1 }
+    }
+    count
+}
+
+priv fn byte_offset_for_col(text: str, line: VisualLine, target_col: u64) -> u64 {
+    let pos = line.start
+    let col: u64 = 0
+    while pos < line.end && col < target_col {
+        pos = next_utf8_char(text, pos)
+        col += 1
+    }
+    pos
+}
+
+pub fn max_chars_for_region(ti: TextInputRegion) -> u64 {
+    let inner_w = ti.width - ti.padding * 2.0
+    let cw = if ti.char_width > 0.0 { ti.char_width } else { 7.0 }
+    let cols = (inner_w / cw).to_i64()
+    if cols < 1 { 1 } else { cols.to_u64() }
+}
+
+pub fn wrap_text_lines(text: str, max_chars: u64) -> Vec<VisualLine> {
+    let limit = if max_chars < 1 { 1 } else { max_chars }
+    let bytes = std.bytes.of_str(text)
+    let total = bytes.len()
+    let lines: Vec<VisualLine> = []
+    let line_start: u64 = 0
+    let pos: u64 = 0
+    let col: u64 = 0
+    let last_space: Option<u64> = .None
+    while pos < total {
+        if bytes[pos] == 10 {
+            lines.push(VisualLine { start: line_start, end: pos })
+            pos += 1
+            line_start = pos
+            col = 0
+            last_space = .None
+            continue
+        }
+        let next = next_utf8_char(text, pos)
+        if bytes[pos] == 32 {
+            last_space = .Some(pos)
+        }
+        col += 1
+        if col > limit {
+            if last_space is .Some(sp) && sp > line_start {
+                lines.push(VisualLine { start: line_start, end: sp })
+                line_start = sp + 1
+                pos = line_start
+            } else {
+                lines.push(VisualLine { start: line_start, end: pos })
+                line_start = pos
+            }
+            col = 0
+            last_space = .None
+            continue
+        }
+        pos = next
+    }
+    lines.push(VisualLine { start: line_start, end: total })
+    lines
+}
+
+pub fn line_and_col_for_offset(text: str, lines: Vec<VisualLine>, offset: u64) -> (u64, u64) {
+    let pos = clamp_char_boundary(text, offset)
+    if lines.is_empty() { return (0, 0) }
+    for row in 0..lines.len() {
+        let line = lines[row]
+        if pos >= line.start && pos <= line.end {
+            let next_row = row + 1
+            if pos == line.end && next_row < lines.len() && lines[next_row].start == pos {
+                return (next_row, 0)
+            }
+            return (row, char_count_utf8(text, line.start, pos))
+        }
+    }
+    let last = lines.len() - 1
+    (last, char_count_utf8(text, lines[last].start, lines[last].end))
+}
+
+priv fn text_input_scroll_y(ti: TextInputRegion, caret_row: u64, line_count: u64) -> f32 {
+    if !ti.multiline { return 0.0 }
+    let lh = if ti.line_height > 0.0 { ti.line_height } else { 20.0 }
+    let inner_h = std.num.max(lh, ti.height - ti.padding * 2.0)
+    let total_h = line_count.to_f32() * lh
+    if total_h <= inner_h { return 0.0 }
+    let caret_bottom = (caret_row + 1).to_f32() * lh
+    if caret_bottom <= inner_h { return 0.0 }
+    let max_scroll = total_h - inner_h
+    let needed = caret_bottom - inner_h
+    if needed > max_scroll { max_scroll } else { needed }
+}
+
+priv fn offset_for_point_scrolled(text: str, ti: TextInputRegion, px_x: f32, px_y: f32, scroll_y: f32) -> u64 {
+    let max_chars = max_chars_for_region(ti)
+    let lines: Vec<VisualLine> = if ti.multiline {
+        wrap_text_lines(text, max_chars)
+    } else {
+        [VisualLine { start: 0, end: std.bytes.of_str(text).len() }]
+    }
+    let lh = if ti.line_height > 0.0 { ti.line_height } else { 20.0 }
+    let cw = if ti.char_width > 0.0 { ti.char_width } else { 7.0 }
+    let rel_y = px_y - (ti.y + ti.padding) + scroll_y
+    let raw_row = if rel_y <= 0.0 { 0 } else { (rel_y / lh).to_i64() }
+    let row = if raw_row < 0 { 0 } else if raw_row.to_u64() >= lines.len() { lines.len() - 1 } else { raw_row.to_u64() }
+    let rel_x = px_x - (ti.x + ti.padding)
+    let raw_col = if rel_x <= 0.0 { 0 } else { ((rel_x + cw * 0.5) / cw).to_i64() }
+    let col = if raw_col < 0 { 0 } else { raw_col.to_u64() }
+    byte_offset_for_col(text, lines[row], col)
+}
+
+pub fn offset_for_point(text: str, ti: TextInputRegion, px_x: f32, px_y: f32) -> u64 {
+    offset_for_point_scrolled(text, ti, px_x, px_y, 0.0)
+}
+
+pub fn resolve_text_input_regions(
+    regions: Vec<TextInputRegion>,
+    hitboxes: Vec<bloodui.Hitbox>,
+) -> Vec<TextInputRegion> {
+    let out: Vec<TextInputRegion> = []
+    for ti in regions {
+        let target_id = "input:${ti.id}"
+        let resolved = ti.clone()
+        for hb in hitboxes {
+            if hb.element_id is .Some(eid) && eid.value == target_id {
+                let origin = hb.bounds.origin()
+                let extent = hb.bounds.size()
+                resolved.x = origin.x.value
+                resolved.y = origin.y.value
+                resolved.width = extent.width.value
+                resolved.height = extent.height.value
+                break
+            }
+        }
+        out.push(resolved)
+    }
+    out
+}
+
+priv fn find_text_input_region(mut app: bloodui.App, field: str) -> Option<TextInputRegion> {
+    let found: Option<TextInputRegion> = .None
+    let _: Option<()> = try {
+        app.update_global<TextInputRegionsGlobal, ()>({ (mut g: TextInputRegionsGlobal, mut _: bloodui.App) -> () => {
+            for r in g.regions {
+                if r.field == field {
+                    found = .Some(r.clone())
+                    break
+                }
+            }
+        } })?
+    }
+    found
+}
+
+pub fn get_selection(mut app: bloodui.App, field: str, text: str) -> TextSelection {
+    let end = std.bytes.of_str(text).len()
+    let raw = get_local<TextSelection>(mut app, "__sel:$field", TextSelection { anchor: end, head: end })
+    TextSelection {
+        anchor: clamp_char_boundary(text, raw.anchor),
+        head: clamp_char_boundary(text, raw.head),
+    }
+}
+
+pub fn set_selection(mut app: bloodui.App, field: str, sel: TextSelection) -> bool {
+    set_local<TextSelection>(mut app, "__sel:$field", sel)
+}
+
+pub fn is_input_multiline(mut app: bloodui.App, field: str) -> bool {
+    if find_text_input_region(mut app, field) is .Some(ti) {
+        return ti.multiline
+    }
+    get_local<bool>(mut app, "__multiline:$field", false)
+}
+
+pub fn set_input_multiline(mut app: bloodui.App, field: str, multiline: bool) -> bool {
+    set_local<bool>(mut app, "__multiline:$field", multiline)
+}
+
+priv fn normalize_inserted_text(text: str, multiline: bool) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 13 {
+            if i + 1 < bytes.len() && bytes[i + 1] == 10 { i += 1 }
+            out.push(if multiline { 10 } else { 32 })
+        } else if bytes[i] == 10 {
+            out.push(if multiline { 10 } else { 32 })
+        } else {
+            out.push(bytes[i])
+        }
+        i += 1
+    }
+    let decoded: Option<str> = try { std.text.from_utf8(out)? }
+    decoded ?? ""
+}
+
+priv fn replace_selection(mut app: bloodui.App, field: str, text: str, sel: TextSelection, replacement: str) -> bool {
+    let lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
+    let hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+    let before = slice_utf8(text, 0, lo)
+    let after = slice_utf8(text, hi, std.bytes.of_str(text).len())
+    let next_val = "$before$replacement$after"
+    let caret = lo + std.bytes.of_str(replacement).len()
+    let a = set_local<str>(mut app, field.clone(), next_val)
+    let b = set_selection(mut app, field, TextSelection { anchor: caret, head: caret })
+    a || b
+}
+
+pub fn apply_select_all(mut app: bloodui.App) -> bool {
+    let field = focused_input(mut app)
+    if field == "" { return false }
+    let value = get_local<str>(mut app, field.clone(), "")
+    let end = std.bytes.of_str(value).len()
+    set_selection(mut app, field, TextSelection { anchor: 0, head: end })
+}
+
 pub fn set_presence<T: std.Json>(mut app: bloodui.App, move room: str, data: T) -> bool {
     if room == "" { return false }
     let encoded = std.json.encode(data)
@@ -675,13 +1128,106 @@ pub fn leave_presence(mut app: bloodui.App, move room: str) -> bool {
 pub fn apply_clipboard_copy(mut app: bloodui.App) -> bool {
     let field = focused_input(mut app)
     if field == "" || field.contains("password") { return false }
-    let value = get_local<str>(mut app, field, "")
-    copy_to_clipboard(mut app, value)
+    let value = get_local<str>(mut app, field.clone(), "")
+    let sel = get_selection(mut app, field, value)
+    let lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
+    let hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+    let copied = if lo < hi { slice_utf8(value, lo, hi) } else { value }
+    copy_to_clipboard(mut app, copied)
+}
+
+pub fn apply_clipboard_cut(mut app: bloodui.App) -> bool {
+    let field = focused_input(mut app)
+    if field == "" || field.contains("password") { return false }
+    let value = get_local<str>(mut app, field.clone(), "")
+    let sel = get_selection(mut app, field, value)
+    let lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
+    let hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+    if lo >= hi { return false }
+    let copied = slice_utf8(value, lo, hi)
+    let _ = copy_to_clipboard(mut app, copied)
+    replace_selection(mut app, field, value, sel, "")
 }
 
 pub fn apply_clipboard_paste(mut app: bloodui.App, text: str) -> bool {
     if text == "" { return false }
-    apply_text_input(mut app, "", text)
+    let field = focused_input(mut app)
+    if field == "" { return false }
+    let multiline = is_input_multiline(mut app, field)
+    let clean = normalize_inserted_text(text, multiline)
+    let cur = get_local<str>(mut app, field.clone(), "")
+    let sel = get_selection(mut app, field, cur)
+    replace_selection(mut app, field, cur, sel, clean)
+}
+
+pub fn apply_text_click(
+    mut app: bloodui.App,
+    regions: Vec<TextInputRegion>,
+    x: f32,
+    y: f32,
+    shift: bool,
+) -> bool {
+    for ti in regions {
+        if x >= ti.x && x <= ti.x + ti.width && y >= ti.y && y <= ti.y + ti.height {
+            let prev_focus = focused_input(mut app)
+            let _ = set_local<str>(mut app, "__focus", ti.field.clone())
+            let _ = set_input_multiline(mut app, ti.field, ti.multiline)
+            let value = get_local<str>(mut app, ti.field.clone(), "")
+            let cur_sel = get_selection(mut app, ti.field, value)
+            let scroll_y = if prev_focus == ti.field && ti.multiline {
+                let lines = wrap_text_lines(value, max_chars_for_region(ti))
+                let (caret_row, _) = line_and_col_for_offset(value, lines, cur_sel.head)
+                text_input_scroll_y(ti, caret_row, lines.len())
+            } else {
+                0.0
+            }
+            let pos = offset_for_point_scrolled(value, ti, x, y, scroll_y)
+            let sel = if shift && prev_focus == ti.field {
+                TextSelection { anchor: cur_sel.anchor, head: pos }
+            } else {
+                TextSelection { anchor: pos, head: pos }
+            }
+            let _ = set_selection(mut app, ti.field, sel)
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_text_drag(
+    mut app: bloodui.App,
+    regions: Vec<TextInputRegion>,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    preserve_anchor: bool,
+) -> bool {
+    for ti in regions {
+        if start_x >= ti.x && start_x <= ti.x + ti.width && start_y >= ti.y && start_y <= ti.y + ti.height {
+            let prev_focus = focused_input(mut app)
+            let _ = set_local<str>(mut app, "__focus", ti.field.clone())
+            let _ = set_input_multiline(mut app, ti.field, ti.multiline)
+            let value = get_local<str>(mut app, ti.field.clone(), "")
+            let cur_sel = get_selection(mut app, ti.field, value)
+            let scroll_y = if prev_focus == ti.field && ti.multiline {
+                let lines = wrap_text_lines(value, max_chars_for_region(ti))
+                let (caret_row, _) = line_and_col_for_offset(value, lines, cur_sel.head)
+                text_input_scroll_y(ti, caret_row, lines.len())
+            } else {
+                0.0
+            }
+            let anchor = if preserve_anchor && prev_focus == ti.field {
+                cur_sel.anchor
+            } else {
+                offset_for_point_scrolled(value, ti, start_x, start_y, scroll_y)
+            }
+            let head = offset_for_point_scrolled(value, ti, cur_x, cur_y, scroll_y)
+            let _ = set_selection(mut app, ti.field, TextSelection { anchor, head })
+            return true
+        }
+    }
+    false
 }
 
 pub fn apply_scroll(mut app: bloodui.App, regions: Vec<ScrollRegion>, target_id: str, dx: f32, dy: f32) -> bool {
@@ -717,7 +1263,19 @@ pub fn apply_scroll(mut app: bloodui.App, regions: Vec<ScrollRegion>, target_id:
 }
 
 pub fn focus_input(mut app: bloodui.App, move field: str) -> bool {
-    set_local<str>(mut app, "__focus", field)
+    let prev = focused_input(mut app)
+    let changed = set_local<str>(mut app, "__focus", field.clone())
+    if prev != field {
+        let value = get_local<str>(mut app, field.clone(), "")
+        let end = std.bytes.of_str(value).len()
+        let _ = set_selection(mut app, field, TextSelection { anchor: end, head: end })
+    }
+    changed
+}
+
+pub fn focus_multiline_input(mut app: bloodui.App, move field: str) -> bool {
+    let _ = set_input_multiline(mut app, field, true)
+    focus_input(mut app, field)
 }
 
 pub fn blur_input(mut app: bloodui.App) -> bool {
@@ -741,30 +1299,115 @@ pub fn pop_last_utf8_char(text: str) -> str {
     decoded ?? ""
 }
 
-pub fn apply_text_input(mut app: bloodui.App, key: str, text_input: str) -> bool {
+priv fn move_selection(mut app: bloodui.App, field: str, sel: TextSelection, next_head: u64, shift: bool) -> bool {
+    let next_sel = if shift {
+        TextSelection { anchor: sel.anchor, head: next_head }
+    } else {
+        TextSelection { anchor: next_head, head: next_head }
+    }
+    set_selection(mut app, field, next_sel)
+}
+
+pub fn apply_text_input_with_mods(mut app: bloodui.App, key: str, text_input: str, shift: bool) -> bool {
     let field = focused_input(mut app)
     if field == "" { return false }
     if key == "Escape" || key == "escape" {
         return blur_input(mut app)
     }
+    let cur = get_local<str>(mut app, field.clone(), "")
+    let sel = get_selection(mut app, field, cur)
+    let lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
+    let hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+    let multiline = is_input_multiline(mut app, field)
+    let wrap_cols: u64 = if find_text_input_region(mut app, field) is .Some(r) {
+        max_chars_for_region(r)
+    } else {
+        1000000
+    }
+    if key == "ArrowLeft" || key == "Left" || key == "left" {
+        let next = if !shift && lo < hi { lo } else { prev_utf8_char(cur, sel.head) }
+        return move_selection(mut app, field, sel, next, shift)
+    }
+    if key == "ArrowRight" || key == "Right" || key == "right" {
+        let next = if !shift && lo < hi { hi } else { next_utf8_char(cur, sel.head) }
+        return move_selection(mut app, field, sel, next, shift)
+    }
+    if key == "ArrowUp" || key == "Up" || key == "up" {
+        if !multiline {
+            return move_selection(mut app, field, sel, 0, shift)
+        }
+        let lines = wrap_text_lines(cur, wrap_cols)
+        let (row, col) = line_and_col_for_offset(cur, lines, sel.head)
+        let next = if row == 0 { 0 } else { byte_offset_for_col(cur, lines[row - 1], col) }
+        return move_selection(mut app, field, sel, next, shift)
+    }
+    if key == "ArrowDown" || key == "Down" || key == "down" {
+        let total = std.bytes.of_str(cur).len()
+        if !multiline {
+            return move_selection(mut app, field, sel, total, shift)
+        }
+        let lines = wrap_text_lines(cur, wrap_cols)
+        let (row, col) = line_and_col_for_offset(cur, lines, sel.head)
+        let next = if row + 1 >= lines.len() { total } else { byte_offset_for_col(cur, lines[row + 1], col) }
+        return move_selection(mut app, field, sel, next, shift)
+    }
+    if key == "Home" || key == "home" {
+        let next = if multiline {
+            let lines = wrap_text_lines(cur, wrap_cols)
+            let (row, _) = line_and_col_for_offset(cur, lines, sel.head)
+            lines[row].start
+        } else {
+            0
+        }
+        return move_selection(mut app, field, sel, next, shift)
+    }
+    if key == "End" || key == "end" {
+        let next = if multiline {
+            let lines = wrap_text_lines(cur, wrap_cols)
+            let (row, _) = line_and_col_for_offset(cur, lines, sel.head)
+            lines[row].end
+        } else {
+            std.bytes.of_str(cur).len()
+        }
+        return move_selection(mut app, field, sel, next, shift)
+    }
+    if key == "Enter" || key == "Return" || key == "enter" || key == "return" {
+        if !multiline { return false }
+        return replace_selection(mut app, field, cur, sel, "\n")
+    }
     if key == "Backspace" || key == "backspace" {
-        let cur = get_local<str>(mut app, field.clone(), "")
-        return set_local<str>(mut app, field, pop_last_utf8_char(cur))
+        if lo < hi {
+            return replace_selection(mut app, field, cur, sel, "")
+        }
+        if sel.head == 0 { return true }
+        let prev = prev_utf8_char(cur, sel.head)
+        return replace_selection(mut app, field, cur, TextSelection { anchor: prev, head: sel.head }, "")
+    }
+    if key == "Delete" || key == "delete" {
+        if lo < hi {
+            return replace_selection(mut app, field, cur, sel, "")
+        }
+        let total = std.bytes.of_str(cur).len()
+        if sel.head >= total { return true }
+        let next = next_utf8_char(cur, sel.head)
+        return replace_selection(mut app, field, cur, TextSelection { anchor: sel.head, head: next }, "")
     }
     if text_input != "" {
-        let cur = get_local<str>(mut app, field.clone(), "")
-        return set_local<str>(mut app, field, "$cur$text_input")
+        let clean = normalize_inserted_text(text_input, multiline)
+        return replace_selection(mut app, field, cur, sel, clean)
     }
     if key == "Space" || key == "space" || key == " " {
-        let cur = get_local<str>(mut app, field.clone(), "")
-        return set_local<str>(mut app, field, "$cur ")
+        return replace_selection(mut app, field, cur, sel, " ")
     }
     let key_bytes = std.bytes.of_str(key)
     if key_bytes.len() == 1 && key_bytes[0] >= 32 && key_bytes[0] < 127 {
-        let cur = get_local<str>(mut app, field.clone(), "")
-        return set_local<str>(mut app, field, "$cur$key")
+        return replace_selection(mut app, field, cur, sel, key)
     }
     false
+}
+
+pub fn apply_text_input(mut app: bloodui.App, key: str, text_input: str) -> bool {
+    apply_text_input_with_mods(mut app, key, text_input, false)
 }
 
 @derive(std.Json)
@@ -805,10 +1448,26 @@ pub struct ImageDraw {
 }
 
 @derive(std.Json)
+pub struct InputA11y {
+    pub field: str
+    pub value: str
+    pub placeholder: str
+    pub multiline: bool
+    pub focused: bool
+    pub sel_start: u64
+    pub sel_end: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(std.Json)
 pub struct Draw {
     pub quads: Vec<Box>
     pub texts: Vec<Label>
     pub images: Vec<ImageDraw> = []
+    pub inputs: Vec<InputA11y> = []
 }
 
 pub fn draw_list(commands: Vec<bloodui.PaintCommand>) -> Draw {
@@ -953,6 +1612,10 @@ pub struct ClientRequest {
     pub scroll: Vec<f32> = []
     pub copy_requested: bool = false
     pub auth: Option<Auth> = .None
+    pub shift: bool = false
+    pub select_all: bool = false
+    pub cut_requested: bool = false
+    pub drag: Vec<f32> = []
 }
 
 @derive(std.Json)
@@ -1058,6 +1721,7 @@ priv fn paint(
             wanted_presence: [],
             images: [],
             scroll_regions: [],
+            text_inputs: [],
             viewport_width: vp_w,
             viewport_height: vp_h,
             auth: req.auth.clone(),
@@ -1065,6 +1729,7 @@ priv fn paint(
         let root_div = view(mut view_cx)
         let image_slots = view_cx.images.clone()
         let scroll_regions = view_cx.scroll_regions.clone()
+        let raw_text_inputs = view_cx.text_inputs.clone()
         cx.app.set_global(ScrollRegionsGlobal { regions: scroll_regions.clone() })?
         cx.update_window(window, |mut w| {
             for slot in image_slots {
@@ -1078,7 +1743,12 @@ priv fn paint(
             }
         })?
         let frame = cx.render_window(window, move root_div)?
-        if req.click.len() == 2 {
+        let text_inputs = resolve_text_input_regions(raw_text_inputs, frame.hitboxes)
+        cx.app.set_global(TextInputRegionsGlobal { regions: text_inputs.clone() })?
+        if req.drag.len() == 4 {
+            let _ = apply_text_drag(mut cx.app, text_inputs, req.drag[0], req.drag[1], req.drag[2], req.drag[3], req.shift)
+        } else if req.click.len() == 2 {
+            let _ = apply_text_click(mut cx.app, text_inputs, req.click[0], req.click[1], req.shift)
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
         }
         if req.scroll.len() == 4 {
@@ -1091,6 +1761,12 @@ priv fn paint(
             )?
             let _ = apply_scroll(mut cx.app, scroll_regions, "", req.scroll[2], req.scroll[3])
         }
+        if req.select_all {
+            let _ = apply_select_all(mut cx.app)
+        }
+        if req.cut_requested {
+            let _ = apply_clipboard_cut(mut cx.app)
+        }
         if req.copy_requested {
             let _ = apply_clipboard_copy(mut cx.app)
         }
@@ -1098,7 +1774,7 @@ priv fn paint(
             let _ = apply_clipboard_paste(mut cx.app, req.paste_text)
         }
         let text_handled = if req.pressed != "" || req.text_input != "" {
-            apply_text_input(mut cx.app, req.pressed, req.text_input)
+            apply_text_input_with_mods(mut cx.app, req.pressed, req.text_input, req.shift)
         } else {
             false
         }
@@ -1134,6 +1810,26 @@ priv fn paint(
             draw_list(frame.commands)
         } else {
             batch_draw
+        }
+        let active_focus = focused_input(mut cx.app)
+        for ti in text_inputs {
+            let val = get_local<str>(mut cx.app, ti.field.clone(), "")
+            let sel = get_selection(mut cx.app, ti.field, val)
+            let lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
+            let hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
+            final_draw.inputs.push(InputA11y {
+                field: ti.field.clone(),
+                value: if ti.field.contains("password") { "" } else { val },
+                placeholder: ti.placeholder.clone(),
+                multiline: ti.multiline,
+                focused: active_focus == ti.field,
+                sel_start: lo,
+                sel_end: hi,
+                x: ti.x,
+                y: ti.y,
+                w: ti.width,
+                h: ti.height,
+            })
         }
         PaintResult {
             wanted,

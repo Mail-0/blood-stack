@@ -161,3 +161,266 @@ test "AuthAction.OAuth serializes and deserializes cleanly" {
     let decoded: Option<stack.AuthAction> = try { std.json.decode<stack.AuthAction>(encoded)? }
     assert decoded is .Some(.OAuth { provider }) && provider == "github"
 }
+
+priv fn editor_view(mut cx: stack.ViewContext) -> bloodui.Div {
+    bloodui.div()
+        .size(.Px(320.0), .Px(240.0))
+        .child(cx.textarea("body", "body", "Write here...", 140.0, 100.0))
+}
+
+priv fn local_str(entries: Vec<stack.LocalEntry>, key: str) -> str {
+    for entry in entries {
+        if entry.key == key {
+            let decoded: Option<str> = try { std.json.decode<str>(entry.value.clone())? }
+            if decoded is .Some(v) { return v }
+        }
+    }
+    ""
+}
+
+priv fn local_sel(entries: Vec<stack.LocalEntry>, field: str) -> stack.TextSelection {
+    let key = "__sel:$field"
+    for entry in entries {
+        if entry.key == key {
+            let decoded: Option<stack.TextSelection> = try { std.json.decode<stack.TextSelection>(entry.value.clone())? }
+            if decoded is .Some(v) { return v }
+        }
+    }
+    stack.TextSelection {}
+}
+
+test "multiline textarea supports wrapping, Enter, cursor movement, selection, cut, copy, paste, click, and drag" {
+    let wrapped = stack.wrap_text_lines("hello world\nsecond", 8)
+    assert wrapped.len() == 3
+    assert stack.slice_utf8("hello world\nsecond", wrapped[0].start, wrapped[0].end) == "hello"
+    assert stack.slice_utf8("hello world\nsecond", wrapped[1].start, wrapped[1].end) == "world"
+    assert stack.slice_utf8("hello world\nsecond", wrapped[2].start, wrapped[2].end) == "second"
+
+    let r0 = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            click: [12.0, 12.0],
+            pressed: "",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert r0.ok
+    assert r0.draw.inputs.len() == 1
+    assert r0.draw.inputs[0].field == "body"
+    assert r0.draw.inputs[0].multiline
+    assert r0.draw.inputs[0].focused
+    assert local_str(r0.local, "__focus") == "body"
+
+    let r1 = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r0.local,
+            click: [],
+            pressed: "",
+            text_input: "line1",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_str(r1.local, "body") == "line1"
+
+    let r2 = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r1.local,
+            click: [],
+            pressed: "Enter",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_str(r2.local, "body") == "line1\n"
+
+    let r3 = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r2.local,
+            click: [],
+            pressed: "",
+            text_input: "line2",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_str(r3.local, "body") == "line1\nline2"
+
+    let r_up = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r3.local,
+            click: [],
+            pressed: "ArrowUp",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_sel(r_up.local, "body").head == 5
+
+    let r_home = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_up.local,
+            click: [],
+            pressed: "Home",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_sel(r_home.local, "body").head == 0
+
+    let r_shift_right = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_home.local,
+            click: [],
+            pressed: "ArrowRight",
+            shift: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    let r_shift_right2 = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_shift_right.local,
+            click: [],
+            pressed: "ArrowRight",
+            shift: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_sel(r_shift_right2.local, "body").anchor == 0
+    assert local_sel(r_shift_right2.local, "body").head == 2
+
+    let r_copy_sel = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_shift_right2.local.clone(),
+            click: [],
+            pressed: "",
+            copy_requested: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    assert r_copy_sel.clipboard_copy is .Some(copied) && copied == "li"
+
+    let r_paste_replace = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_shift_right2.local,
+            click: [],
+            pressed: "",
+            paste_text: "LI",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_str(r_paste_replace.local, "body") == "LIne1\nline2"
+
+    let r_drag = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_paste_replace.local,
+            click: [],
+            pressed: "",
+            drag: [8.0, 12.0, 29.0, 12.0],
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_sel(r_drag.local, "body").anchor == 0
+    assert local_sel(r_drag.local, "body").head == 3
+
+    let r_cut = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_drag.local,
+            click: [],
+            pressed: "",
+            cut_requested: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    assert r_cut.clipboard_copy is .Some(cut_text) && cut_text == "LIn"
+    assert local_str(r_cut.local, "body") == "e1\nline2"
+
+    let r_cut_empty = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_cut.local,
+            click: [],
+            pressed: "",
+            cut_requested: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    assert r_cut_empty.clipboard_copy is .None
+    assert local_str(r_cut_empty.local, "body") == "e1\nline2"
+
+    let r_all = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_cut_empty.local,
+            click: [],
+            pressed: "",
+            select_all: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_sel(r_all.local, "body").anchor == 0
+    assert local_sel(r_all.local, "body").head == 8
+
+    let r_del_all = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_all.local,
+            click: [],
+            pressed: "Backspace",
+        },
+        editor_view,
+        no_keys,
+    )
+    assert local_str(r_del_all.local, "body") == ""
+}

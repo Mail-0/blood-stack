@@ -49,6 +49,7 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
         .child(bloodui.text(total_label))
         .child(actions)
 
+    let list_w = std.num.max(200.0, cx.viewport_width - 32.0)
     if entries is .Ready(rows) {
         let list = bloodui.div().flex().flex_col().gap(4.0)
         let row_count: f32 = 0.0
@@ -56,10 +57,10 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
             list = list.child(bloodui.text("#${row.id} ${row.source_actor}: ${row.summary}"))
             row_count += 1.0
         }
-        let list_w = std.num.max(200.0, cx.viewport_width - 32.0)
-        let list_h = std.num.max(80.0, cx.viewport_height - 140.0)
+        let list_h = std.num.max(60.0, cx.viewport_height - 196.0)
         let content_h = std.num.max(list_h, row_count * 24.0)
         root = root.child(cx.scrollable("audit-entries", list_w, list_h, content_h, move list))
     }
+    root = root.child(cx.textarea("audit-notes", "audit_notes", "Notes...", list_w, 48.0))
     root
 }

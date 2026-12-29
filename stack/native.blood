@@ -507,6 +507,39 @@ priv fn load_scroll_regions(mut app: bloodui.App) -> Vec<ScrollRegion> {
     loaded ?? []
 }
 
+priv fn load_text_input_regions(mut app: bloodui.App) -> Vec<TextInputRegion> {
+    let loaded: Option<Vec<TextInputRegion>> = try {
+        app.update_global<TextInputRegionsGlobal, Vec<TextInputRegion>>({ (mut ti: TextInputRegionsGlobal, mut _: bloodui.App) -> Vec<TextInputRegion> => ti.regions.clone() })?
+    }
+    loaded ?? []
+}
+
+@derive(Copy)
+priv struct NativeDragState {
+    pub active: bool = false
+    pub start_x: f32 = 0.0
+    pub start_y: f32 = 0.0
+}
+
+impl bloodui.Global for NativeDragState {
+    fn key() -> str { "stack.native_drag" }
+}
+
+priv fn set_native_drag(mut app: bloodui.App, active: bool, start_x: f32, start_y: f32) {
+    let _: Option<()> = try {
+        app.set_global(NativeDragState { active, start_x, start_y })?
+    }
+}
+
+priv fn get_native_drag(mut app: bloodui.App) -> NativeDragState {
+    let loaded: Option<NativeDragState> = try {
+        app.update_global<NativeDragState, NativeDragState>({ (mut st: NativeDragState, mut _: bloodui.App) -> NativeDragState =>
+            NativeDragState { active: st.active, start_x: st.start_x, start_y: st.start_y }
+        })?
+    }
+    loaded ?? NativeDragState {}
+}
+
 priv fn pump(
     mut native: bloodui.NativeApp,
     window: bloodui.WindowId,
@@ -518,13 +551,35 @@ priv fn pump(
         for event in native.poll_events(window, 16)? {
             input.active = true
             if event is .Close { input.open = false }
+            if event is .Focus(false) {
+                set_native_drag(mut native.app, false, 0.0, 0.0)
+            }
+            if event is .Mouse(.Down(down)) && down.button == .Left {
+                let regions = load_text_input_regions(mut native.app)
+                let hit = apply_text_click(mut native.app, regions, down.position.x.value, down.position.y.value, down.modifiers.shift)
+                set_native_drag(mut native.app, hit, down.position.x.value, down.position.y.value)
+            }
+            if event is .Mouse(.Move(mv)) {
+                let drag = get_native_drag(mut native.app)
+                if drag.active && mv.pressed_button == .Some(.Left) {
+                    let regions = load_text_input_regions(mut native.app)
+                    let _ = apply_text_drag(mut native.app, regions, drag.start_x, drag.start_y, mv.position.x.value, mv.position.y.value, true)
+                }
+            }
+            if event is .Mouse(.Up(_)) {
+                set_native_drag(mut native.app, false, 0.0, 0.0)
+            }
             if event is .Mouse(.Scroll(scroll)) {
                 let regions = load_scroll_regions(mut native.app)
                 let _ = apply_scroll(mut native.app, regions, "", scroll.delta.x.value, scroll.delta.y.value)
             }
             if event is .KeyDown(down) {
                 let mod_cmd = down.keystroke.modifiers.control || down.keystroke.modifiers.platform
-                if mod_cmd && (down.keystroke.key == "v" || down.keystroke.key == "V") {
+                if mod_cmd && (down.keystroke.key == "a" || down.keystroke.key == "A") {
+                    let _ = apply_select_all(mut native.app)
+                } else if mod_cmd && (down.keystroke.key == "x" || down.keystroke.key == "X") {
+                    let _ = apply_clipboard_cut(mut native.app)
+                } else if mod_cmd && (down.keystroke.key == "v" || down.keystroke.key == "V") {
                     let pasted: Option<str> = native.update_window(window, |mut w| w.read_clipboard())?
                     if pasted is .Some(text) {
                         let _ = apply_clipboard_paste(mut native.app, text)
@@ -533,14 +588,14 @@ priv fn pump(
                     let _ = apply_clipboard_copy(mut native.app)
                 } else {
                     let text = down.keystroke.key_char ?? ""
-                    let handled = apply_text_input(mut native.app, down.keystroke.key, text)
+                    let handled = apply_text_input_with_mods(mut native.app, down.keystroke.key, text, down.keystroke.modifiers.shift)
                     if !handled && keymap(down.keystroke.key, key) is .Some(call) {
                         input.mutations.push(call)
                     }
                 }
             }
             if event is .Ime(.Commit(text)) {
-                let _ = apply_text_input(mut native.app, "", text)
+                let _ = apply_text_input_with_mods(mut native.app, "", text, false)
             }
             let _ = native.dispatch_event(window, event.clone())?
         }
@@ -557,26 +612,6 @@ priv fn pump(
     }
     if pumped is .None { input.open = false }
     input
-}
-
-priv fn fit_text(batches: Vec<bloodui.PrimitiveBatch>) -> Vec<bloodui.PrimitiveBatch> {
-    let fitted: Vec<bloodui.PrimitiveBatch> = []
-    for batch in batches {
-        match batch {
-            .TextRuns(items) => {
-                let runs: Vec<bloodui.TextRun> = []
-                for item in items {
-                    let run = item.clone()
-                    let width = std.num.max(run.bounds.size().width.value, run.text.len().to_f32() * run.font_size.value)
-                    run.bounds = bloodui.Bounds.new(run.bounds.origin(), bloodui.size(bloodui.px(width), run.bounds.size().height))
-                    runs.push(move run)
-                }
-                fitted.push(.TextRuns(move runs))
-            }
-            other => fitted.push(other.clone())
-        }
-    }
-    fitted
 }
 
 priv fn fetch_image_bytes(base: str, token: str, url: str) -> Option<Vec<u8>> needs { http.Client } {
@@ -642,7 +677,7 @@ priv fn present(
     let drawn: Option<()> = try {
         native.app.set_global(QueryCacheGlobal { entries: cache.clone() })?
         native.app.set_global(ScrollRegionsGlobal { regions: scroll_regions_initial })?
-        native.update_window(window, |mut target| {
+        let (wanted_frame, wanted_presence_frame, resolved_text_inputs): (Vec<QuerySub>, Vec<str>, Vec<TextInputRegion>) = native.update_window(window, |mut target| {
             for i in 0..fetched_urls.len() {
                 let url = fetched_urls[i].clone()
                 let bytes = fetched_bytes[i].clone()
@@ -661,16 +696,20 @@ priv fn present(
                 wanted_presence: [],
                 images: [],
                 scroll_regions: [],
+                text_inputs: [],
                 viewport_width: vp.width.value,
                 viewport_height: vp.height.value,
                 auth: auth.clone(),
             }
             let frame = target.window.render(view(mut render_cx))?
+            let resolved = resolve_text_input_regions(render_cx.text_inputs, frame.hitboxes)
             let ViewContext { wanted, wanted_presence, .. } = move render_cx
-            for item in wanted { wanted_out.push(item.clone()) }
-            for room in wanted_presence { wanted_presence_out.push(room.clone()) }
-            let _ = target.present(bloodui.compile_frame(fit_text(frame.batches), target.window.scale_factor()))
+            let _ = target.present(bloodui.compile_frame(frame.batches, target.window.scale_factor()))
+            (wanted, wanted_presence, resolved)
         })?
+        for item in wanted_frame { wanted_out.push(item.clone()) }
+        for room in wanted_presence_frame { wanted_presence_out.push(room.clone()) }
+        native.app.set_global(TextInputRegionsGlobal { regions: resolved_text_inputs })?
     }
     if drawn is .None { return .None }
     .Some((wanted_out, wanted_presence_out))

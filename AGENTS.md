@@ -96,7 +96,7 @@ Dynamic routes live under `app/routes/` using bracket segments such as `app/rout
 | http actions | `action_<name>(mut ctx: stack.ActionContext[, args])` | outbound `ctx.http.fetch` / `get` / `post` outside deterministic mutations, with `ctx.actors` and `ctx.storage` via `POST /api/action/{actor}/{key}/{action}` | |
 | storage | `ctx.storage` + `/api/storage` | local disk (`.stack-storage/` / `STACK_STORAGE_DIR`) in dev, S3/R2-compatible (`STACK_S3_BUCKET` / `S3_BUCKET`) in prod | signed direct-upload URLs |
 | deploy | `bun run deploy` (`cli/deploy.ts`) | production validation, Cloudflare Containers/Workers (`wrangler`) deploy, Docker build/push, Railway and Rivet Cloud managed-pool deploys, Rivet runner registration, live `/health` + `/api/sync` smoke checks, `--dry-run` and `--json` | |
-| web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, `cx.image(url, w, h, alt)` image rendering on web and native BloodUI, `cx.scrollable` / `scrollable_xy` containers with clip masks and wheel/touch scroll sync, clipboard copy/paste on web + native inputs, mobile touch tap/scroll gestures, IME composition/text input, semantic `#a11y-tree` mirror | rich text editing |
+| web UI | `web/client.js` + `web/index.html` | responsive `ResizeObserver` + `devicePixelRatio` canvas, `cx.image(url, w, h, alt)` image rendering on web and native BloodUI, `cx.scrollable` / `scrollable_xy` containers with clip masks and wheel/touch scroll sync, `cx.text_input` / `cx.textarea` single-line and multi-line text editing (Enter/newlines, line wrapping, arrow/Home/End/click cursor movement, Shift+arrow and drag selection, Ctrl/Cmd+A, copy/cut/paste replacing selection) on web + native, mobile touch tap/scroll gestures, IME composition/text input, semantic `#a11y-tree` mirror | |
 | dashboard | `/_stack` + `/_stack/api/*` (`host/dashboard.ts`, `web/dashboard.html`) | live actors, routes, migrations, SQLite table browser + read-only query runner per actor key, scheduled jobs + crons, active `/api/sync` subscriptions/read-sets/invalidations/mutations and live presence rooms/peers; disabled in `STACK_PROD=1` unless `STACK_DASHBOARD=1` with admin auth | |
 | scaffolding | `blood-stack init <dir>` (`cli/init.ts`, `package.json` `bin`/`exports`) | installable `blood-stack` package/CLI; scaffolds standalone app with `package.json` dependency runnable from any external directory via `init`/`dev`/`build`/`check`/`test`/`deploy` | |
 | diagnostics | compiler, WASM, and HTTP host | structured JSON `Diagnostic` across `blood check --json`, WASM responses, deploy checks, and Rivet/HTTP errors | |
@@ -110,7 +110,7 @@ Rules:
 
 ## Current limits
 
-- Text size on web is fixed at 14px. Native widens text boxes because BloodUI's measurements are narrower than the native font.
+- Text size on web is fixed at 14px.
 
 ## Code rules
 
