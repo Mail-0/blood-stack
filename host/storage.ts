@@ -255,15 +255,16 @@ export function createS3StorageBackend(options: S3StorageOptions): StorageBacken
       if (!isValidBlobId(id)) return null
       const file = s3.file(objectKey(id))
       if (!(await file.exists())) return null
+      const stat = await file.stat()
+      if (stat.size > maxBytes) {
+        throw new Error(`blob exceeds max size of ${maxBytes} bytes`)
+      }
       const bytes = new Uint8Array(await file.arrayBuffer())
-      let contentType = 'application/octet-stream'
+      let contentType = stat.type || 'application/octet-stream'
       const mf = s3.file(metaKey(id))
       if (await mf.exists()) {
         const meta = (await mf.json()) as StoredBlobMeta
         if (meta.contentType) contentType = meta.contentType
-      } else {
-        const stat = await file.stat()
-        if (stat.type) contentType = stat.type
       }
       return { bytes, contentType, size: bytes.byteLength }
     },
