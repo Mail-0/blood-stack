@@ -264,6 +264,15 @@ function pointInInput(x, y) {
   return lastDrawInputs.find((inp) => x >= inp.x && x <= inp.x + inp.w && y >= inp.y && y <= inp.y + inp.h) ?? null
 }
 
+const utf8Encoder = new TextEncoder()
+const utf8Decoder = new TextDecoder()
+
+function utf8OffsetToUtf16(str, byteOffset) {
+  const bytes = utf8Encoder.encode(str)
+  const clamped = Math.max(0, Math.min(byteOffset, bytes.length))
+  return utf8Decoder.decode(bytes.subarray(0, clamped)).length
+}
+
 let restoringA11yFocus = false
 
 function syncMirroredInput(nextVal) {
@@ -377,8 +386,8 @@ function syncA11yTree(quads, texts, images = [], inputs = []) {
     if (target) {
       restoringA11yFocus = true
       target.focus({ preventScroll: true })
-      const s = Number(target.dataset.selectionStart ?? 0)
-      const e = Number(target.dataset.selectionEnd ?? s)
+      const s = utf8OffsetToUtf16(target.value, Number(target.dataset.selectionStart ?? 0))
+      const e = utf8OffsetToUtf16(target.value, Number(target.dataset.selectionEnd ?? 0))
       if (typeof target.setSelectionRange === 'function') {
         try {
           target.setSelectionRange(s, e)
