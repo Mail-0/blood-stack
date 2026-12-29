@@ -1022,15 +1022,10 @@ pub fn apply_clipboard_cut(mut app: bloodui.App) -> bool {
     let sel = get_selection(mut app, field, value)
     let lo = if sel.anchor <= sel.head { sel.anchor } else { sel.head }
     let hi = if sel.anchor <= sel.head { sel.head } else { sel.anchor }
-    if lo < hi {
-        let copied = slice_utf8(value, lo, hi)
-        let _ = copy_to_clipboard(mut app, copied)
-        return replace_selection(mut app, field, value, sel, "")
-    }
-    let _ = copy_to_clipboard(mut app, value)
-    let a = set_local<str>(mut app, field.clone(), "")
-    let b = set_selection(mut app, field, TextSelection { anchor: 0, head: 0 })
-    a || b
+    if lo >= hi { return false }
+    let copied = slice_utf8(value, lo, hi)
+    let _ = copy_to_clipboard(mut app, copied)
+    replace_selection(mut app, field, value, sel, "")
 }
 
 pub fn apply_clipboard_paste(mut app: bloodui.App, text: str) -> bool {

@@ -378,12 +378,28 @@ test "multiline textarea supports wrapping, Enter, cursor movement, selection, c
     assert r_cut.clipboard_copy is .Some(cut_text) && cut_text == "LIn"
     assert local_str(r_cut.local, "body") == "e1\nline2"
 
-    let r_all = stack.run_route(
+    let r_cut_empty = stack.run_route(
         stack.ClientRequest {
             path: "/",
             key: "main",
             cache: [],
             local: r_cut.local,
+            click: [],
+            pressed: "",
+            cut_requested: true,
+        },
+        editor_view,
+        no_keys,
+    )
+    assert r_cut_empty.clipboard_copy is .None
+    assert local_str(r_cut_empty.local, "body") == "e1\nline2"
+
+    let r_all = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: r_cut_empty.local,
             click: [],
             pressed: "",
             select_all: true,
