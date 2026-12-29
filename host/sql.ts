@@ -161,16 +161,17 @@ export function translateMigrationForPostgres(stmt: string): string | null {
 }
 
 export function actorSchemaName(actor: string, actorKey: string, explicitSchema?: string): string {
+  let prefix = 'stack'
   if (explicitSchema && explicitSchema.trim()) {
     const cleaned = explicitSchema.trim()
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(cleaned)) {
       throw new Error(`invalid STACK_DATABASE_SCHEMA identifier: ${cleaned}`)
     }
-    return cleaned
+    prefix = cleaned.slice(0, 24)
   }
   const safeActor = actor.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 24) || 'actor'
   const hash = createHash('sha256').update(`${actor}:${actorKey}`).digest('hex').slice(0, 12)
-  return `stack_${safeActor}_${hash}`
+  return `${prefix}_${safeActor}_${hash}`
 }
 
 async function applyTrackedMigrations(conn: SqlConnection, migrations: SqlMigration[]): Promise<void> {
