@@ -667,6 +667,7 @@ canvas.addEventListener('mousedown', (event) => {
   const hit = pointInInput(x, y)
   pointerDrag = { startX: x, startY: y, active: Boolean(hit), moved: false }
   if (hit) {
+    event.preventDefault()
     skipNextClick = true
     if (imeInput) imeInput.focus({ preventScroll: true })
     void input([x, y], '', '', [], false, '', { shift: event.shiftKey })
