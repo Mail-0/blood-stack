@@ -98,8 +98,26 @@ describe('standalone blood-stack package distribution & external project DX', ()
     expect(existsSync(join(appDir, 'gen/client.wasm'))).toBe(true)
     expect(existsSync(join(appDir, 'gen/native'))).toBe(true)
 
-    const deployRes = await runCmd(
+    const blockedDeployRes = await runCmd(
       [binPath, 'deploy', '--dry-run', '--target', 'cloudflare', '--json'],
+      appDir,
+      {
+        RIVET_CLOUD_TOKEN: 'cloud_test_token',
+        STACK_AUTH_TOKEN: 'external-prod-token',
+        CLOUDFLARE_API_TOKEN: 'cf-test-token',
+        CLOUDFLARE_ACCOUNT_ID: '397b3b4fac213b9b382d0f1fafdbb215',
+      },
+    )
+    expect(blockedDeployRes.code).toBe(1)
+    const blockedJson = JSON.parse(blockedDeployRes.stdout.trim()) as {
+      ok: boolean
+      diagnostics: { code: string }[]
+    }
+    expect(blockedJson.ok).toBe(false)
+    expect(blockedJson.diagnostics.some((d) => d.code === 'local_blood_stack_dependency')).toBe(true)
+
+    const deployRes = await runCmd(
+      [binPath, 'deploy', '--dry-run', '--allow-local', '--target', 'cloudflare', '--json'],
       appDir,
       {
         RIVET_CLOUD_TOKEN: 'cloud_test_token',

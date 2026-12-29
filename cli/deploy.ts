@@ -180,6 +180,33 @@ function isExternalProject(projectRoot: string): boolean {
   return rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel)
 }
 
+function findOutOfContextBloodStackSpec(projectRoot: string): string | null {
+  const pkgPath = join(projectRoot, 'package.json')
+  if (!existsSync(pkgPath)) return null
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    const spec = pkg.dependencies?.['blood-stack'] ?? pkg.devDependencies?.['blood-stack']
+    if (typeof spec !== 'string') return null
+    const rawPath = spec.startsWith('file:')
+      ? spec.slice('file:'.length)
+      : spec.startsWith('link:')
+        ? spec.slice('link:'.length)
+        : spec.startsWith('.') || spec.startsWith('/')
+          ? spec
+          : null
+    if (!rawPath) return null
+    const resolvedTarget = resolve(projectRoot, rawPath)
+    const rel = relative(projectRoot, resolvedTarget).replaceAll('\\', '/')
+    if (rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) {
+      return spec
+    }
+  } catch {}
+  return null
+}
+
 export function generateDockerfile(projectRoot = root): string {
   if (isExternalProject(projectRoot)) {
     const hasLockfile = existsSync(join(projectRoot, 'bun.lock'))
@@ -1493,6 +1520,21 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
 
   if (target === 'docker' && !image) {
     diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target docker'))
+  }
+
+  if ((target === 'cloudflare' || target === 'docker') && !allowLocal) {
+    const deployProjectRoot = deps.projectRoot ?? root
+    if (isExternalProject(deployProjectRoot)) {
+      const localSpec = findOutOfContextBloodStackSpec(deployProjectRoot)
+      if (localSpec) {
+        diagnostics.push(
+          makeDiag(
+            'local_blood_stack_dependency',
+            `package.json depends on local blood-stack "${localSpec}" outside the container build context; switch to a published version or pass --allow-local for local dry-runs`,
+          ),
+        )
+      }
+    }
   }
 
   if (target === 'cloudflare') {
