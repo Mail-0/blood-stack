@@ -417,7 +417,7 @@ priv fn pump(
                 let drag = get_native_drag(mut native.app)
                 if drag.active && mv.pressed_button == .Some(.Left) {
                     let regions = load_text_input_regions(mut native.app)
-                    let _ = apply_text_drag(mut native.app, regions, drag.start_x, drag.start_y, mv.position.x.value, mv.position.y.value)
+                    let _ = apply_text_drag(mut native.app, regions, drag.start_x, drag.start_y, mv.position.x.value, mv.position.y.value, true)
                 }
             }
             if event is .Mouse(.Up(_)) {

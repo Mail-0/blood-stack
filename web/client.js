@@ -686,6 +686,7 @@ window.addEventListener('mousemove', (event) => {
   }
   if (pointerDrag.moved) {
     void input([], '', '', [], false, '', {
+      shift: true,
       drag: [pointerDrag.startX, pointerDrag.startY, curX, curY],
     })
   }

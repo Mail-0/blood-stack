@@ -1098,6 +1098,7 @@ pub fn apply_text_drag(
     start_y: f32,
     cur_x: f32,
     cur_y: f32,
+    preserve_anchor: bool,
 ) -> bool {
     for ti in regions {
         if start_x >= ti.x && start_x <= ti.x + ti.width && start_y >= ti.y && start_y <= ti.y + ti.height {
@@ -1105,15 +1106,19 @@ pub fn apply_text_drag(
             let _ = set_local<str>(mut app, "__focus", ti.field.clone())
             let _ = set_input_multiline(mut app, ti.field, ti.multiline)
             let value = get_local<str>(mut app, ti.field.clone(), "")
+            let cur_sel = get_selection(mut app, ti.field, value)
             let scroll_y = if prev_focus == ti.field && ti.multiline {
-                let cur_sel = get_selection(mut app, ti.field, value)
                 let lines = wrap_text_lines(value, max_chars_for_region(ti))
                 let (caret_row, _) = line_and_col_for_offset(value, lines, cur_sel.head)
                 text_input_scroll_y(ti, caret_row, lines.len())
             } else {
                 0.0
             }
-            let anchor = offset_for_point_scrolled(value, ti, start_x, start_y, scroll_y)
+            let anchor = if preserve_anchor && prev_focus == ti.field {
+                cur_sel.anchor
+            } else {
+                offset_for_point_scrolled(value, ti, start_x, start_y, scroll_y)
+            }
             let head = offset_for_point_scrolled(value, ti, cur_x, cur_y, scroll_y)
             let _ = set_selection(mut app, ti.field, TextSelection { anchor, head })
             return true
@@ -1621,7 +1626,7 @@ priv fn paint(
         let text_inputs = resolve_text_input_regions(raw_text_inputs, frame.hitboxes)
         cx.app.set_global(TextInputRegionsGlobal { regions: text_inputs.clone() })?
         if req.drag.len() == 4 {
-            let _ = apply_text_drag(mut cx.app, text_inputs, req.drag[0], req.drag[1], req.drag[2], req.drag[3])
+            let _ = apply_text_drag(mut cx.app, text_inputs, req.drag[0], req.drag[1], req.drag[2], req.drag[3], req.shift)
         } else if req.click.len() == 2 {
             let _ = apply_text_click(mut cx.app, text_inputs, req.click[0], req.click[1], req.shift)
             let _ = cx.simulate_click(window, bloodui.point(bloodui.px(req.click[0]), bloodui.px(req.click[1])))?
