@@ -136,7 +136,6 @@ const MANAGED_CLOUDFLARE_SECRET_KEYS = new Set([
   'STACK_USERS',
   ...OAUTH_ENV_KEYS,
   ...STORAGE_ENV_KEYS,
-  ...DATABASE_ENV_KEYS,
 ])
 
 function makeDiag(code: string, message: string): Diagnostic {
