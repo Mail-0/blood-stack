@@ -442,6 +442,12 @@ function blobPublicUrl(id: string): string {
   return formatBlobPublicUrl(STORAGE_PUBLIC_URL, id)
 }
 
+async function resolveReadableBlobUrl(id: string, fallbackUrl: string): Promise<string> {
+  if (!STORAGE_REQUIRE_SIGNED_GET) return fallbackUrl
+  const signed = await storageBackend.getSignedUrl(id)
+  return signed ? signed.url : fallbackUrl
+}
+
 async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array | null> {
   const clHeader = request.headers.get('content-length')
   if (clHeader !== null) {
@@ -520,11 +526,12 @@ async function executeStorageOp(op: StorageOp, readOnly: boolean, owner = ''): P
           ? new Uint8Array(Buffer.from(op.data ?? '', 'base64'))
           : new TextEncoder().encode(op.data ?? '')
       const stored = await storageBackend.put(op.content_type || 'application/octet-stream', bytes, owner)
+      const url = await resolveReadableBlobUrl(stored.id, stored.url)
       return emptyResult({
         ok: true,
         found: true,
         id: stored.id,
-        url: stored.url,
+        url,
         content_type: stored.contentType,
         size: stored.size,
       })
@@ -535,11 +542,12 @@ async function executeStorageOp(op: StorageOp, readOnly: boolean, owner = ''): P
       if (!blob) {
         return emptyResult({ ok: true, found: false, id })
       }
+      const url = await resolveReadableBlobUrl(id, blobPublicUrl(id))
       return emptyResult({
         ok: true,
         found: true,
         id,
-        url: blobPublicUrl(id),
+        url,
         content_type: blob.contentType,
         data_base64: Buffer.from(blob.bytes).toString('base64'),
         size: blob.size,
@@ -551,11 +559,12 @@ async function executeStorageOp(op: StorageOp, readOnly: boolean, owner = ''): P
       if (!info) {
         return emptyResult({ ok: true, found: false, id })
       }
+      const url = await resolveReadableBlobUrl(id, info.url)
       return emptyResult({
         ok: true,
         found: true,
         id,
-        url: info.url,
+        url,
         content_type: info.contentType,
         size: info.size,
       })
@@ -2495,8 +2504,9 @@ Bun.serve<WsData, never>({
       try {
         const owner = verifySession(credential)?.user_id ?? ''
         const stored = await storageBackend.put(contentType, bytes, owner)
+        const readableUrl = await resolveReadableBlobUrl(stored.id, stored.url)
         return Response.json(
-          { id: stored.id, url: stored.url, content_type: stored.contentType, size: stored.size },
+          { id: stored.id, url: readableUrl, content_type: stored.contentType, size: stored.size },
           { status: 201 },
         )
       } catch (err) {
@@ -2586,8 +2596,9 @@ Bun.serve<WsData, never>({
       }
       try {
         const stored = await storageBackend.putWithId(id, signedCt || 'application/octet-stream', bytes, signedOwner)
+        const readableUrl = await resolveReadableBlobUrl(stored.id, stored.url)
         return Response.json(
-          { id: stored.id, url: stored.url, content_type: stored.contentType, size: stored.size },
+          { id: stored.id, url: readableUrl, content_type: stored.contentType, size: stored.size },
           { status: 201 },
         )
       } catch (err) {
