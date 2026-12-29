@@ -38,7 +38,7 @@ priv fn focus_draft_title(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool
 }
 
 priv fn focus_draft_body(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
-    stack.focus_input(mut app, "draft_body")
+    stack.focus_multiline_input(mut app, "draft_body")
 }
 
 priv fn focus_search(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {

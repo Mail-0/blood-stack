@@ -40,7 +40,7 @@ priv fn focus_edit_body(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let board_key = stack.route_key(mut app)
     let id = stack.route_param_or(mut app, "id", "")
     ensure_base_rev(mut app, board_key, id)
-    stack.focus_input(mut app, body_key(id))
+    stack.focus_multiline_input(mut app, body_key(id))
 }
 
 priv fn load_from_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
