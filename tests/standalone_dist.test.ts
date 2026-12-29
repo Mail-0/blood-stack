@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { startEngine, startHost } from '../cli/stack'
+import { resolveEngineName, startEngine, startHost } from '../cli/stack'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
 const ports = { engine: 6460, runner: 6461, gateway: 8808 }
@@ -32,6 +32,17 @@ describe('standalone blood-stack package distribution & external project DX', ()
 
   afterAll(() => {
     rmSync(tempRoot, { recursive: true, force: true })
+  })
+
+  test('resolveEngineName isolates engine containers by project dir and port override', () => {
+    expect(resolveEngineName('blood-stack-dev', frameworkRoot, 6420, 6420)).toBe('blood-stack-dev')
+    expect(resolveEngineName('blood-stack-dev', frameworkRoot, 6499, 6420)).toBe('blood-stack-dev-6499')
+    const appA = resolveEngineName('blood-stack-dev', join(tempRoot, 'app-a'), 6420, 6420)
+    const appB = resolveEngineName('blood-stack-dev', join(tempRoot, 'app-b'), 6420, 6420)
+    expect(appA).not.toBe('blood-stack-dev')
+    expect(appA).not.toBe(appB)
+    expect(resolveEngineName('blood-stack-dev', join(tempRoot, 'app-a'), 6499, 6420)).toBe(`${appA}-6499`)
+    expect(resolveEngineName('blood-stack-dev', join(tempRoot, 'app-a'), 6499, 6420, 'custom-eng')).toBe('custom-eng')
   })
 
   test('scaffolds, installs blood-stack as dependency, checks, builds, tests, deploys (dry-run), and runs from an external directory', async () => {

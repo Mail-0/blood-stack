@@ -768,6 +768,23 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
   throw new Error('host did not become healthy')
 }
 
+export function resolveEngineName(
+  baseName: string,
+  projectDir: string,
+  enginePort: number,
+  defaultPort: number,
+  explicitName?: string,
+): string {
+  if (explicitName && explicitName.trim()) return explicitName.trim()
+  const resolved = resolve(projectDir)
+  const projectSuffix =
+    resolved === frameworkRoot
+      ? ''
+      : `-${new Bun.CryptoHasher('sha256').update(resolved).digest('hex').slice(0, 8)}`
+  const portSuffix = enginePort === defaultPort ? '' : `-${enginePort}`
+  return `${baseName}${projectSuffix}${portSuffix}`
+}
+
 async function runDev(jsonMode: boolean) {
   const ports = {
     engine: Number(process.env.STACK_ENGINE_PORT ?? 6420),
@@ -782,7 +799,8 @@ async function runDev(jsonMode: boolean) {
   }
   const initial = await buildWasm(jsonMode)
   if (!initial.ok) throw new Error('initial wasm build failed')
-  await startEngine('blood-stack-dev', ports.engine)
+  const engineName = resolveEngineName('blood-stack-dev', root, ports.engine, 6420, process.env.STACK_ENGINE_NAME)
+  await startEngine(engineName, ports.engine)
   const hostExtra: Record<string, string> = jsonMode ? { STACK_DEV: '1', STACK_JSON: '1' } : { STACK_DEV: '1' }
   let current = await startHost(ports, hostExtra)
   if (jsonMode) {
@@ -1132,7 +1150,13 @@ async function main(args: string[]) {
       runner: Number(process.env.STACK_TEST_RUNNER_PORT ?? 6441),
       gateway: Number(process.env.STACK_TEST_PORT ?? 8788),
     }
-    const engineName = process.env.STACK_TEST_ENGINE_NAME ?? 'blood-stack-test'
+    const engineName = resolveEngineName(
+      'blood-stack-test',
+      root,
+      testPorts.engine,
+      6440,
+      process.env.STACK_TEST_ENGINE_NAME,
+    )
     await startEngine(engineName, testPorts.engine)
     const { url, child } = await startHost(testPorts, { STACK_DISABLE_CRONS: '1' })
     try {
