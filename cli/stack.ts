@@ -715,6 +715,16 @@ async function buildNative(jsonMode = false): Promise<{ ok: boolean; diagnostics
 
 export async function startEngine(name: string, port: number) {
   const running = Bun.spawnSync(['docker', 'inspect', '-f', '{{.State.Running}}', name]).stdout.toString().trim()
+  if (running !== 'true') {
+    const holders = Bun.spawnSync(['docker', 'ps', '--filter', `publish=${port}`, '--format', '{{.Names}}'])
+      .stdout.toString()
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== name && s.startsWith('blood-stack-'))
+    for (const holder of holders) {
+      await sh(['docker', 'stop', holder])
+    }
+  }
   if (running === 'false') await sh(['docker', 'start', name])
   if (running === '') {
     const dc = 'RIVET__TOPOLOGY__DATACENTERS__DEFAULT'
