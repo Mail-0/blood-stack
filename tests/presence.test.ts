@@ -90,6 +90,7 @@ describe('PresenceHub unit tests', () => {
     boundedHub.syncRooms(a, ['r1', 'r2', 'r3'], 100)
     expect(boundedHub.stats().rooms).toBe(2)
     expect(boundedHub.update(a, 'r1', 'x'.repeat(128), 200)).toBeNull()
+    expect(boundedHub.update(a, 'r1', 'é'.repeat(40), 200)).toBeNull()
 
     const disconnected = hub.disconnect('s2')
     expect(disconnected).toEqual(['room:1'])

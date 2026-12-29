@@ -150,7 +150,7 @@ export class PresenceHub {
     const trimmed = room.trim()
     if (!trimmed) return null
     const encoded = data || '{}'
-    if (encoded.length > this.maxPayloadBytes) return null
+    if (Buffer.byteLength(encoded, 'utf8') > this.maxPayloadBytes) return null
     const subs = this.ensureSocketSet(this.socketSubs, identity.socketId)
     if (!subs.has(trimmed) && subs.size >= this.maxRoomsPerSocket) return null
     subs.add(trimmed)
