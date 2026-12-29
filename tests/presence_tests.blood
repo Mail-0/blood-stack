@@ -1,0 +1,137 @@
+namespace tests.presence
+
+@derive(std.Json, Copy)
+pub struct CursorPresence {
+    pub x: i64
+    pub y: i64
+    pub typing: bool = false
+}
+
+priv fn move_cursor(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.set_presence(mut app, "room:alpha", CursorPresence { x: 42, y: 84, typing: true })
+}
+
+priv fn leave_room(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    stack.leave_presence(mut app, "room:alpha")
+}
+
+priv fn presence_view(mut cx: stack.ViewContext) -> bloodui.Div {
+    let raw_peers = cx.presence_peers("room:alpha")
+    let typed = cx.presence<CursorPresence>("room:alpha")
+    let summary = "peers=${raw_peers.len()} typed=${typed.len()}"
+    let first_cursor = if typed.len() > 0 {
+        "u=${typed[0].user} xy=${typed[0].data.x},${typed[0].data.y} t=${typed[0].data.typing}"
+    } else {
+        "none"
+    }
+    bloodui.div()
+        .size(.Px(320.0), .Px(240.0))
+        .flex()
+        .flex_col()
+        .child(bloodui.text(summary))
+        .child(bloodui.text(first_cursor))
+        .child(
+            bloodui.div()
+                .id(bloodui.ElementId.new("btn-move"))
+                .size(.Px(120.0), .Px(32.0))
+                .on_click(move_cursor)
+                .child(bloodui.text("Move")),
+        )
+        .child(
+            bloodui.div()
+                .id(bloodui.ElementId.new("btn-leave"))
+                .size(.Px(120.0), .Px(32.0))
+                .on_click(leave_room)
+                .child(bloodui.text("Leave")),
+        )
+}
+
+priv fn no_keys(_: str, _: str) -> Option<stack.MutationCall> { .None }
+
+priv fn has_text(draw: stack.Draw, needle: str) -> bool {
+    for label in draw.texts {
+        if label.text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "ViewContext.presence collects wanted_presence and decodes typed peers" {
+    let res = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            presence: [
+                stack.PresenceRoom {
+                    room: "room:alpha",
+                    peers: [
+                        stack.PresencePeer {
+                            client_id: "sync-1",
+                            user: "alice",
+                            user_id: "u1",
+                            data: "{\"x\":10,\"y\":20,\"typing\":true}",
+                            updated_at: 1000,
+                        },
+                        stack.PresencePeer {
+                            client_id: "sync-2",
+                            user: "bob",
+                            user_id: "u2",
+                            data: "{}",
+                            updated_at: 1001,
+                        },
+                    ],
+                },
+            ],
+            click: [],
+            pressed: "",
+        },
+        presence_view,
+        no_keys,
+    )
+    assert res.ok
+    assert res.wanted_presence.len() == 1
+    assert res.wanted_presence[0] == "room:alpha"
+    assert has_text(res.draw, "peers=2 typed=1")
+    assert has_text(res.draw, "u=alice xy=10,20 t=true")
+}
+
+test "set_presence and leave_presence populate ClientResponse outbox" {
+    let res_move = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            presence: [],
+            click: [40.0, 48.0],
+            pressed: "",
+        },
+        presence_view,
+        no_keys,
+    )
+    assert res_move.ok
+    assert res_move.presence_updates.len() == 1
+    assert res_move.presence_updates[0].room == "room:alpha"
+    assert res_move.presence_updates[0].data.contains("\"x\":42")
+    assert res_move.presence_updates[0].data.contains("\"typing\":true")
+
+    let res_leave = stack.run_route(
+        stack.ClientRequest {
+            path: "/",
+            key: "main",
+            cache: [],
+            local: [],
+            presence: [],
+            click: [40.0, 80.0],
+            pressed: "",
+        },
+        presence_view,
+        no_keys,
+    )
+    assert res_leave.ok
+    assert res_leave.presence_leaves.len() == 1
+    assert res_leave.presence_leaves[0] == "room:alpha"
+}

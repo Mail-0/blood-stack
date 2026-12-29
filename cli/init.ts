@@ -5,6 +5,7 @@ export type InitOptions = {
   targetDir: string
   frameworkRoot: string
   packageName?: string
+  bloodStackVersion?: string
   force?: boolean
 }
 
@@ -190,6 +191,14 @@ pub fn query_list(mut ctx: stack.QueryContext<State>) -> Result<Vec<ItemRow>, st
 }
 `
 
+const ITEMS_ACTOR_TESTS_BLOOD = `namespace actors.items_tests
+
+test "items actor initializes empty" {
+    let state = actors.items.init()
+    assert state.count == 0
+}
+`
+
 const INDEX_ROUTE_BLOOD = `namespace routes.index
 
 pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
@@ -260,8 +269,45 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
 }
 `
 
+function resolveBloodStackSpec(frameworkRoot: string, override?: string): string {
+  if (override && override.trim() !== '') return override.trim()
+  const envSpec = process.env.STACK_PACKAGE_SPEC?.trim()
+  if (envSpec) return envSpec
+  const pkgPath = join(frameworkRoot, 'package.json')
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string }
+      if (pkg.version) return `^${pkg.version}`
+    } catch {}
+  }
+  return '^0.1.0'
+}
+
+function buildPackageJson(frameworkRoot: string, packageName: string, versionOverride?: string): string {
+  const npmName = packageName.replace(/_/g, '-')
+  const pkg = {
+    name: npmName,
+    private: true,
+    type: 'module',
+    scripts: {
+      dev: 'blood-stack dev',
+      build: 'blood-stack build',
+      check: 'blood-stack check',
+      test: 'blood-stack test',
+      deploy: 'blood-stack deploy',
+      'db:diff': 'blood-stack db diff',
+      'db:generate': 'blood-stack db generate',
+    },
+    dependencies: {
+      'blood-stack': resolveBloodStackSpec(frameworkRoot, versionOverride),
+    },
+  }
+  return `${JSON.stringify(pkg, null, 2)}\n`
+}
+
 const GITIGNORE = `gen/
 .stack-storage/
+node_modules/
 `
 
 export function scaffoldProject(opts: InitOptions): InitResult {
@@ -291,6 +337,7 @@ export function scaffoldProject(opts: InitOptions): InitResult {
   for (const d of dirs) mkdirSync(d, { recursive: true })
 
   const fileMap: Record<string, string> = {
+    'package.json': buildPackageJson(opts.frameworkRoot, packageName, opts.bloodStackVersion),
     'package.blood': buildPackageBlood(opts.frameworkRoot, packageName),
     '.gitignore': GITIGNORE,
     'app/env.blood': ENV_BLOOD,
@@ -299,6 +346,7 @@ export function scaffoldProject(opts: InitOptions): InitResult {
     'app/db/schema.blood': SCHEMA_BLOOD,
     'app/db/migrations/0001_init.sql': MIGRATION_0001,
     'app/actors/items.blood': ITEMS_ACTOR_BLOOD,
+    'app/actors/items_tests.blood': ITEMS_ACTOR_TESTS_BLOOD,
     'app/routes/index.blood': INDEX_ROUTE_BLOOD,
   }
 

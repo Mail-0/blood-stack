@@ -174,7 +174,40 @@ export function parseImageRef(image: string): { repository: string; tag: string 
   return { repository: image, tag: 'latest' }
 }
 
+function isExternalProject(projectRoot: string): boolean {
+  if (projectRoot === root) return false
+  const rel = relative(root, projectRoot).replaceAll('\\', '/')
+  return rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel)
+}
+
 export function generateDockerfile(projectRoot = root): string {
+  if (isExternalProject(projectRoot)) {
+    const hasLockfile = existsSync(join(projectRoot, 'bun.lock'))
+    const copyPkg = hasLockfile ? 'COPY package.json bun.lock ./' : 'COPY package.json ./'
+    const installFlags = hasLockfile
+      ? '--frozen-lockfile --production --ignore-scripts --no-cache'
+      : '--production --ignore-scripts --no-cache'
+    return `FROM oven/bun:1-slim
+WORKDIR /app
+${copyPkg}
+RUN bun install ${installFlags} \\
+  && rm -rf /root/.bun/install/cache \\
+    node_modules/@rivet-dev/agentos-* \\
+    node_modules/@agentos-software \\
+    node_modules/@rivetkit/engine-cli-* \\
+    node_modules/googleapis \\
+    node_modules/pyodide
+COPY app/db/migrations ./app/db/migrations
+COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
+ENV STACK_PROJECT_DIR=/app
+ENV STACK_PROD=1
+ENV STACK_HOST=0.0.0.0
+ENV STACK_PORT=8787
+ENV STACK_RUNNER_PORT=6421
+EXPOSE 8787 6421
+CMD ["sh", "-c", "export STACK_PORT=\${PORT:-\${STACK_PORT:-8787}}; exec bun node_modules/blood-stack/host/host.ts"]
+`
+  }
   const relProject = projectRoot === root ? '' : relative(root, projectRoot).replaceAll('\\', '/')
   const projectPrefix = relProject && !relProject.startsWith('..') ? `${relProject}/` : ''
   const hasSpaces = /\s/.test(projectPrefix)
@@ -361,7 +394,8 @@ export function generateWranglerConfig(opts: {
 }): string {
   const projectRoot = opts.projectRoot ?? root
   const deployDir = join(projectRoot, 'gen/deploy')
-  const buildContext = relative(deployDir, root).replaceAll('\\', '/') || '.'
+  const contextTarget = isExternalProject(projectRoot) ? projectRoot : root
+  const buildContext = relative(deployDir, contextTarget).replaceAll('\\', '/') || '.'
   const config: Record<string, unknown> = {
     name: opts.workerName,
     ...(opts.accountId ? { account_id: opts.accountId } : {}),
@@ -423,11 +457,15 @@ async function runCommand(
 
 async function buildAndPushDockerImage(
   image: string,
-  opts: { build: boolean; push: boolean; quiet: boolean },
+  opts: { build: boolean; push: boolean; quiet: boolean; projectRoot?: string },
 ): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
   if (opts.build) {
-    const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
+    const projectRoot = opts.projectRoot ?? root
+    const buildCwd = isExternalProject(projectRoot) ? projectRoot : root
+    const dockerfilePath = relative(buildCwd, join(projectRoot, 'gen/deploy/Dockerfile')).replaceAll('\\', '/')
+    const buildRes = await runCommand(['docker', 'build', '-f', dockerfilePath, '-t', image, '.'], {
       quiet: opts.quiet,
+      cwd: buildCwd,
     })
     if (!buildRes.ok) {
       return {
@@ -1459,11 +1497,11 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   if (target === 'cloudflare') {
     const cfProjectRoot = deps.projectRoot ?? root
     const relProject = relative(root, cfProjectRoot).replaceAll('\\', '/')
-    if (relProject.startsWith('..')) {
+    if (relProject.startsWith('..') && !existsSync(join(cfProjectRoot, 'package.json'))) {
       diagnostics.push(
         makeDiag(
           'external_project_dir',
-          `--dir "${cfProjectRoot}" is outside the blood-stack checkout "${root}"; Cloudflare container builds require the project inside the build context`,
+          `--dir "${cfProjectRoot}" is outside the blood-stack checkout "${root}" and has no package.json; add a package.json depending on blood-stack to deploy standalone`,
         ),
       )
     }
@@ -1670,7 +1708,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     const shouldBuildDocker = Boolean(image) && !noBuildImage && (target === 'docker' || target === 'railway' || target === 'rivet-managed')
     const shouldPushDocker = Boolean(image) && !noPush && (shouldBuildDocker || target === 'docker')
     if (shouldBuildDocker || shouldPushDocker) {
-      const dockerRes = await buildAndPushDockerImage(image, { build: shouldBuildDocker, push: shouldPushDocker, quiet: jsonMode })
+      const dockerRes = await buildAndPushDockerImage(image, { build: shouldBuildDocker, push: shouldPushDocker, quiet: jsonMode, projectRoot })
       if (!dockerRes.ok) {
         const result: DeployResult = {
           ok: false,

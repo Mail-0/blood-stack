@@ -33,6 +33,38 @@ pub struct SyncTransition {
     pub updates: Vec<QueryEntry>
 }
 
+@derive(std.Json)
+pub struct SyncPresenceSync {
+    pub op: str
+    pub rooms: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SyncPresenceUpdate {
+    pub op: str
+    pub room: str
+    pub data: str
+}
+
+@derive(std.Json)
+pub struct SyncPresenceLeave {
+    pub op: str
+    pub room: str
+}
+
+@derive(std.Json)
+pub struct SyncPresenceHeartbeat {
+    pub op: str
+    pub rooms: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SyncPresenceMessage {
+    pub op: str
+    pub room: str
+    pub peers: Vec<PresencePeer>
+}
+
 pub enum RouteExit {
     Closed
     Navigate(str)
@@ -157,6 +189,9 @@ pub struct SyncSession {
     pub pending: Vec<PendingOptimistic>
     pub local: Vec<LocalEntry>
     pub active: Vec<QuerySub>
+    pub presence: Vec<PresenceRoom> = []
+    pub active_presence: Vec<str> = []
+    pub last_presence_heartbeat: u64 = 0
     pub token: str = ""
     pub auth: Option<Auth> = .None
     pub loaded_images: Vec<str> = []
@@ -197,6 +232,8 @@ priv fn reconnect_sync(mut session: SyncSession, base: str) -> bool needs { std.
         session.live = .None
         abort_opt_ws(move old)
         session.active.clear()
+        session.active_presence.clear()
+        session.presence.clear()
         return false
     }
     let sync_url = "ws${base.strip_prefix("http") ?? ""}/api/sync?token=${encode_segment(session.token)}"
@@ -208,12 +245,32 @@ priv fn reconnect_sync(mut session: SyncSession, base: str) -> bool needs { std.
     session.live = .Some(move live)
     abort_opt_ws(move old)
     session.active.clear()
+    session.active_presence.clear()
+    session.presence.clear()
     true
 }
 
 pub fn close_sync(move session: SyncSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let SyncSession { live, .. } = move session
     abort_opt_ws(move live)
+}
+
+priv fn send_sync_text(mut session: SyncSession, payload: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let live = move session.live
+    let sent: Option<()> = match move live {
+        .Some(conn) => {
+            let res: Option<()> = try {
+                conn.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+            }
+            session.live = .Some(move conn)
+            res
+        }
+        .None => {
+            session.live = .None
+            .None
+        }
+    }
+    sent is .Some(_)
 }
 
 priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -229,22 +286,74 @@ priv fn sync_subscriptions(mut session: SyncSession, wanted: Vec<QuerySub>) -> b
     }
     if add.is_empty() && remove.is_empty() { return true }
     let payload = std.json.encode(SyncModify { op: "modify", add, remove })
-    let live = move session.live
-    let sent: Option<()> = match move live {
-        .Some(conn) => {
-            let res: Option<()> = try {
-                conn.send_text(payload, std.sys.Clock.now() + 2_000_000_000)?
+    if !send_sync_text(mut session, payload) { return false }
+    session.active = wanted.clone()
+    true
+}
+
+priv fn sync_presence_rooms(mut session: SyncSession, wanted: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let changed = wanted.len() != session.active_presence.len()
+    if !changed {
+        for room in wanted {
+            if !session.active_presence.any({ cur => cur == room }) {
+                changed = true
             }
-            session.live = .Some(move conn)
-            res
-        }
-        .None => {
-            session.live = .None
-            .None
         }
     }
-    if sent is .None { return false }
-    session.active = wanted.clone()
+    if !changed { return true }
+    let payload = std.json.encode(SyncPresenceSync { op: "presence_sync", rooms: wanted.clone() })
+    if !send_sync_text(mut session, payload) { return false }
+    session.active_presence = wanted.clone()
+    let kept_rooms: Vec<PresenceRoom> = []
+    for entry in session.presence {
+        if wanted.any({ room => room == entry.room }) {
+            kept_rooms.push(entry.clone())
+        }
+    }
+    session.presence = kept_rooms
+    session.last_presence_heartbeat = std.sys.Clock.now()
+    true
+}
+
+priv fn send_presence_update(mut session: SyncSession, update: PresenceUpdate) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let payload = std.json.encode(SyncPresenceUpdate {
+        op: "presence_update",
+        room: update.room.clone(),
+        data: update.data.clone(),
+    })
+    send_sync_text(mut session, payload)
+}
+
+priv fn send_presence_leave(mut session: SyncSession, room: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let payload = std.json.encode(SyncPresenceLeave { op: "presence_leave", room: room.clone() })
+    send_sync_text(mut session, payload)
+}
+
+priv fn send_presence_heartbeat(mut session: SyncSession) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if session.active_presence.is_empty() { return true }
+    let payload = std.json.encode(SyncPresenceHeartbeat {
+        op: "presence_heartbeat",
+        rooms: session.active_presence.clone(),
+    })
+    if !send_sync_text(mut session, payload) { return false }
+    session.last_presence_heartbeat = std.sys.Clock.now()
+    true
+}
+
+priv fn apply_presence_message(mut session: SyncSession, text: str) -> bool {
+    let parsed: Option<SyncPresenceMessage> = try { std.json.decode<SyncPresenceMessage>(text)? }
+    let .Some(msg) = move parsed else { return false }
+    if msg.op != "presence" { return false }
+    let replaced = false
+    for i in 0..session.presence.len() {
+        if session.presence[i].room == msg.room {
+            session.presence[i] = PresenceRoom { room: msg.room.clone(), peers: msg.peers.clone() }
+            replaced = true
+        }
+    }
+    if !replaced {
+        session.presence.push(PresenceRoom { room: msg.room.clone(), peers: msg.peers.clone() })
+    }
     true
 }
 
@@ -307,7 +416,13 @@ priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, 
         }
     }
     match update {
-        .Ok(.Some(.Message(.Text(text)))) => if apply_transition(mut session, text) { .Updated } else { .Idle }
+        .Ok(.Some(.Message(.Text(text)))) => {
+            if apply_transition(mut session, text.clone()) || apply_presence_message(mut session, text) {
+                .Updated
+            } else {
+                .Idle
+            }
+        }
         .Ok(.Some(.Closed(_))) => .Closed
         .Ok(.None) => .Closed
         .Err(.Transport(.Timeout {})) => .Idle
@@ -316,8 +431,20 @@ priv fn poll_sync(mut session: SyncSession) -> PollOutcome needs { std.sys.Net, 
     }
 }
 
-priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool, Option<AuthAction>, Option<str>) {
+priv struct DrainedOutbox {
+    pub mutations: Vec<MutationCall>
+    pub nav: Option<str>
+    pub local_changed: bool
+    pub auth_action: Option<AuthAction>
+    pub clipboard_copy: Option<str>
+    pub presence_updates: Vec<PresenceUpdate>
+    pub presence_leaves: Vec<str>
+}
+
+priv fn drain(mut app: bloodui.App) -> DrainedOutbox {
     let mutations: Vec<MutationCall> = []
+    let presence_updates: Vec<PresenceUpdate> = []
+    let presence_leaves: Vec<str> = []
     let nav: Option<str> = .None
     let local_changed = false
     let auth_action: Option<AuthAction> = .None
@@ -326,6 +453,10 @@ priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool, Op
         app.update_global<Outbox, ()>({ (mut outbox: Outbox, mut _: bloodui.App) -> () => {
             for item in outbox.mutations { mutations.push(item.clone()) }
             outbox.mutations.clear()
+            for item in outbox.presence_updates { presence_updates.push(item.clone()) }
+            outbox.presence_updates.clear()
+            for item in outbox.presence_leaves { presence_leaves.push(item.clone()) }
+            outbox.presence_leaves.clear()
             if outbox.navigate is .Some(target) {
                 nav = .Some(target.clone())
                 outbox.navigate = .None
@@ -342,7 +473,15 @@ priv fn drain(mut app: bloodui.App) -> (Vec<MutationCall>, Option<str>, bool, Op
             }
         } })?
     }
-    (mutations, nav, local_changed, auth_action, clipboard_copy)
+    DrainedOutbox {
+        mutations,
+        nav,
+        local_changed,
+        auth_action,
+        clipboard_copy,
+        presence_updates,
+        presence_leaves,
+    }
 }
 
 pub struct Input {
@@ -350,6 +489,8 @@ pub struct Input {
     pub active: bool
     pub local_changed: bool
     pub mutations: Vec<MutationCall>
+    pub presence_updates: Vec<PresenceUpdate> = []
+    pub presence_leaves: Vec<str> = []
     pub navigate: Option<str>
     pub auth_action: Option<AuthAction> = .None
 }
@@ -398,14 +539,16 @@ priv fn pump(
             }
             let _ = native.dispatch_event(window, event.clone())?
         }
-        let (mutations, nav, local_changed, auth_action, clipboard_copy) = drain(mut native.app)
-        if clipboard_copy is .Some(text) {
+        let drained = drain(mut native.app)
+        if drained.clipboard_copy is .Some(text) {
             let _: bool = native.update_window(window, |mut w| w.write_clipboard(text.clone()))?
         }
-        for item in mutations { input.mutations.push(item.clone()) }
-        if nav is .Some(target) { input.navigate = .Some(target) }
-        if auth_action is .Some(act) { input.auth_action = .Some(act) }
-        input.local_changed = local_changed
+        for item in drained.mutations { input.mutations.push(item.clone()) }
+        for item in drained.presence_updates { input.presence_updates.push(item.clone()) }
+        for item in drained.presence_leaves { input.presence_leaves.push(item.clone()) }
+        if drained.nav is .Some(target) { input.navigate = .Some(target) }
+        if drained.auth_action is .Some(act) { input.auth_action = .Some(act) }
+        input.local_changed = drained.local_changed
     }
     if pumped is .None { input.open = false }
     input
@@ -455,15 +598,18 @@ priv fn present(
     params: Vec<RouteParam>,
     cache: Vec<QueryEntry>,
     local: Vec<LocalEntry>,
+    presence: Vec<PresenceRoom>,
     auth: Option<Auth>,
     view: fn(mut ViewContext) -> bloodui.Div,
-) -> Option<Vec<QuerySub>> needs { http.Client, ui.WindowHost } {
+) -> Option<(Vec<QuerySub>, Vec<str>)> needs { http.Client, ui.WindowHost } {
     let view_cx = ViewContext {
         key: cfg.key.clone(),
         params: params.clone(),
         cache: cache.clone(),
         local: local.clone(),
         wanted: [],
+        presence: presence.clone(),
+        wanted_presence: [],
         images: [],
         auth: auth.clone(),
     }
@@ -486,6 +632,7 @@ priv fn present(
         }
     }
     let wanted_out: Vec<QuerySub> = []
+    let wanted_presence_out: Vec<str> = []
     let scroll_regions_initial = view_cx.scroll_regions.clone()
     let drawn: Option<()> = try {
         native.app.set_global(QueryCacheGlobal { entries: cache.clone() })?
@@ -505,6 +652,8 @@ priv fn present(
                 cache: cache.clone(),
                 local: local.clone(),
                 wanted: [],
+                presence: presence.clone(),
+                wanted_presence: [],
                 images: [],
                 scroll_regions: [],
                 viewport_width: vp.width.value,
@@ -512,13 +661,14 @@ priv fn present(
                 auth: auth.clone(),
             }
             let frame = target.window.render(view(mut render_cx))?
-            let ViewContext { wanted, .. } = move render_cx
+            let ViewContext { wanted, wanted_presence, .. } = move render_cx
             for item in wanted { wanted_out.push(item.clone()) }
+            for room in wanted_presence { wanted_presence_out.push(room.clone()) }
             let _ = target.present(bloodui.compile_frame(fit_text(frame.batches), target.window.scale_factor()))
         })?
     }
     if drawn is .None { return .None }
-    .Some(wanted_out)
+    .Some((wanted_out, wanted_presence_out))
 }
 
 priv fn sync_local_from_app(mut app: bloodui.App, mut session: SyncSession) {
@@ -608,11 +758,31 @@ pub fn run_native_route_with_params(
         }
         if input.navigate is .Some(target) { return .Navigate(target) }
         if input.active { dirty = true }
+        if !disconnected {
+            for update in input.presence_updates {
+                if !send_presence_update(mut session, update) {
+                    disconnected = true
+                    session.active.clear()
+                    session.active_presence.clear()
+                    next_retry = std.sys.Clock.now() + 250_000_000
+                    break
+                }
+            }
+            for room in input.presence_leaves {
+                if !disconnected && !send_presence_leave(mut session, room) {
+                    disconnected = true
+                    session.active.clear()
+                    session.active_presence.clear()
+                    next_retry = std.sys.Clock.now() + 250_000_000
+                    break
+                }
+            }
+        }
         for call in input.mutations {
             let has_opt = !call.optimistic.is_empty()
             if has_opt {
                 session.pending.push(PendingOptimistic { patches: call.optimistic.clone() })
-                let _ = present(mut native, window, cfg, mut session.loaded_images, params, effective_cache(session), session.local, session.auth, view)
+                let _ = present(mut native, window, cfg, mut session.loaded_images, params, effective_cache(session), session.local, session.presence, session.auth, view)
             }
             let ok = post_mutation(cfg.base, session.token, call)
             if !ok && has_opt {
@@ -638,18 +808,29 @@ pub fn run_native_route_with_params(
                 .Closed => {
                     disconnected = true
                     session.active.clear()
+                    session.active_presence.clear()
                     next_retry = std.sys.Clock.now() + 250_000_000
                 }
                 .Idle => ()
             }
+            let now = std.sys.Clock.now()
+            if !disconnected && !session.active_presence.is_empty() && now >= session.last_presence_heartbeat + 10_000_000_000 {
+                if !send_presence_heartbeat(mut session) {
+                    disconnected = true
+                    session.active.clear()
+                    session.active_presence.clear()
+                    next_retry = now + 250_000_000
+                }
+            }
         }
         if dirty {
-            let .Some(wanted) = present(mut native, window, cfg, mut session.loaded_images, params, effective_cache(session), session.local, session.auth, view) else {
+            let .Some((wanted, wanted_presence)) = present(mut native, window, cfg, mut session.loaded_images, params, effective_cache(session), session.local, session.presence, session.auth, view) else {
                 return .Failed
             }
-            if !disconnected && !sync_subscriptions(mut session, wanted) {
+            if !disconnected && (!sync_subscriptions(mut session, wanted) || !sync_presence_rooms(mut session, wanted_presence)) {
                 disconnected = true
                 session.active.clear()
+                session.active_presence.clear()
                 next_retry = std.sys.Clock.now() + 250_000_000
             }
             dirty = false

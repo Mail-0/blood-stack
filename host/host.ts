@@ -31,9 +31,23 @@ import {
   type WriteEffect,
 } from './invalidation'
 import { DashboardTracker, sanitizeScheduledJobRows, validateReadOnlySql } from './dashboard'
+import { PresenceHub, type PresenceSocketIdentity } from './presence'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
-const root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
+
+function resolveHostProjectRoot(): string {
+  const envDir = process.env.STACK_PROJECT_DIR
+  if (envDir) {
+    const fromCwd = resolve(process.cwd(), envDir)
+    if (existsSync(fromCwd)) return fromCwd
+    return resolve(frameworkRoot, envDir)
+  }
+  const cwd = process.cwd()
+  if (existsSync(join(cwd, 'gen/manifest.json'))) return cwd
+  return frameworkRoot
+}
+
+const root = resolveHostProjectRoot()
 const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as {
   actors: string[]
   routes: string[]
@@ -1631,6 +1645,8 @@ type SyncSocketData = {
   socketId: string
   connectedAt: number
   token: string
+  user: string
+  userId: string
   version: number
   subs: Map<string, ActiveSub>
   dirty: Set<string>
@@ -1642,6 +1658,42 @@ type SyncSocketData = {
 
 let nextSyncSocketId = 1
 const activeSyncSockets = new Map<string, SyncSocketData>()
+const activeSyncWs = new Map<string, Bun.ServerWebSocket<WsData>>()
+const presenceTtlMs = Math.max(50, Number(process.env.STACK_PRESENCE_TTL_MS ?? 30_000))
+const presenceHub = new PresenceHub(presenceTtlMs)
+
+function resolvePresenceIdentity(socketId: string, credential: string): PresenceSocketIdentity {
+  const claims = verifySession(credential)
+  if (claims && claims.user) {
+    return { socketId, user: claims.user, userId: claims.user_id }
+  }
+  if (resolvedEnv.STACK_AUTH_TOKEN && credential && safeEqual(credential, resolvedEnv.STACK_AUTH_TOKEN)) {
+    return { socketId, user: 'token', userId: 'service:token' }
+  }
+  return { socketId, user: 'anonymous', userId: '' }
+}
+
+function broadcastPresence(room: string) {
+  const payload = JSON.stringify({
+    op: 'presence',
+    room,
+    peers: presenceHub.getPeers(room),
+  })
+  for (const subscriberId of presenceHub.getSubscribers(room)) {
+    const ws = activeSyncWs.get(subscriberId)
+    const sockData = activeSyncSockets.get(subscriberId)
+    if (!ws || !sockData || sockData.closed) continue
+    try {
+      ws.send(payload)
+    } catch {}
+  }
+}
+
+const presenceSweepTimer = setInterval(() => {
+  const expiredRooms = presenceHub.sweepExpired()
+  for (const room of expiredRooms) broadcastPresence(room)
+}, Math.min(5_000, Math.max(25, Math.floor(presenceTtlMs / 3))))
+if (typeof presenceSweepTimer.unref === 'function') presenceSweepTimer.unref()
 
 type LiveSocketData = {
   kind: 'live'
@@ -1922,6 +1974,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     }
     let activeSubscriptions = 0
     for (const sock of activeSyncSockets.values()) activeSubscriptions += sock.subs.size
+    const presenceStats = presenceHub.stats()
     return Response.json({
       prod: isProd,
       dashboardEnabled,
@@ -1934,6 +1987,8 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       crons: registeredCrons,
       activeSyncSockets: activeSyncSockets.size,
       activeSubscriptions,
+      activePresenceRooms: presenceStats.rooms,
+      activePresencePeers: presenceStats.peers,
       knownActors: dashboard.getKnownKeys(),
       recentMutationsCount: dashboard.getRecentMutations(100).length,
       recentInvalidationsCount: dashboard.getRecentInvalidations(100).length,
@@ -2138,6 +2193,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     }))
     return Response.json({
       sockets,
+      presence: presenceHub.listRooms(),
       recentInvalidations: dashboard.getRecentInvalidations(50),
       recentMutations: dashboard.getRecentMutations(50),
     })
@@ -2378,12 +2434,16 @@ Bun.serve<WsData, never>({
         const check = await dispatch(checkActor, '__auth', '', credential)
         if (!check.ok) return check
       }
+      const socketId = `sync-${nextSyncSocketId++}`
+      const identity = resolvePresenceIdentity(socketId, credential)
       const upgraded = server.upgrade(request, {
         data: {
           kind: 'sync',
-          socketId: `sync-${nextSyncSocketId++}`,
+          socketId,
           connectedAt: Date.now(),
           token: credential,
+          user: identity.user,
+          userId: identity.userId,
           version: 0,
           subs: new Map(),
           dirty: new Set(),
@@ -2568,18 +2628,67 @@ Bun.serve<WsData, never>({
         socket.data.connection = connection
       } else {
         activeSyncSockets.set(socket.data.socketId, socket.data)
+        activeSyncWs.set(socket.data.socketId, socket)
       }
     },
     message(socket, raw) {
       if (socket.data.kind !== 'sync') return
       const data = socket.data
-      let msg: { op?: string; add?: QuerySub[]; remove?: string[] } | null = null
+      let msg: {
+        op?: string
+        add?: QuerySub[]
+        remove?: string[]
+        rooms?: string[]
+        room?: string
+        data?: unknown
+      } | null = null
       try {
         msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw))
       } catch {
         return
       }
-      if (!msg || msg.op !== 'modify') return
+      if (!msg || !msg.op) return
+      if (msg.op === 'presence_sync') {
+        const rooms = Array.isArray(msg.rooms) ? msg.rooms.filter((r): r is string => typeof r === 'string') : []
+        const { changedRooms, snapshotsForSelf } = presenceHub.syncRooms(
+          { socketId: data.socketId, user: data.user, userId: data.userId },
+          rooms,
+        )
+        const changedSet = new Set(changedRooms)
+        for (const room of changedRooms) broadcastPresence(room)
+        for (const snap of snapshotsForSelf) {
+          if (!changedSet.has(snap.room)) {
+            try {
+              socket.send(JSON.stringify({ op: 'presence', room: snap.room, peers: snap.peers }))
+            } catch {}
+          }
+        }
+        return
+      }
+      if (msg.op === 'presence_update') {
+        if (typeof msg.room !== 'string' || !msg.room.trim()) return
+        const payload = typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data ?? {})
+        const updated = presenceHub.update(
+          { socketId: data.socketId, user: data.user, userId: data.userId },
+          msg.room,
+          payload,
+        )
+        if (updated) broadcastPresence(updated.room)
+        return
+      }
+      if (msg.op === 'presence_leave') {
+        if (typeof msg.room !== 'string' || !msg.room.trim()) return
+        if (presenceHub.leave(data.socketId, msg.room)) {
+          broadcastPresence(msg.room.trim())
+        }
+        return
+      }
+      if (msg.op === 'presence_heartbeat') {
+        const rooms = Array.isArray(msg.rooms) ? msg.rooms.filter((r): r is string => typeof r === 'string') : undefined
+        presenceHub.heartbeat(data.socketId, rooms)
+        return
+      }
+      if (msg.op !== 'modify') return
       for (const id of msg.remove ?? []) {
         data.subs.delete(id)
         data.dirty.delete(id)
@@ -2607,6 +2716,9 @@ Bun.serve<WsData, never>({
       }
       socket.data.closed = true
       activeSyncSockets.delete(socket.data.socketId)
+      activeSyncWs.delete(socket.data.socketId)
+      const changedRooms = presenceHub.disconnect(socket.data.socketId)
+      for (const room of changedRooms) broadcastPresence(room)
       socket.data.subs.clear()
       socket.data.dirty.clear()
       for (const conn of socket.data.actorListeners.values()) void conn.dispose()
