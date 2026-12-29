@@ -1,5 +1,10 @@
 namespace routes.index
 
+@derive(std.Json, Copy)
+pub struct BoardPresence {
+    pub typing: bool = false
+}
+
 pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
     match key {
         "n" => .Some(api.board.action(actor_key, actors.board.Action.CreateNote { id: "", title: "Quick Note", body: "Created via keyboard" }))
@@ -34,10 +39,14 @@ priv fn focus_login_password(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> b
 }
 
 priv fn focus_draft_title(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let key = stack.route_key(mut app)
+    let _ = stack.set_presence(mut app, "board:$key", BoardPresence { typing: true })
     stack.focus_input(mut app, "draft_title")
 }
 
 priv fn focus_draft_body(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let key = stack.route_key(mut app)
+    let _ = stack.set_presence(mut app, "board:$key", BoardPresence { typing: true })
     stack.focus_input(mut app, "draft_body")
 }
 
@@ -96,6 +105,7 @@ priv fn submit_note(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let _ = stack.set_local<str>(mut app, "draft_title", "")
     let _ = stack.set_local<str>(mut app, "draft_body", "")
     let _ = stack.blur_input(mut app)
+    let _ = stack.set_presence(mut app, "board:$key", BoardPresence { typing: false })
     api.board.mutate_with(
         mut app,
         key,
@@ -294,6 +304,17 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
 
     let notes = api.board.list(mut cx, key, actors.board.ListArgs { search: search.clone(), only_pinned })
     let overview = api.board.overview(mut cx, key)
+    let online_peers = cx.presence_peers("board:$key")
+    let typed_peers = cx.presence<BoardPresence>("board:$key")
+    let typing_count: u64 = 0
+    for peer in typed_peers {
+        if peer.data.typing { typing_count += 1 }
+    }
+    let presence_badge = if typing_count > 0 {
+        "Online: ${online_peers.len()} (${typing_count} typing)"
+    } else {
+        "Online: ${online_peers.len()}"
+    }
 
     let signed_in = cx.auth is .Some(_)
     let user_badge = if cx.auth is .Some(a) {
@@ -312,6 +333,7 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
     let header = bloodui.div().flex().flex_row().items_center().gap(10.0)
         .child(bloodui.text("Collab Notes").font_size(bloodui.px(20.0)).text_color(bloodui.rgb(0xf9fafb)))
         .child(bloodui.text(user_badge).font_size(bloodui.px(13.0)).text_color(bloodui.rgb(0x93c5fd)))
+        .child(bloodui.text(presence_badge).font_size(bloodui.px(12.0)).text_color(bloodui.rgb(0x86efac)))
         .child(button("nav-activity", "Activity", 80.0, 0x374151, go_activity))
         .child(auth_btn)
 

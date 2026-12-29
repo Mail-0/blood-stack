@@ -61,6 +61,10 @@ let nextMutationId = 1
 const serverCache = new Map()
 const pendingOptimistic = []
 const activeSubs = new Map()
+const presenceRooms = new Map()
+const activePresenceRooms = new Set()
+let presenceHeartbeatTimer = null
+let presenceHeartbeatMs = 10_000
 const imageCache = new Map()
 
 function requestImage(url) {
@@ -222,6 +226,7 @@ const run = (path, click = [], pressed = '', textInput = '', scroll = [], copyRe
     key,
     cache: effectiveCache(),
     local: localState,
+    presence: [...presenceRooms.entries()].map(([room, peers]) => ({ room, peers })),
     click,
     pressed,
     viewport: [viewportWidth, viewportHeight],
@@ -388,6 +393,57 @@ function syncSubscriptions(wanted) {
   }
 }
 
+function syncPresenceRooms(wantedRooms) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return
+  const normalized = [...new Set((wantedRooms ?? []).filter((r) => typeof r === 'string' && r.trim().length > 0))]
+  let changed = normalized.length !== activePresenceRooms.size
+  if (!changed) {
+    for (const room of normalized) {
+      if (!activePresenceRooms.has(room)) {
+        changed = true
+        break
+      }
+    }
+  }
+  if (!changed) return
+  activePresenceRooms.clear()
+  for (const room of normalized) activePresenceRooms.add(room)
+  for (const room of [...presenceRooms.keys()]) {
+    if (!activePresenceRooms.has(room)) presenceRooms.delete(room)
+  }
+  socket.send(JSON.stringify({ op: 'presence_sync', rooms: normalized }))
+}
+
+function sendPresenceEvents(updates, leaves) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return
+  for (const item of updates ?? []) {
+    if (item && typeof item.room === 'string' && item.room.trim()) {
+      socket.send(JSON.stringify({ op: 'presence_update', room: item.room, data: item.data ?? '{}' }))
+    }
+  }
+  for (const room of leaves ?? []) {
+    if (typeof room === 'string' && room.trim()) {
+      socket.send(JSON.stringify({ op: 'presence_leave', room }))
+    }
+  }
+}
+
+function stopPresenceHeartbeat() {
+  if (presenceHeartbeatTimer) {
+    clearInterval(presenceHeartbeatTimer)
+    presenceHeartbeatTimer = null
+  }
+}
+
+function startPresenceHeartbeat() {
+  stopPresenceHeartbeat()
+  presenceHeartbeatTimer = setInterval(() => {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return
+    if (activePresenceRooms.size === 0) return
+    socket.send(JSON.stringify({ op: 'presence_heartbeat', rooms: [...activePresenceRooms] }))
+  }, presenceHeartbeatMs)
+}
+
 function show() {
   const rendered = run(currentPath)
   if (!rendered.ok) {
@@ -396,6 +452,7 @@ function show() {
   }
   paint(rendered.draw)
   syncSubscriptions(rendered.wanted ?? [])
+  syncPresenceRooms(rendered.wanted_presence ?? [])
   if (socket && socket.readyState === WebSocket.OPEN) {
     status.textContent = `connected (${currentPath})`
   }
@@ -434,6 +491,7 @@ async function postMutation(call, pending) {
 
 function disconnectSync() {
   syncGen++
+  stopPresenceHeartbeat()
   if (socket) {
     const prev = socket
     socket = null
@@ -441,9 +499,12 @@ function disconnectSync() {
     prev.close()
   }
   activeSubs.clear()
+  activePresenceRooms.clear()
+  presenceRooms.clear()
 }
 
 function connectSync(gen = ++syncGen) {
+  stopPresenceHeartbeat()
   if (socket) {
     const prev = socket
     socket = null
@@ -451,6 +512,8 @@ function connectSync(gen = ++syncGen) {
     prev.close()
   }
   activeSubs.clear()
+  activePresenceRooms.clear()
+  presenceRooms.clear()
   if (!currentAuth && !token) return
   const wsProto = location.protocol === 'https:' ? 'wss' : 'ws'
   const wsQuery = token ? `?token=${encodeURIComponent(token)}` : ''
@@ -458,11 +521,22 @@ function connectSync(gen = ++syncGen) {
   ws.onopen = () => {
     if (socket !== ws || gen !== syncGen) return
     activeSubs.clear()
+    activePresenceRooms.clear()
+    startPresenceHeartbeat()
     show()
   }
   ws.onmessage = (event) => {
     if (socket !== ws || gen !== syncGen) return
     const msg = JSON.parse(event.data)
+    if (msg.op === 'presence' && typeof msg.room === 'string' && Array.isArray(msg.peers)) {
+      if (typeof msg.heartbeat_ms === 'number' && msg.heartbeat_ms >= 50 && msg.heartbeat_ms !== presenceHeartbeatMs) {
+        presenceHeartbeatMs = msg.heartbeat_ms
+        startPresenceHeartbeat()
+      }
+      presenceRooms.set(msg.room, msg.peers)
+      show()
+      return
+    }
     if (msg.op === 'transition' && Array.isArray(msg.updates)) {
       const updatedIds = new Set()
       for (const entry of msg.updates) {
@@ -525,6 +599,7 @@ async function input(click, pressed, textInput = '', scroll = [], copyRequested 
     localState = res.local ?? []
     show()
   }
+  sendPresenceEvents(res.presence_updates, res.presence_leaves)
   if (res.auth_action) {
     await handleAuthAction(res.auth_action)
     return

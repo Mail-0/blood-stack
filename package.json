@@ -1,8 +1,36 @@
 {
   "name": "blood-stack",
-  "private": true,
+  "version": "0.1.0",
+  "description": "Full-stack framework for Bloodlang with WASM actors, SQLite persistence, and BloodUI web/native clients",
   "type": "module",
-  "bin": { "stack": "cli/stack.ts" },
+  "bin": {
+    "blood-stack": "cli/stack.ts",
+    "stack": "cli/stack.ts"
+  },
+  "exports": {
+    ".": "./cli/stack.ts",
+    "./cli": "./cli/stack.ts",
+    "./init": "./cli/init.ts",
+    "./db": "./cli/db.ts",
+    "./deploy": "./cli/deploy.ts",
+    "./host": "./host/host.ts",
+    "./auth": "./host/auth.ts",
+    "./dashboard": "./host/dashboard.ts",
+    "./invalidation": "./host/invalidation.ts",
+    "./presence": "./host/presence.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cli/",
+    "host/",
+    "stack/",
+    "web/",
+    "package.blood",
+    "package.lock",
+    "README.md",
+    "AGENTS.md",
+    "llms.txt"
+  ],
   "scripts": {
     "init": "bun cli/stack.ts init",
     "dev": "bun cli/stack.ts dev",
