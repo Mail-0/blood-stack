@@ -270,12 +270,18 @@ export function createS3StorageBackend(options: S3StorageOptions): StorageBacken
     },
     async getMeta(id: string) {
       if (!isValidBlobId(id)) return null
+      const file = s3.file(objectKey(id))
+      const fileExists = await file.exists()
       const mf = s3.file(metaKey(id))
       if (await mf.exists()) {
-        return (await mf.json()) as StoredBlobMeta
+        const meta = (await mf.json()) as StoredBlobMeta
+        if (meta.size === 0 && fileExists) {
+          const stat = await file.stat()
+          meta.size = stat.size
+        }
+        return meta
       }
-      const file = s3.file(objectKey(id))
-      if (!(await file.exists())) return null
+      if (!fileExists) return null
       const stat = await file.stat()
       return {
         id,
@@ -297,11 +303,21 @@ export function createS3StorageBackend(options: S3StorageOptions): StorageBacken
       }
       return { url: formatBlobPublicUrl(basePublic, id), contentType, size: stat.size }
     },
-    async generateUploadUrl(contentType: string, expiresInSecs?: number) {
+    async generateUploadUrl(contentType: string, expiresInSecs?: number, owner = '') {
       const id = randomBytes(16).toString('hex')
       const ct = contentType || 'application/octet-stream'
       const ttlSecs = clampSignedUrlTtl(expiresInSecs, defaultSignedUrlTtlSecs)
       const expiresAt = Date.now() + ttlSecs * 1000
+      if (owner) {
+        const meta: StoredBlobMeta = {
+          id,
+          contentType: ct,
+          size: 0,
+          createdAt: Date.now(),
+          owner,
+        }
+        await s3.file(metaKey(id)).write(JSON.stringify(meta), { type: 'application/json' })
+      }
       const url = s3.file(objectKey(id)).presign({
         method: 'PUT',
         expiresIn: ttlSecs,
