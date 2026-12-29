@@ -105,6 +105,24 @@ export function parseCronExpression(
   const dowRes = parseField(fields[4], 0, 7, 'day-of-week', true)
   if (!dowRes.ok) return dowRes
 
+  const maxDaysInMonth = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (dowRes.wildcard) {
+    let hasValidDate = false
+    for (const m of monthRes.values) {
+      const limit = maxDaysInMonth[m] ?? 31
+      for (const d of domRes.values) {
+        if (d <= limit) {
+          hasValidDate = true
+          break
+        }
+      }
+      if (hasValidDate) break
+    }
+    if (!hasValidDate) {
+      return { ok: false, error: 'cron expression matches no valid calendar date' }
+    }
+  }
+
   return {
     ok: true,
     schedule: {
