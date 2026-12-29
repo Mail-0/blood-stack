@@ -411,6 +411,6 @@ export function createSqlDriverFromEnv(databaseUrl?: string, explicitSchema?: st
   if (!/^postgres(?:ql)?:\/\//i.test(trimmed)) {
     throw new Error('STACK_DATABASE_URL must start with postgres:// or postgresql://')
   }
-  const pg = new Bun.SQL(trimmed) as unknown as RawPostgresClient
+  const pg = new Bun.SQL({ url: trimmed, bigint: true }) as unknown as RawPostgresClient
   return createPostgresDriver(pg, explicitSchema)
 }
