@@ -442,6 +442,38 @@ function blobPublicUrl(id: string): string {
   return formatBlobPublicUrl(STORAGE_PUBLIC_URL, id)
 }
 
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  const clHeader = request.headers.get('content-length')
+  if (clHeader !== null) {
+    const declared = Number(clHeader)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return null
+    }
+  }
+  if (!request.body) return new Uint8Array(0)
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value) continue
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      return null
+    }
+    chunks.push(value)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
 const storageBackend: StorageBackend =
   process.env.STACK_S3_BUCKET || process.env.S3_BUCKET
     ? createS3StorageBackend({
@@ -2445,7 +2477,14 @@ Bun.serve<WsData, never>({
             ? new Uint8Array(Buffer.from(body.data_base64, 'base64'))
             : new TextEncoder().encode(body.text!)
       } else {
-        bytes = new Uint8Array(await request.arrayBuffer())
+        const bounded = await readBoundedBytes(request, STORAGE_MAX_BYTES)
+        if (!bounded) {
+          return errorResponse(
+            413,
+            makeDiag('host', 'payload_too_large', `blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`),
+          )
+        }
+        bytes = bounded
       }
       if (bytes.byteLength > STORAGE_MAX_BYTES) {
         return errorResponse(
@@ -2538,8 +2577,8 @@ Bun.serve<WsData, never>({
           )
         }
       }
-      const bytes = new Uint8Array(await request.arrayBuffer())
-      if (bytes.byteLength > STORAGE_MAX_BYTES) {
+      const bytes = await readBoundedBytes(request, STORAGE_MAX_BYTES)
+      if (!bytes) {
         return errorResponse(
           413,
           makeDiag('host', 'payload_too_large', `blob exceeds max size of ${STORAGE_MAX_BYTES} bytes`),
