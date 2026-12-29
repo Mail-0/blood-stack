@@ -126,6 +126,14 @@ export function translatePlaceholdersToPostgres(sql: string): string {
       out += `$${paramIndex++}`
       continue
     }
+    if (/[a-zA-Z_]/.test(ch)) {
+      let end = i + 1
+      while (end < sql.length && /[a-zA-Z0-9_]/.test(sql[end])) end++
+      const word = sql.slice(i, end)
+      out += word.toLowerCase() === 'user' ? '"user"' : word
+      i = end - 1
+      continue
+    }
     out += ch
   }
 
@@ -141,11 +149,12 @@ export function translateMigrationForPostgres(stmt: string): string | null {
   if (/^CREATE\s+TRIGGER\b/i.test(trimmed) && /\b(?:fts5|[a-z0-9_]+_fts)\b|values\s*\(\s*'delete'/i.test(trimmed)) {
     return null
   }
-  return trimmed
+  const ddl = trimmed
     .replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, 'BIGSERIAL PRIMARY KEY')
     .replace(/\bINTEGER\b/gi, 'BIGINT')
     .replace(/\bBLOB\b/gi, 'BYTEA')
     .replace(/\bREAL\b/gi, 'DOUBLE PRECISION')
+  return translatePlaceholdersToPostgres(ddl)
 }
 
 export function actorSchemaName(actor: string, actorKey: string, explicitSchema?: string): string {
