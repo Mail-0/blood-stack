@@ -130,7 +130,8 @@ export function translatePlaceholdersToPostgres(sql: string): string {
       let end = i + 1
       while (end < sql.length && /[a-zA-Z0-9_]/.test(sql[end])) end++
       const word = sql.slice(i, end)
-      out += word.toLowerCase() === 'user' ? '"user"' : word
+      const hasTableContext = /\b(?:from|into|table|index|update)\b/i.test(sql)
+      out += word === 'user' && hasTableContext ? '"user"' : word
       i = end - 1
       continue
     }

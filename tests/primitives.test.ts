@@ -217,6 +217,8 @@ describe('SQL driver and Postgres adapter (unit)', () => {
     expect(translatePlaceholdersToPostgres(sql)).toBe(
       `SELECT id, "user", 'what?' AS q, "col?" FROM items WHERE a = $1 AND b = $2 -- ?\n/* ? */ AND c = $3`,
     )
+    expect(translatePlaceholdersToPostgres('SELECT USER')).toBe('SELECT USER')
+    expect(translatePlaceholdersToPostgres('SELECT user')).toBe('SELECT user')
   })
 
   test('translates SQLite migrations for Postgres and skips FTS5 virtual tables, triggers, and rebuilds', () => {
