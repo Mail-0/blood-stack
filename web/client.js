@@ -553,12 +553,14 @@ function navigateTo(path) {
 }
 
 async function writeClipboardText(text) {
-  if (typeof text !== 'string') return
+  if (typeof text !== 'string') return false
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       await navigator.clipboard.writeText(text)
+      return true
     }
   } catch {}
+  return false
 }
 
 async function input(
@@ -775,12 +777,17 @@ window.addEventListener('cut', (event) => {
     event.preventDefault()
     if (event.clipboardData) {
       event.clipboardData.setData('text/plain', res.clipboard_copy)
+      if (res.local_changed) {
+        localState = res.local ?? []
+        show()
+      }
     } else {
-      void writeClipboardText(res.clipboard_copy)
-    }
-    if (res.local_changed) {
-      localState = res.local ?? []
-      show()
+      void writeClipboardText(res.clipboard_copy).then((ok) => {
+        if (ok && res.local_changed) {
+          localState = res.local ?? []
+          show()
+        }
+      })
     }
   }
 })
@@ -801,7 +808,15 @@ window.addEventListener('keydown', (event) => {
     }
     if (lower === 'x') {
       event.preventDefault()
-      void input([], '', '', [], false, '', { cutRequested: true })
+      const res = run(currentPath, [], '', '', [], false, '', { cutRequested: true })
+      if (res.ok && typeof res.clipboard_copy === 'string') {
+        void writeClipboardText(res.clipboard_copy).then((ok) => {
+          if (ok && res.local_changed) {
+            localState = res.local ?? []
+            show()
+          }
+        })
+      }
       return
     }
     return
