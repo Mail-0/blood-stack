@@ -149,6 +149,9 @@ export function translateMigrationForPostgres(stmt: string): string | null {
   if (/^CREATE\s+TRIGGER\b/i.test(trimmed) && /\b(?:fts5|[a-z0-9_]+_fts)\b|values\s*\(\s*'delete'/i.test(trimmed)) {
     return null
   }
+  if (/^INSERT\s+INTO\s+[a-zA-Z0-9_"]*_fts\b/i.test(trimmed)) {
+    return null
+  }
   const ddl = trimmed
     .replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, 'BIGSERIAL PRIMARY KEY')
     .replace(/\bINTEGER\b/gi, 'BIGINT')
