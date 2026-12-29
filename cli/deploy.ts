@@ -1522,7 +1522,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target docker'))
   }
 
-  if ((target === 'cloudflare' || target === 'docker') && !allowLocal) {
+  if ((target === 'cloudflare' || (target === 'docker' && !noBuildImage)) && !allowLocal) {
     const deployProjectRoot = deps.projectRoot ?? root
     if (isExternalProject(deployProjectRoot)) {
       const localSpec = findOutOfContextBloodStackSpec(deployProjectRoot)
