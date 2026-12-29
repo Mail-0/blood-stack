@@ -1,5 +1,10 @@
 namespace routes.index
 
+@derive(std.Json, Copy)
+pub struct CounterPresence {
+    pub active: bool = true
+}
+
 pub fn keymap(key: str, actor_key: str) -> Option<stack.MutationCall> {
     match key {
         "up" | "+" | "=" => .Some(api.counter.action(actor_key, actors.counter.Action.Add { by: 1 }))
@@ -33,6 +38,7 @@ priv fn patch_reset(mut store: stack.OptimisticStore, key: str) {
 
 priv fn add_one(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
     let key = stack.route_key(mut app)
+    let _ = stack.set_presence(mut app, "counter:$key", CounterPresence { active: true })
     api.counter.mutate_with(mut app, key, actors.counter.Action.Add { by: 1 }, patch_add_one)
 }
 
@@ -64,6 +70,8 @@ priv fn more_rows(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
 }
 
 priv fn go_audit(mut app: bloodui.App, _: bloodui.MouseUpEvent) -> bool {
+    let key = stack.route_key(mut app)
+    let _ = stack.leave_presence(mut app, "counter:$key")
     stack.navigate(mut app, "/audit")
 }
 
@@ -84,6 +92,8 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
     let recent = api.counter.recent(mut cx, key, actors.counter.RecentArgs { limit, filter: filter.clone() })
     let badge = api.counter.badge(mut cx, key)
     let audit = api.audit.total(mut cx, key)
+    let active_peers = cx.presence<CounterPresence>("counter:$key")
+    let online_label = "Online: ${active_peers.len()}"
 
     let nav = bloodui.div().flex().flex_row().gap(8.0)
         .child(bloodui.div().size(.Px(80.0), .Px(28.0)).bg(bloodui.rgb(0x1d4ed8)).flex().items_center().justify_center().child(bloodui.text("Counter")))
@@ -115,6 +125,7 @@ pub fn view(mut cx: stack.ViewContext) -> bloodui.Div {
         .child(bloodui.text(count_label))
         .child(bloodui.text(audit_label))
         .child(actions)
+        .child(bloodui.text(online_label))
 
     if badge is .Ready(url) && url != "" {
         root = root.child(cx.image(url, 64.0, 64.0, "Counter badge"))

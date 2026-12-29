@@ -31,9 +31,23 @@ import {
   type WriteEffect,
 } from './invalidation'
 import { DashboardTracker, sanitizeScheduledJobRows, validateReadOnlySql } from './dashboard'
+import { PresenceHub, type PresenceSocketIdentity } from './presence'
 
 const frameworkRoot = resolve(import.meta.dir, '..')
-const root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
+
+function resolveHostProjectRoot(): string {
+  const envDir = process.env.STACK_PROJECT_DIR
+  if (envDir) {
+    const fromCwd = resolve(process.cwd(), envDir)
+    if (existsSync(fromCwd)) return fromCwd
+    return resolve(frameworkRoot, envDir)
+  }
+  const cwd = process.cwd()
+  if (existsSync(join(cwd, 'gen/manifest.json'))) return cwd
+  return frameworkRoot
+}
+
+const root = resolveHostProjectRoot()
 const manifest = JSON.parse(readFileSync(join(root, 'gen/manifest.json'), 'utf8')) as {
   actors: string[]
   routes: string[]
@@ -771,6 +785,72 @@ async function executeHttpRequest(req: HttpRequest): Promise<HttpResponse> {
 }
 
 let client: any = null
+const remoteActorKeys = new Set<string>()
+
+function isActorKeyReservedInAnotherDatacenter(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return /already reserved in the datacenter/i.test(msg)
+}
+
+function isActorNotFound(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return /not found|actor_not_found|does not exist/i.test(msg)
+}
+
+async function withActorHandle<T>(name: string, key: string, fn: (handle: any) => Promise<T>): Promise<T> {
+  const actorId = `${name}:${key}`
+  if (remoteActorKeys.has(actorId)) {
+    try {
+      return await fn(client[name].get([key]))
+    } catch (err) {
+      if (!isActorNotFound(err)) throw err
+      remoteActorKeys.delete(actorId)
+    }
+  }
+  try {
+    return await fn(client[name].getOrCreate([key]))
+  } catch (err) {
+    if (isActorKeyReservedInAnotherDatacenter(err)) {
+      remoteActorKeys.add(actorId)
+      return await fn(client[name].get([key]))
+    }
+    throw err
+  }
+}
+
+function connectActor(name: string, key: string) {
+  const actorId = `${name}:${key}`
+  return remoteActorKeys.has(actorId) ? client[name].get([key]).connect() : client[name].getOrCreate([key]).connect()
+}
+
+function authorizeCredential(credential: string): Response | null {
+  const checkActor = manifest.actors[0]
+  if (!checkActor) return null
+  const session = verifySession(credential)
+  const res = reduce({
+    actor: checkActor,
+    key: '__auth',
+    state: '',
+    action: '',
+    query_name: '',
+    query_args: '',
+    action_name: '',
+    action_args: '',
+    token: credential,
+    env,
+    query_results: [],
+    call_results: [],
+    http_results: [],
+    storage_results: [],
+    session,
+  }) as Reduced
+  if (!res.ok) {
+    const diagnostic = res.diagnostic ?? makeDiag('wasm', res.error, res.error, checkActor, '__auth')
+    const status = statuses[res.error] ?? 401
+    return errorResponse(status, diagnostic)
+  }
+  return null
+}
 
 function extractReadTables(sql: string): string[] {
   const tables = new Set<string>()
@@ -975,16 +1055,16 @@ const stackActor = (name: string) =>
               }
               try {
                 if (call.query_name && call.query_name !== '') {
-                  const nested = (await client[call.actor]
-                    .getOrCreate([call.key])
-                    .runQuery(call.query_name, call.query_args ?? '', credential, [...callChain, selfId])) as {
+                  const nested = (await withActorHandle(call.actor, call.key, (h) =>
+                    h.runQuery(call.query_name, call.query_args ?? '', credential, [...callChain, selfId]),
+                  )) as {
                     data: string
                   }
                   callResults.push({ ok: true, state: nested.data, error: '' })
                 } else {
-                  const targetState = await client[call.actor]
-                    .getOrCreate([call.key])
-                    .dispatch(call.action, credential, [...callChain, selfId])
+                  const targetState = await withActorHandle(call.actor, call.key, (h) =>
+                    h.dispatch(call.action, credential, [...callChain, selfId]),
+                  )
                   callResults.push({ ok: true, state: targetState, error: '' })
                 }
               } catch (err) {
@@ -1089,7 +1169,7 @@ const stackActor = (name: string) =>
           if (!manifest.actors.includes(job.actor)) {
             throw new Error(`unknown actor: ${job.actor}`)
           }
-          await client[job.actor].getOrCreate([job.actor_key]).dispatch(job.action, job.credential, [])
+          await withActorHandle(job.actor, job.actor_key, (h) => h.dispatch(job.action, job.credential, []))
           await c.db.execute("UPDATE _stack_scheduled_jobs SET status = 'completed' WHERE id = ?", job.id)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
@@ -1189,9 +1269,9 @@ const stackActor = (name: string) =>
               actorsRead.add(targetId)
               try {
                 if (call.query_name && call.query_name !== '') {
-                  const nested = (await client[call.actor]
-                    .getOrCreate([call.key])
-                    .runQuery(call.query_name, call.query_args ?? '', credential, [...callChain, selfId])) as {
+                  const nested = (await withActorHandle(call.actor, call.key, (h) =>
+                    h.runQuery(call.query_name, call.query_args ?? '', credential, [...callChain, selfId]),
+                  )) as {
                     data: string
                     tables: string[]
                     actors: string[]
@@ -1199,9 +1279,9 @@ const stackActor = (name: string) =>
                   for (const dep of nested.actors ?? []) actorsRead.add(dep)
                   callResults.push({ ok: true, state: nested.data, error: '' })
                 } else {
-                  const targetState = await client[call.actor]
-                    .getOrCreate([call.key])
-                    .dispatch('', credential, [...callChain, selfId])
+                  const targetState = await withActorHandle(call.actor, call.key, (h) =>
+                    h.dispatch('', credential, [...callChain, selfId]),
+                  )
                   callResults.push({ ok: true, state: targetState, error: '' })
                 }
               } catch (err) {
@@ -1420,7 +1500,7 @@ async function dispatch(name: string, key: string, action: string, credential: s
     return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${name}`, name, key))
   }
   try {
-    return Response.json({ state: await client[name].getOrCreate([key]).dispatch(action, credential, []) })
+    return Response.json({ state: await withActorHandle(name, key, (h) => h.dispatch(action, credential, [])) })
   } catch (err) {
     const { status, diagnostic } = errorFromCaught(err, name, key)
     return errorResponse(status, diagnostic)
@@ -1432,7 +1512,7 @@ async function runQueryHttp(name: string, key: string, queryName: string, queryA
     return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${name}`, name, key))
   }
   try {
-    const result = (await client[name].getOrCreate([key]).runQuery(queryName, queryArgs, credential)) as { data: string }
+    const result = (await withActorHandle(name, key, (h) => h.runQuery(queryName, queryArgs, credential))) as { data: string }
     return Response.json({ data: result.data })
   } catch (err) {
     const { status, diagnostic } = errorFromCaught(err, name, key)
@@ -1492,12 +1572,14 @@ async function runActionHttp(name: string, key: string, actionName: string, acti
       }
       try {
         if (call.query_name && call.query_name !== '') {
-          const nested = (await client[call.actor]
-            .getOrCreate([call.key])
-            .runQuery(call.query_name, call.query_args ?? '', credential, [])) as { data: string }
+          const nested = (await withActorHandle(call.actor, call.key, (h) =>
+            h.runQuery(call.query_name, call.query_args ?? '', credential, []),
+          )) as { data: string }
           callResults.push({ ok: true, state: nested.data, error: '' })
         } else {
-          const targetState = await client[call.actor].getOrCreate([call.key]).dispatch(call.action, credential, [])
+          const targetState = await withActorHandle(call.actor, call.key, (h) =>
+            h.dispatch(call.action, credential, []),
+          )
           callResults.push({ ok: true, state: targetState, error: '' })
         }
       } catch (err) {
@@ -1595,7 +1677,7 @@ function startCrons() {
       if (running || shuttingDown) return
       running = true
       try {
-        await client[job.actor].getOrCreate([job.key]).dispatch(job.action, internalCronCredential(), [])
+        await withActorHandle(job.actor, job.key, (h) => h.dispatch(job.action, internalCronCredential(), []))
         statusEntry.runCount += 1
         statusEntry.lastRunAt = Date.now()
         statusEntry.lastError = ''
@@ -1631,6 +1713,8 @@ type SyncSocketData = {
   socketId: string
   connectedAt: number
   token: string
+  user: string
+  userId: string
   version: number
   subs: Map<string, ActiveSub>
   dirty: Set<string>
@@ -1642,6 +1726,44 @@ type SyncSocketData = {
 
 let nextSyncSocketId = 1
 const activeSyncSockets = new Map<string, SyncSocketData>()
+const activeSyncWs = new Map<string, Bun.ServerWebSocket<WsData>>()
+const presenceTtlMs = Math.max(50, Number(process.env.STACK_PRESENCE_TTL_MS ?? 30_000))
+const presenceHeartbeatMs = Math.max(50, Math.min(10_000, Math.floor(presenceTtlMs / 3)))
+const presenceHub = new PresenceHub(presenceTtlMs)
+
+function resolvePresenceIdentity(socketId: string, credential: string): PresenceSocketIdentity {
+  const claims = verifySession(credential)
+  if (claims && claims.user) {
+    return { socketId, user: claims.user, userId: claims.user_id }
+  }
+  if (resolvedEnv.STACK_AUTH_TOKEN && credential && safeEqual(credential, resolvedEnv.STACK_AUTH_TOKEN)) {
+    return { socketId, user: 'token', userId: 'service:token' }
+  }
+  return { socketId, user: 'anonymous', userId: '' }
+}
+
+function broadcastPresence(room: string) {
+  const payload = JSON.stringify({
+    op: 'presence',
+    room,
+    peers: presenceHub.getPeers(room),
+    heartbeat_ms: presenceHeartbeatMs,
+  })
+  for (const subscriberId of presenceHub.getSubscribers(room)) {
+    const ws = activeSyncWs.get(subscriberId)
+    const sockData = activeSyncSockets.get(subscriberId)
+    if (!ws || !sockData || sockData.closed) continue
+    try {
+      ws.send(payload)
+    } catch {}
+  }
+}
+
+const presenceSweepTimer = setInterval(() => {
+  const expiredRooms = presenceHub.sweepExpired()
+  for (const room of expiredRooms) broadcastPresence(room)
+}, Math.min(5_000, Math.max(25, Math.floor(presenceTtlMs / 3))))
+if (typeof presenceSweepTimer.unref === 'function') presenceSweepTimer.unref()
 
 type LiveSocketData = {
   kind: 'live'
@@ -1659,7 +1781,7 @@ function ensureActorListener(socket: Bun.ServerWebSocket<WsData>, data: SyncSock
   const actorName = actorId.slice(0, sep)
   const actorKey = actorId.slice(sep + 1)
   if (!manifest.actors.includes(actorName)) return false
-  const connection = client[actorName].getOrCreate([actorKey]).connect()
+  const connection = connectActor(actorName, actorKey)
   connection.on('changed', (event: ChangedEvent) => {
     if (data.closed) return
     let invalidated = false
@@ -1752,9 +1874,9 @@ async function flushSync(socket: Bun.ServerWebSocket<WsData>, data: SyncSocketDa
             return
           }
           try {
-            const result = (await client[sub.actor]
-              .getOrCreate([sub.key])
-              .runQuery(sub.query, sub.args, data.token)) as {
+            const result = (await withActorHandle(sub.actor, sub.key, (h) =>
+              h.runQuery(sub.query, sub.args, data.token),
+            )) as {
               data: string
               tables: string[]
               reads?: ReadAccess[]
@@ -1922,6 +2044,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     }
     let activeSubscriptions = 0
     for (const sock of activeSyncSockets.values()) activeSubscriptions += sock.subs.size
+    const presenceStats = presenceHub.stats()
     return Response.json({
       prod: isProd,
       dashboardEnabled,
@@ -1934,6 +2057,8 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       crons: registeredCrons,
       activeSyncSockets: activeSyncSockets.size,
       activeSubscriptions,
+      activePresenceRooms: presenceStats.rooms,
+      activePresencePeers: presenceStats.peers,
       knownActors: dashboard.getKnownKeys(),
       recentMutationsCount: dashboard.getRecentMutations(100).length,
       recentInvalidationsCount: dashboard.getRecentInvalidations(100).length,
@@ -1987,7 +2112,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     }
     for (const target of targets.slice(0, 20)) {
       try {
-        const info = (await client[target.actor].getOrCreate([target.key]).dashboardInspect()) as {
+        const info = (await withActorHandle(target.actor, target.key, (h) => h.dashboardInspect())) as {
           migrations: { name: string; checksum: string; applied_at: number }[]
         }
         applied.push({ actor: target.actor, key: target.key, migrations: info.migrations ?? [] })
@@ -2011,7 +2136,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       return errorResponse(404, makeDiag('host', 'unknown_actor', `unknown actor: ${actorName}`, actorName, key))
     }
     try {
-      const info = await client[actorName].getOrCreate([key]).dashboardInspect()
+      const info = await withActorHandle(actorName, key, (h) => h.dashboardInspect())
       return Response.json(info)
     } catch (err) {
       const { status, diagnostic } = errorFromCaught(err, actorName, key)
@@ -2035,7 +2160,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       return errorResponse(400, makeDiag('host', 'invalid_request', 'table query parameter is required', actorName, key))
     }
     try {
-      const result = await client[actorName].getOrCreate([key]).dashboardTableRows(table, limit, offset)
+      const result = await withActorHandle(actorName, key, (h) => h.dashboardTableRows(table, limit, offset))
       return Response.json(result)
     } catch (err) {
       const { status, diagnostic } = errorFromCaught(err, actorName, key)
@@ -2065,7 +2190,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
       return errorResponse(400, makeDiag('db', 'read_only_violation', validated.error, actorName, key))
     }
     try {
-      const result = await client[actorName].getOrCreate([key]).dashboardQuery(validated.sql, params)
+      const result = await withActorHandle(actorName, key, (h) => h.dashboardQuery(validated.sql, params))
       return Response.json(result)
     } catch (err) {
       const { status, diagnostic } = errorFromCaught(err, actorName, key)
@@ -2101,7 +2226,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     const scheduledJobs: Record<string, unknown>[] = []
     for (const target of targets.slice(0, 20)) {
       try {
-        const info = (await client[target.actor].getOrCreate([target.key]).dashboardInspect()) as {
+        const info = (await withActorHandle(target.actor, target.key, (h) => h.dashboardInspect())) as {
           scheduledJobs: Record<string, unknown>[]
         }
         for (const job of info.scheduledJobs ?? []) {
@@ -2138,6 +2263,7 @@ async function handleDashboardRequest(request: Request, url: URL, credential: st
     }))
     return Response.json({
       sockets,
+      presence: presenceHub.listRooms(),
       recentInvalidations: dashboard.getRecentInvalidations(50),
       recentMutations: dashboard.getRecentMutations(50),
     })
@@ -2373,17 +2499,18 @@ Bun.serve<WsData, never>({
       if (!isAllowedOrigin(request.headers.get('origin'), url)) {
         return errorResponse(403, makeDiag('host', 'forbidden', 'cross-origin websocket rejected'))
       }
-      const checkActor = manifest.actors[0]
-      if (checkActor) {
-        const check = await dispatch(checkActor, '__auth', '', credential)
-        if (!check.ok) return check
-      }
+      const denied = authorizeCredential(credential)
+      if (denied) return denied
+      const socketId = `sync-${nextSyncSocketId++}`
+      const identity = resolvePresenceIdentity(socketId, credential)
       const upgraded = server.upgrade(request, {
         data: {
           kind: 'sync',
-          socketId: `sync-${nextSyncSocketId++}`,
+          socketId,
           connectedAt: Date.now(),
           token: credential,
+          user: identity.user,
+          userId: identity.userId,
           version: 0,
           subs: new Map(),
           dirty: new Set(),
@@ -2420,11 +2547,8 @@ Bun.serve<WsData, never>({
       if (request.method !== 'POST') {
         return errorResponse(405, makeDiag('host', 'method_not_allowed', `method ${request.method} not allowed`))
       }
-      const checkActor = manifest.actors[0]
-      if (checkActor) {
-        const check = await dispatch(checkActor, '__auth', '', credential)
-        if (!check.ok) return check
-      }
+      const denied = authorizeCredential(credential)
+      if (denied) return denied
       const contentTypeHeader = request.headers.get('content-type') ?? 'application/octet-stream'
       let bytes: Uint8Array
       let contentType = contentTypeHeader.split(';')[0].trim() || 'application/octet-stream'
@@ -2511,11 +2635,8 @@ Bun.serve<WsData, never>({
         })
       }
       if (request.method === 'DELETE') {
-        const checkActor = manifest.actors[0]
-        if (checkActor) {
-          const check = await dispatch(checkActor, '__auth', '', credential)
-          if (!check.ok) return check
-        }
+        const denied = authorizeCredential(credential)
+        if (denied) return denied
         const session = verifySession(credential)
         if (session && !session.roles.includes('admin')) {
           const meta = await storageBackend.getMeta(id)
@@ -2563,23 +2684,83 @@ Bun.serve<WsData, never>({
   websocket: {
     open(socket) {
       if (socket.data.kind === 'live') {
-        const connection = client[socket.data.name].getOrCreate([socket.data.key]).connect()
+        const connection = connectActor(socket.data.name, socket.data.key)
         connection.on('state', (state: string) => socket.send(JSON.stringify({ state })))
         socket.data.connection = connection
       } else {
         activeSyncSockets.set(socket.data.socketId, socket.data)
+        activeSyncWs.set(socket.data.socketId, socket)
       }
     },
     message(socket, raw) {
       if (socket.data.kind !== 'sync') return
       const data = socket.data
-      let msg: { op?: string; add?: QuerySub[]; remove?: string[] } | null = null
+      let msg: {
+        op?: string
+        add?: QuerySub[]
+        remove?: string[]
+        rooms?: string[]
+        room?: string
+        data?: unknown
+      } | null = null
       try {
         msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw))
       } catch {
         return
       }
-      if (!msg || msg.op !== 'modify') return
+      if (!msg || !msg.op) return
+      if (msg.op === 'presence_sync') {
+        const rooms = Array.isArray(msg.rooms) ? msg.rooms.filter((r): r is string => typeof r === 'string') : []
+        const { changedRooms, snapshotsForSelf } = presenceHub.syncRooms(
+          { socketId: data.socketId, user: data.user, userId: data.userId },
+          rooms,
+        )
+        const changedSet = new Set(changedRooms)
+        for (const room of changedRooms) broadcastPresence(room)
+        for (const snap of snapshotsForSelf) {
+          if (!changedSet.has(snap.room)) {
+            try {
+              socket.send(
+                JSON.stringify({
+                  op: 'presence',
+                  room: snap.room,
+                  peers: snap.peers,
+                  heartbeat_ms: presenceHeartbeatMs,
+                }),
+              )
+            } catch {}
+          }
+        }
+        return
+      }
+      if (msg.op === 'presence_update') {
+        if (typeof msg.room !== 'string' || !msg.room.trim()) return
+        const payload = typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data ?? {})
+        const updated = presenceHub.update(
+          { socketId: data.socketId, user: data.user, userId: data.userId },
+          msg.room,
+          payload,
+        )
+        if (updated) broadcastPresence(updated.room)
+        return
+      }
+      if (msg.op === 'presence_leave') {
+        if (typeof msg.room !== 'string' || !msg.room.trim()) return
+        if (presenceHub.leave(data.socketId, msg.room)) {
+          broadcastPresence(msg.room.trim())
+        }
+        return
+      }
+      if (msg.op === 'presence_heartbeat') {
+        const rooms = Array.isArray(msg.rooms) ? msg.rooms.filter((r): r is string => typeof r === 'string') : undefined
+        const { restoredRooms } = presenceHub.heartbeat(
+          { socketId: data.socketId, user: data.user, userId: data.userId },
+          rooms,
+        )
+        for (const room of restoredRooms) broadcastPresence(room)
+        return
+      }
+      if (msg.op !== 'modify') return
       for (const id of msg.remove ?? []) {
         data.subs.delete(id)
         data.dirty.delete(id)
@@ -2607,6 +2788,9 @@ Bun.serve<WsData, never>({
       }
       socket.data.closed = true
       activeSyncSockets.delete(socket.data.socketId)
+      activeSyncWs.delete(socket.data.socketId)
+      const changedRooms = presenceHub.disconnect(socket.data.socketId)
+      for (const room of changedRooms) broadcastPresence(room)
       socket.data.subs.clear()
       socket.data.dirty.clear()
       for (const conn of socket.data.actorListeners.values()) void conn.dispose()

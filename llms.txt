@@ -13,12 +13,13 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - Table/schema: declare tables, columns, indexes, and FTS5 `fts_tables` (`stack.FtsTable` with optional external `content_table`, `content_rowid`, and `tokenize`) in `app/db/schema.blood` (`stack.Schema`), diff/generate migrations with `bun run db:diff` / `bun run db:generate` (`app/db/migrations/NNNN_name.sql`, checksum-tracked in `_stack_migrations`), use generated `db.tables.*` typed row/search helpers (`db.tables.search_<fts>`) or `ctx.db.exec`/`ctx.db.query<Row>` (validated at compile time including FTS5 `MATCH` queries); actor state (`_stack_state`) and SQL writes commit atomically in one SQLite transaction, and `/api/sync` uses row-level/key-predicate and FTS5 content-table invalidation
 - Actor-to-actor calls: `ctx.actors.call<TargetAction, TargetState>(actor, key, action)?`, `ctx.actors.get<TargetState>(actor, key)?`, and `ctx.actors.query<R>(actor, key, query, args)?`
 - Navigation & route params: `stack.navigate(mut app, "/counters/alpha")`, `cx.param("id")` / `cx.param_or("id", fallback)` on both web and native BloodUI
+- Ephemeral presence channels: subscribe in `view` via `cx.presence<T>(room)` / `cx.presence_peers(room)` / `cx.presence_count(room)` and publish in event handlers via `stack.set_presence<T>(mut app, room, data)` / `stack.leave_presence(mut app, room)`; multiplexed over `/api/sync` (`presence_sync`, `presence_update`, `presence_leave`, `presence_heartbeat` -> `presence`) with zero SQLite writes and automatic disconnect/heartbeat TTL (`STACK_PRESENCE_TTL_MS`, default 30s) cleanup
 - Auth: `app/middleware.blood` (`authorize(env, token, session)`) + `host/auth.ts` (salted `password_hash` via `argon2id`/`bcrypt`/`scrypt` or legacy plaintext in `STACK_USERS`, plus OAuth2/OIDC PKCE via GitHub/Google/generic OIDC), read `ctx.auth.user`, `ctx.auth.user_id`, `ctx.auth.roles`, `ctx.auth.has_role("admin")`
 - Secret or config: add a `pub NAME: str` field to `app/env.blood`, read `ctx.env.NAME` (loaded from env, `STACK_SECRETS_FILE`, or `STACK_SECRETS_DIR`; verified not to leak into `gen/client.wasm`)
 
 ## Commands
 
-- `bun run init <dir>` (`bun cli/stack.ts init <dir> [--name <pkg>] [--force] [--json]`) scaffolds a standalone app directory runnable with `--dir <dir>`
+- `blood-stack init <dir>` (`bun cli/stack.ts init <dir> [--name <pkg>] [--blood-stack <spec>] [--force] [--json]`) scaffolds a standalone app with `package.json` depending on `blood-stack`, runnable from any external directory via `blood-stack dev|build|check|test|deploy` (or `--dir <dir>` from the monorepo)
 - `bun run dev` (watches `app/`, `stack/`, `host/` and reloads host on change; serves `/_stack` dev dashboard)
 - `bun run build`
 - `bun run check` (runs compile-time SQL checking + `blood check` + env separation; add `-- --json` for structured JSON diagnostics)
@@ -38,7 +39,7 @@ Read AGENTS.md for the rules. Blood syntax: `blood guide`.
 - `GET /api/query/{actor}/{key}/{query}?args=<json>` evaluates a read-only reactive query
 - `POST /api/action/{actor}/{key}/{action}` runs an external HTTP action (`action_<name>`) with JSON args
 - `POST /api/storage` uploads a blob and returns `{id, url, content_type, size}`; `GET|HEAD /api/storage/{id}` serves it; `DELETE /api/storage/{id}` deletes it
-- `GET /api/sync` is a multiplexed WebSocket (`modify` / `transition`) authenticated via `stack_session` cookie, `Authorization: Bearer`, or `?token=`
+- `GET /api/sync` is a multiplexed WebSocket (`modify` / `transition` for reactive queries, and `presence_sync` / `presence_update` / `presence_leave` / `presence_heartbeat` / `presence` for ephemeral room presence) authenticated via `stack_session` cookie, `Authorization: Bearer`, or `?token=`
 - `GET /_stack` serves the local dev dashboard UI; `/_stack/api/{overview,actors,routes,migrations,crons,jobs,sync,db/tables,db/rows}` (GET) and `/_stack/api/db/query` (POST read-only SQL) expose structured inspection JSON (disabled in `STACK_PROD=1` unless `STACK_DASHBOARD=1` with admin auth)
 - Errors return `{"error": "<code>", "diagnostic": {"source", "severity", "code", "message", "actor", "key"}}`
 

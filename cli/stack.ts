@@ -17,10 +17,29 @@ import { scaffoldProject } from './init'
 export { checkActorSql, checkProjectSql, diffSchemaMigrations, generateDbBlood, generateMigrationFile, loadSchemaFile, parseSchemaSource, scaffoldProject }
 
 const frameworkRoot = resolve(import.meta.dir, '..')
-let root = process.env.STACK_PROJECT_DIR ? resolve(frameworkRoot, process.env.STACK_PROJECT_DIR) : frameworkRoot
+
+function resolveDefaultProjectRoot(): string {
+  const envDir = process.env.STACK_PROJECT_DIR
+  if (envDir) {
+    const fromCwd = resolve(process.cwd(), envDir)
+    if (existsSync(fromCwd)) return fromCwd
+    return resolve(frameworkRoot, envDir)
+  }
+  const cwd = process.cwd()
+  if (existsSync(join(cwd, 'package.blood')) && existsSync(join(cwd, 'app'))) {
+    return cwd
+  }
+  return frameworkRoot
+}
+
+let root = resolveDefaultProjectRoot()
+
+export function getProjectRoot(): string {
+  return root
+}
 
 export function setProjectRoot(dir?: string) {
-  root = dir ? resolve(process.cwd(), dir) : frameworkRoot
+  root = dir ? resolve(process.cwd(), dir) : resolveDefaultProjectRoot()
 }
 
 export type Diagnostic = {
@@ -696,6 +715,16 @@ async function buildNative(jsonMode = false): Promise<{ ok: boolean; diagnostics
 
 export async function startEngine(name: string, port: number) {
   const running = Bun.spawnSync(['docker', 'inspect', '-f', '{{.State.Running}}', name]).stdout.toString().trim()
+  if (running !== 'true') {
+    const holders = Bun.spawnSync(['docker', 'ps', '--filter', `publish=${port}`, '--format', '{{.Names}}'])
+      .stdout.toString()
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== name && s.startsWith('blood-stack-'))
+    for (const holder of holders) {
+      await sh(['docker', 'stop', holder])
+    }
+  }
   if (running === 'false') await sh(['docker', 'start', name])
   if (running === '') {
     const dc = 'RIVET__TOPOLOGY__DATACENTERS__DEFAULT'
@@ -749,8 +778,29 @@ export async function startHost(ports: Ports, extra: Record<string, string> = {}
   throw new Error('host did not become healthy')
 }
 
+export function resolveEngineName(
+  baseName: string,
+  projectDir: string,
+  enginePort: number,
+  defaultPort: number,
+  explicitName?: string,
+): string {
+  if (explicitName && explicitName.trim()) return explicitName.trim()
+  const resolved = resolve(projectDir)
+  const projectSuffix =
+    resolved === frameworkRoot
+      ? ''
+      : `-${new Bun.CryptoHasher('sha256').update(resolved).digest('hex').slice(0, 8)}`
+  const portSuffix = enginePort === defaultPort ? '' : `-${enginePort}`
+  return `${baseName}${projectSuffix}${portSuffix}`
+}
+
 async function runDev(jsonMode: boolean) {
-  const ports = { engine: 6420, runner: 6421, gateway: 8787 }
+  const ports = {
+    engine: Number(process.env.STACK_ENGINE_PORT ?? 6420),
+    runner: Number(process.env.STACK_RUNNER_PORT ?? 6421),
+    gateway: Number(process.env.STACK_PORT ?? 8787),
+  }
   const sqlDiags = checkProjectSql(root)
   if (sqlDiags.length > 0) {
     if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'check', diagnostics: sqlDiags }))
@@ -759,7 +809,8 @@ async function runDev(jsonMode: boolean) {
   }
   const initial = await buildWasm(jsonMode)
   if (!initial.ok) throw new Error('initial wasm build failed')
-  await startEngine('blood-stack-dev', ports.engine)
+  const engineName = resolveEngineName('blood-stack-dev', root, ports.engine, 6420, process.env.STACK_ENGINE_NAME)
+  await startEngine(engineName, ports.engine)
   const hostExtra: Record<string, string> = jsonMode ? { STACK_DEV: '1', STACK_JSON: '1' } : { STACK_DEV: '1' }
   let current = await startHost(ports, hostExtra)
   if (jsonMode) {
@@ -935,11 +986,13 @@ async function main(args: string[]) {
   }
   const nameIdx = args.indexOf('--name')
   const explicitName = nameIdx !== -1 ? args[nameIdx + 1] : undefined
+  const pkgSpecIdx = args.indexOf('--blood-stack')
+  const bloodStackVersion = pkgSpecIdx !== -1 ? args[pkgSpecIdx + 1] : undefined
   const forceFlag = args.includes('--force')
   const jsonMode = args.includes('--json') || process.env.STACK_JSON === '1'
   const positional: string[] = []
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--dir' || args[i] === '--name') {
+    if (args[i] === '--dir' || args[i] === '--name' || args[i] === '--blood-stack') {
       i++
       continue
     }
@@ -953,7 +1006,7 @@ async function main(args: string[]) {
         source: 'cli',
         severity: 'error',
         code: 'missing_target_dir',
-        message: 'usage: stack init <dir> [--name <package>] [--force] [--json]',
+        message: 'usage: blood-stack init <dir> [--name <package>] [--blood-stack <spec>] [--force] [--json]',
       }
       if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'init', diagnostics: [diag] }))
       else console.error(diag.message)
@@ -963,6 +1016,7 @@ async function main(args: string[]) {
       targetDir: target,
       frameworkRoot,
       packageName: explicitName,
+      bloodStackVersion,
       force: forceFlag,
     })
     if (!result.ok) {
@@ -981,7 +1035,7 @@ async function main(args: string[]) {
     } else {
       const displayTarget = /[\s"'$`\\]/.test(target) ? JSON.stringify(target) : target
       console.log(`scaffolded blood-stack app "${result.packageName}" in ${result.dir}`)
-      console.log(`next:\n  bun cli/stack.ts dev --dir ${displayTarget}\n  bun cli/stack.ts build --dir ${displayTarget}`)
+      console.log(`next:\n  cd ${displayTarget}\n  bun install\n  bun run dev`)
     }
     return
   }
@@ -1101,17 +1155,35 @@ async function main(args: string[]) {
       for (const d of sepDiags) console.error(`[${d.source}:${d.code}] ${d.message}`)
       process.exit(1)
     }
-    await startEngine('blood-stack-test', 6440)
-    const { url, child } = await startHost({ engine: 6440, runner: 6441, gateway: 8788 }, { STACK_DISABLE_CRONS: '1' })
+    const testPorts = {
+      engine: Number(process.env.STACK_TEST_ENGINE_PORT ?? 6440),
+      runner: Number(process.env.STACK_TEST_RUNNER_PORT ?? 6441),
+      gateway: Number(process.env.STACK_TEST_PORT ?? 8788),
+    }
+    const engineName = resolveEngineName(
+      'blood-stack-test',
+      root,
+      testPorts.engine,
+      6440,
+      process.env.STACK_TEST_ENGINE_NAME,
+    )
+    await startEngine(engineName, testPorts.engine)
+    const { url, child } = await startHost(testPorts, { STACK_DISABLE_CRONS: '1' })
     try {
       await sh(['blood', 'test'], { ...bloodEnv(), STACK_URL: url, STACK_TOKEN: process.env.STACK_AUTH_TOKEN ?? '' })
     } finally {
       child.kill()
       await child.exited
     }
-    await sh(['bun', 'test', './tests/'])
+    const testsDir = join(root, 'tests')
+    if (
+      existsSync(testsDir) &&
+      readdirSync(testsDir).some((f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f))
+    ) {
+      await sh(['bun', 'test', './tests/'])
+    }
   } else {
-    console.error('usage: stack <init|dev|build|check|test|deploy|db> [--dir <path>] [--json] [--dry-run]')
+    console.error('usage: blood-stack <init|dev|build|check|test|deploy|db> [--dir <path>] [--json] [--dry-run]')
     process.exit(2)
   }
 }

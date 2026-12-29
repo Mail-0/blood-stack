@@ -582,6 +582,7 @@ test('deploy --target cloudflare --dry-run --json emits wrangler artifacts witho
 test('deploy --target cloudflare provisions Rivet namespace, invokes wrangler, registers runner, and runs smoke check', async () => {
   snapshotEnv()
   const calls: string[] = []
+  const deletedSecrets: string[] = []
   let registeredRunnerUrl = ''
   let uploadedSecrets: Record<string, string> = {}
 
@@ -615,6 +616,24 @@ test('deploy --target cloudflare provisions Rivet namespace, invokes wrangler, r
       if (url.pathname === '/accounts/acct-cf/workers/subdomain') {
         calls.push('cf:subdomain')
         return Response.json({ success: true, result: { subdomain: 'demo-sub' } })
+      }
+      if (request.method === 'GET' && url.pathname === '/accounts/acct-cf/workers/scripts/blood-stack/secrets') {
+        calls.push('cf:list-secrets')
+        return Response.json({
+          success: true,
+          result: [
+            { name: 'STACK_AUTH_TOKEN', type: 'secret_text' },
+            { name: 'STACK_AUTH_SECRET', type: 'secret_text' },
+            { name: 'STACK_USERS', type: 'secret_text' },
+            { name: 'AWS_ACCESS_KEY_ID', type: 'secret_text' },
+            { name: 'CUSTOM_USER_SECRET', type: 'secret_text' },
+          ],
+        })
+      }
+      if (request.method === 'DELETE' && url.pathname.startsWith('/accounts/acct-cf/workers/scripts/blood-stack/secrets/')) {
+        const secretName = decodeURIComponent(url.pathname.split('/').pop() ?? '')
+        deletedSecrets.push(secretName)
+        return Response.json({ success: true })
       }
       if (request.method === 'GET' && url.pathname === '/projects/default/namespaces') {
         calls.push('rivet:list-ns')
@@ -690,11 +709,13 @@ echo "Deployed https://blood-stack.demo-sub.workers.dev"
     expect(uploadedSecrets.STACK_SKIP_RUNNER_REGISTRATION).toBe('1')
     expect(uploadedSecrets.STACK_RUNNER_URL).toBe('https://blood-stack.demo-sub.workers.dev')
     expect(uploadedSecrets.RIVET_ENDPOINT).toContain('sk_cf_minted')
+    expect(deletedSecrets).toEqual(['STACK_AUTH_SECRET', 'STACK_USERS', 'AWS_ACCESS_KEY_ID'])
     expect(calls).toEqual([
       'rivet:list-ns',
       'rivet:create-ns',
       'rivet:mint-token',
       'cf:subdomain',
+      'cf:list-secrets',
       'rivet:datacenters',
       'rivet:put-runner',
     ])
@@ -704,3 +725,12 @@ echo "Deployed https://blood-stack.demo-sub.workers.dev"
     Bun.spawnSync(['rm', '-f', fakeWranglerPath, capturedSecretsPath])
   }
 }, 60_000)
+
+test('generateCloudflareWorker incorporates releaseId into Durable Object instance name', () => {
+  const workerA = generateCloudflareWorker('aaa111')
+  const workerB = generateCloudflareWorker('bbb222')
+  expect(workerA).toContain('const RELEASE_ID = "aaa111"')
+  expect(workerB).toContain('const RELEASE_ID = "bbb222"')
+  expect(workerA).toContain('JSON.stringify([RELEASE_ID, sorted])')
+  expect(workerA).not.toBe(workerB)
+})

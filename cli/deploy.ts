@@ -68,6 +68,56 @@ function flagValue(args: string[], name: string): string | undefined {
   return undefined
 }
 
+const STORAGE_ENV_KEYS = [
+  'STACK_S3_BUCKET',
+  'S3_BUCKET',
+  'STACK_S3_ENDPOINT',
+  'S3_ENDPOINT',
+  'STACK_S3_REGION',
+  'AWS_REGION',
+  'STACK_S3_ACCESS_KEY_ID',
+  'S3_ACCESS_KEY_ID',
+  'AWS_ACCESS_KEY_ID',
+  'STACK_S3_SECRET_ACCESS_KEY',
+  'S3_SECRET_ACCESS_KEY',
+  'AWS_SECRET_ACCESS_KEY',
+  'STACK_S3_PREFIX',
+  'STACK_STORAGE_DIR',
+]
+
+const OAUTH_ENV_KEYS = [
+  'STACK_OAUTH_GITHUB_CLIENT_ID',
+  'STACK_OAUTH_GITHUB_CLIENT_SECRET',
+  'STACK_OAUTH_GITHUB_AUTH_URL',
+  'STACK_OAUTH_GITHUB_TOKEN_URL',
+  'STACK_OAUTH_GITHUB_USER_URL',
+  'STACK_OAUTH_GITHUB_SCOPES',
+  'STACK_OAUTH_GOOGLE_CLIENT_ID',
+  'STACK_OAUTH_GOOGLE_CLIENT_SECRET',
+  'STACK_OAUTH_GOOGLE_AUTH_URL',
+  'STACK_OAUTH_GOOGLE_TOKEN_URL',
+  'STACK_OAUTH_GOOGLE_USER_URL',
+  'STACK_OAUTH_GOOGLE_SCOPES',
+  'STACK_OAUTH_OIDC_ISSUER',
+  'STACK_OAUTH_OIDC_CLIENT_ID',
+  'STACK_OAUTH_OIDC_CLIENT_SECRET',
+  'STACK_OAUTH_OIDC_NAME',
+  'STACK_OAUTH_OIDC_AUTH_URL',
+  'STACK_OAUTH_OIDC_TOKEN_URL',
+  'STACK_OAUTH_OIDC_USER_URL',
+  'STACK_OAUTH_OIDC_SCOPES',
+  'STACK_OAUTH_REDIRECT_BASE',
+  'STACK_OAUTH_DEFAULT_ROLES',
+]
+
+const MANAGED_CLOUDFLARE_SECRET_KEYS = new Set([
+  'STACK_AUTH_TOKEN',
+  'STACK_AUTH_SECRET',
+  'STACK_USERS',
+  ...OAUTH_ENV_KEYS,
+  ...STORAGE_ENV_KEYS,
+])
+
 function makeDiag(code: string, message: string): Diagnostic {
   return { source: 'cli', severity: 'error', code, message }
 }
@@ -174,7 +224,68 @@ export function parseImageRef(image: string): { repository: string; tag: string 
   return { repository: image, tag: 'latest' }
 }
 
+function isExternalProject(projectRoot: string): boolean {
+  if (projectRoot === root) return false
+  const rel = relative(root, projectRoot).replaceAll('\\', '/')
+  return rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel)
+}
+
+function findOutOfContextBloodStackSpec(projectRoot: string): string | null {
+  const pkgPath = join(projectRoot, 'package.json')
+  if (!existsSync(pkgPath)) return null
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    const spec = pkg.dependencies?.['blood-stack'] ?? pkg.devDependencies?.['blood-stack']
+    if (typeof spec !== 'string') return null
+    const rawPath = spec.startsWith('file:')
+      ? spec.slice('file:'.length)
+      : spec.startsWith('link:')
+        ? spec.slice('link:'.length)
+        : spec.startsWith('.') || spec.startsWith('/')
+          ? spec
+          : null
+    if (!rawPath) return null
+    const resolvedTarget = resolve(projectRoot, rawPath)
+    const rel = relative(projectRoot, resolvedTarget).replaceAll('\\', '/')
+    if (rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) {
+      return spec
+    }
+  } catch {}
+  return null
+}
+
 export function generateDockerfile(projectRoot = root): string {
+  if (isExternalProject(projectRoot)) {
+    const hasLockfile = existsSync(join(projectRoot, 'bun.lock'))
+    const hasMigrations = existsSync(join(projectRoot, 'app/db/migrations'))
+    const copyPkg = hasLockfile ? 'COPY package.json bun.lock ./' : 'COPY package.json ./'
+    const copyMigrationsLine = hasMigrations ? 'COPY app/db/migrations ./app/db/migrations\n' : ''
+    const installFlags = hasLockfile
+      ? '--frozen-lockfile --production --ignore-scripts --no-cache'
+      : '--production --ignore-scripts --no-cache'
+    return `FROM oven/bun:1-slim
+WORKDIR /app
+${copyPkg}
+RUN bun install ${installFlags} \\
+  && rm -rf /root/.bun/install/cache \\
+    node_modules/@rivet-dev/agentos-* \\
+    node_modules/@agentos-software \\
+    node_modules/@rivetkit/engine-cli-* \\
+    node_modules/googleapis \\
+    node_modules/pyodide
+${copyMigrationsLine}COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
+ENV STACK_PROJECT_DIR=/app
+ENV STACK_PROD=1
+ENV STACK_HOST=0.0.0.0
+ENV STACK_PORT=8787
+ENV STACK_RUNNER_PORT=6421
+EXPOSE 8787 6421
+CMD ["sh", "-c", "export STACK_PORT=\${PORT:-\${STACK_PORT:-8787}}; exec bun node_modules/blood-stack/host/host.ts"]
+`
+  }
   const relProject = projectRoot === root ? '' : relative(root, projectRoot).replaceAll('\\', '/')
   const projectPrefix = relProject && !relProject.startsWith('..') ? `${relProject}/` : ''
   const hasSpaces = /\s/.test(projectPrefix)
@@ -227,11 +338,12 @@ export function deriveCloudflareWorkerName(args: string[], projectRoot = root): 
   return 'blood-stack'
 }
 
-export function generateCloudflareWorker(): string {
+export function generateCloudflareWorker(releaseId = ''): string {
   return `import { DurableObject } from 'cloudflare:workers'
 
 const PORT = 8787
 const INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000
+const RELEASE_ID = ${JSON.stringify(releaseId)}
 
 type ContainerHandle = {
   running: boolean
@@ -261,7 +373,7 @@ async function instanceNameForEnv(env: Env): Promise<string> {
   const sorted = Object.keys(containerEnv)
     .sort()
     .map((k) => [k, containerEnv[k]])
-  const envKey = JSON.stringify(sorted)
+  const envKey = JSON.stringify([RELEASE_ID, sorted])
   if (cachedInstanceName && cachedEnvKey === envKey) return cachedInstanceName
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(envKey))
   const hex = Array.from(new Uint8Array(digest))
@@ -361,7 +473,8 @@ export function generateWranglerConfig(opts: {
 }): string {
   const projectRoot = opts.projectRoot ?? root
   const deployDir = join(projectRoot, 'gen/deploy')
-  const buildContext = relative(deployDir, root).replaceAll('\\', '/') || '.'
+  const contextTarget = isExternalProject(projectRoot) ? projectRoot : root
+  const buildContext = relative(deployDir, contextTarget).replaceAll('\\', '/') || '.'
   const config: Record<string, unknown> = {
     name: opts.workerName,
     ...(opts.accountId ? { account_id: opts.accountId } : {}),
@@ -423,11 +536,15 @@ async function runCommand(
 
 async function buildAndPushDockerImage(
   image: string,
-  opts: { build: boolean; push: boolean; quiet: boolean },
+  opts: { build: boolean; push: boolean; quiet: boolean; projectRoot?: string },
 ): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
   if (opts.build) {
-    const buildRes = await runCommand(['docker', 'build', '-f', 'gen/deploy/Dockerfile', '-t', image, '.'], {
+    const projectRoot = opts.projectRoot ?? root
+    const buildCwd = isExternalProject(projectRoot) ? projectRoot : root
+    const dockerfilePath = relative(buildCwd, join(projectRoot, 'gen/deploy/Dockerfile')).replaceAll('\\', '/')
+    const buildRes = await runCommand(['docker', 'build', '-f', dockerfilePath, '-t', image, '.'], {
       quiet: opts.quiet,
+      cwd: buildCwd,
     })
     if (!buildRes.ok) {
       return {
@@ -960,19 +1077,49 @@ async function deployToCloudflare(opts: {
         ),
       }
     }
-    if (!secretPayload.STACK_AUTH_TOKEN) {
-      await runCommand(
-        [...wranglerBin, 'secret', 'delete', 'STACK_AUTH_TOKEN', '-c', opts.wranglerConfigPath, '--force'],
-        {
-          quiet: true,
-          cwd: root,
-          env: {
-            ...(process.env as Record<string, string>),
-            CLOUDFLARE_API_TOKEN: opts.apiToken,
-            CLOUDFLARE_ACCOUNT_ID: opts.accountId,
-          },
-        },
-      ).catch(() => {})
+    try {
+      const secretsUrl = `${cfApiBase}/accounts/${encodeURIComponent(opts.accountId)}/workers/scripts/${encodeURIComponent(opts.workerName)}/secrets`
+      const listRes = await fetch(secretsUrl, {
+        headers: { authorization: `Bearer ${opts.apiToken}` },
+      })
+      if (!listRes.ok && listRes.status !== 404) {
+        return {
+          ok: false,
+          diagnostic: makeDiag(
+            'cloudflare_secret_failed',
+            `failed to list Cloudflare secrets (HTTP ${listRes.status})`,
+          ),
+        }
+      }
+      if (listRes.ok) {
+        const body = (await listRes.json()) as { result?: Array<{ name?: string }> }
+        const staleNames = (body.result ?? [])
+          .map((s) => s.name ?? '')
+          .filter((name) => name && MANAGED_CLOUDFLARE_SECRET_KEYS.has(name) && !(name in secretPayload))
+        for (const name of staleNames) {
+          const delRes = await fetch(`${secretsUrl}/${encodeURIComponent(name)}`, {
+            method: 'DELETE',
+            headers: { authorization: `Bearer ${opts.apiToken}` },
+          })
+          if (!delRes.ok && delRes.status !== 404) {
+            return {
+              ok: false,
+              diagnostic: makeDiag(
+                'cloudflare_secret_failed',
+                `failed to delete stale Cloudflare secret ${name} (HTTP ${delRes.status})`,
+              ),
+            }
+          }
+        }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostic: makeDiag(
+          'cloudflare_secret_failed',
+          `failed to sync Cloudflare secrets: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      }
     }
     if (!effectiveRunnerUrl) {
       const combined = `${res.stdout}\n${res.stderr}`
@@ -1456,14 +1603,29 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     diagnostics.push(makeDiag('missing_image', 'STACK_IMAGE or --image <repo:tag> is required for --target docker'))
   }
 
+  if ((target === 'cloudflare' || (target === 'docker' && !noBuildImage)) && !allowLocal) {
+    const deployProjectRoot = deps.projectRoot ?? root
+    if (isExternalProject(deployProjectRoot)) {
+      const localSpec = findOutOfContextBloodStackSpec(deployProjectRoot)
+      if (localSpec) {
+        diagnostics.push(
+          makeDiag(
+            'local_blood_stack_dependency',
+            `package.json depends on local blood-stack "${localSpec}" outside the container build context; switch to a published version or pass --allow-local for local dry-runs`,
+          ),
+        )
+      }
+    }
+  }
+
   if (target === 'cloudflare') {
     const cfProjectRoot = deps.projectRoot ?? root
     const relProject = relative(root, cfProjectRoot).replaceAll('\\', '/')
-    if (relProject.startsWith('..')) {
+    if (relProject.startsWith('..') && !existsSync(join(cfProjectRoot, 'package.json'))) {
       diagnostics.push(
         makeDiag(
           'external_project_dir',
-          `--dir "${cfProjectRoot}" is outside the blood-stack checkout "${root}"; Cloudflare container builds require the project inside the build context`,
+          `--dir "${cfProjectRoot}" is outside the blood-stack checkout "${root}" and has no package.json; add a package.json depending on blood-stack to deploy standalone`,
         ),
       )
     }
@@ -1553,6 +1715,20 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   mkdirSync(deployDir, { recursive: true })
   const serverHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(projectRoot, 'gen/server.wasm'))).digest('hex')
   const clientHash = new Bun.CryptoHasher('sha256').update(readFileSync(join(projectRoot, 'gen/client.wasm'))).digest('hex')
+  const releaseHasher = new Bun.CryptoHasher('sha256')
+  releaseHasher.update(serverHash)
+  releaseHasher.update(clientHash)
+  for (const dir of ['host', 'web']) {
+    const absDir = join(root, dir)
+    if (!existsSync(absDir)) continue
+    for (const entry of readdirSync(absDir).sort()) {
+      const full = join(absDir, entry)
+      if (!statSync(full).isFile()) continue
+      releaseHasher.update(entry)
+      releaseHasher.update(readFileSync(full))
+    }
+  }
+  const releaseHash = releaseHasher.digest('hex').slice(0, 12)
   const cfWorkerName = target === 'cloudflare' ? deriveCloudflareWorkerName(args, projectRoot) : ''
 
   const writeArtifacts = () => {
@@ -1566,7 +1742,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     writeFileSync(join(deployDir, 'rivet-runner.json'), JSON.stringify(runnerConfig, null, 2))
     writeFileSync(join(deployDir, 'Dockerfile'), generateDockerfile(projectRoot))
     if (target === 'cloudflare') {
-      writeFileSync(join(deployDir, 'worker.ts'), generateCloudflareWorker())
+      writeFileSync(join(deployDir, 'worker.ts'), generateCloudflareWorker(releaseHash))
       writeFileSync(
         join(deployDir, 'wrangler.jsonc'),
         generateWranglerConfig({
@@ -1608,24 +1784,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     if (val) runtimeEnv[key] = val
   }
   const hasS3Bucket = Boolean(effectiveEnv('STACK_S3_BUCKET') || effectiveEnv('S3_BUCKET'))
-  const storageEnvKeys = hasS3Bucket
-    ? [
-        'STACK_S3_BUCKET',
-        'S3_BUCKET',
-        'STACK_S3_ENDPOINT',
-        'S3_ENDPOINT',
-        'STACK_S3_REGION',
-        'AWS_REGION',
-        'STACK_S3_ACCESS_KEY_ID',
-        'S3_ACCESS_KEY_ID',
-        'AWS_ACCESS_KEY_ID',
-        'STACK_S3_SECRET_ACCESS_KEY',
-        'S3_SECRET_ACCESS_KEY',
-        'AWS_SECRET_ACCESS_KEY',
-        'STACK_S3_PREFIX',
-        'STACK_STORAGE_DIR',
-      ]
-    : ['STACK_STORAGE_DIR']
+  const storageEnvKeys = hasS3Bucket ? STORAGE_ENV_KEYS : ['STACK_STORAGE_DIR']
   for (const key of storageEnvKeys) {
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
@@ -1634,31 +1793,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
   if (effectiveToken) runtimeEnv.STACK_AUTH_TOKEN = effectiveToken
   if (effectiveSecret) runtimeEnv.STACK_AUTH_SECRET = effectiveSecret
   if (effectiveUsersRaw) runtimeEnv.STACK_USERS = effectiveUsersRaw
-  const oauthEnvKeys = [
-    'STACK_OAUTH_GITHUB_CLIENT_ID',
-    'STACK_OAUTH_GITHUB_CLIENT_SECRET',
-    'STACK_OAUTH_GITHUB_AUTH_URL',
-    'STACK_OAUTH_GITHUB_TOKEN_URL',
-    'STACK_OAUTH_GITHUB_USER_URL',
-    'STACK_OAUTH_GITHUB_SCOPES',
-    'STACK_OAUTH_GOOGLE_CLIENT_ID',
-    'STACK_OAUTH_GOOGLE_CLIENT_SECRET',
-    'STACK_OAUTH_GOOGLE_AUTH_URL',
-    'STACK_OAUTH_GOOGLE_TOKEN_URL',
-    'STACK_OAUTH_GOOGLE_USER_URL',
-    'STACK_OAUTH_GOOGLE_SCOPES',
-    'STACK_OAUTH_OIDC_ISSUER',
-    'STACK_OAUTH_OIDC_CLIENT_ID',
-    'STACK_OAUTH_OIDC_CLIENT_SECRET',
-    'STACK_OAUTH_OIDC_NAME',
-    'STACK_OAUTH_OIDC_AUTH_URL',
-    'STACK_OAUTH_OIDC_TOKEN_URL',
-    'STACK_OAUTH_OIDC_USER_URL',
-    'STACK_OAUTH_OIDC_SCOPES',
-    'STACK_OAUTH_REDIRECT_BASE',
-    'STACK_OAUTH_DEFAULT_ROLES',
-  ]
-  for (const key of oauthEnvKeys) {
+  for (const key of OAUTH_ENV_KEYS) {
     const val = effectiveEnv(key)
     if (val) runtimeEnv[key] = val
   }
@@ -1670,7 +1805,7 @@ export async function runDeployPipeline(args: string[], jsonMode: boolean, deps:
     const shouldBuildDocker = Boolean(image) && !noBuildImage && (target === 'docker' || target === 'railway' || target === 'rivet-managed')
     const shouldPushDocker = Boolean(image) && !noPush && (shouldBuildDocker || target === 'docker')
     if (shouldBuildDocker || shouldPushDocker) {
-      const dockerRes = await buildAndPushDockerImage(image, { build: shouldBuildDocker, push: shouldPushDocker, quiet: jsonMode })
+      const dockerRes = await buildAndPushDockerImage(image, { build: shouldBuildDocker, push: shouldPushDocker, quiet: jsonMode, projectRoot })
       if (!dockerRes.ok) {
         const result: DeployResult = {
           ok: false,
