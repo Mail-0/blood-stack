@@ -183,7 +183,9 @@ function isExternalProject(projectRoot: string): boolean {
 export function generateDockerfile(projectRoot = root): string {
   if (isExternalProject(projectRoot)) {
     const hasLockfile = existsSync(join(projectRoot, 'bun.lock'))
+    const hasMigrations = existsSync(join(projectRoot, 'app/db/migrations'))
     const copyPkg = hasLockfile ? 'COPY package.json bun.lock ./' : 'COPY package.json ./'
+    const copyMigrationsLine = hasMigrations ? 'COPY app/db/migrations ./app/db/migrations\n' : ''
     const installFlags = hasLockfile
       ? '--frozen-lockfile --production --ignore-scripts --no-cache'
       : '--production --ignore-scripts --no-cache'
@@ -197,8 +199,7 @@ RUN bun install ${installFlags} \\
     node_modules/@rivetkit/engine-cli-* \\
     node_modules/googleapis \\
     node_modules/pyodide
-COPY app/db/migrations ./app/db/migrations
-COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
+${copyMigrationsLine}COPY gen/server.wasm gen/client.wasm gen/manifest.json ./gen/
 ENV STACK_PROJECT_DIR=/app
 ENV STACK_PROD=1
 ENV STACK_HOST=0.0.0.0
