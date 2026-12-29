@@ -13,6 +13,8 @@ import {
 } from './db'
 import { runDeployPipeline, type DeployResult } from './deploy'
 import { scaffoldProject } from './init'
+import { checkCronsSource } from '../host/cron'
+import { parseEnvSchema, resolveEnv } from '../host/env'
 
 export { checkActorSql, checkProjectSql, diffSchemaMigrations, generateDbBlood, generateMigrationFile, loadSchemaFile, parseSchemaSource, scaffoldProject }
 
@@ -218,7 +220,12 @@ export function generate() {
   const routes = routeEntries.map((r) => r.route)
   const routePatterns = routeEntries.map((r) => r.path)
   const migrations = validateMigrations()
-  const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
+  const envSource = readFileSync(join(root, 'app/env.blood'), 'utf8')
+  const parsedEnv = parseEnvSchema(envSource)
+  const envSchema = parsedEnv.fields
+  const envKeys = envSchema.length > 0
+    ? envSchema.map((f) => f.name)
+    : [...envSource.matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
   if (!routeEntries.some((r) => r.path === '/')) throw new Error('app/routes/index.blood is required')
   const actorQueries = Object.fromEntries(actors.map((a) => [a, parseActorQueries(a)]))
   const actorActions = Object.fromEntries(actors.map((a) => [a, parseActorActions(a)]))
@@ -254,7 +261,7 @@ export function generate() {
   writeFileSync(
     join(root, 'gen/manifest.json'),
     JSON.stringify(
-      { actors, routes, routePatterns, envKeys, migrations, queries: queriesManifest, queryMeta, schema: schemaManifest, actions: actionsManifest, hasCrons },
+      { actors, routes, routePatterns, envKeys, envSchema, migrations, queries: queriesManifest, queryMeta, schema: schemaManifest, actions: actionsManifest, hasCrons },
       null,
       2,
     ),
@@ -869,6 +876,24 @@ function collectBloodFiles(dir: string): string[] {
   return out.sort()
 }
 
+export function checkProjectEnv(strictRequired = false): Diagnostic[] {
+  const envPath = join(root, 'app/env.blood')
+  if (!existsSync(envPath)) return []
+  const parsed = parseEnvSchema(readFileSync(envPath, 'utf8'), 'app/env.blood')
+  const resolved = resolveEnv(parsed.fields, (key) => process.env[key], {
+    strictRequired,
+    source: 'cli',
+    file: 'app/env.blood',
+  })
+  return [...parsed.diagnostics, ...resolved.diagnostics]
+}
+
+export function checkProjectCrons(): Diagnostic[] {
+  const cronsPath = join(root, 'app/crons.blood')
+  if (!existsSync(cronsPath)) return []
+  return checkCronsSource(readFileSync(cronsPath, 'utf8'), 'app/crons.blood')
+}
+
 export function verifyEnvSeparation(checkWasm = false): Diagnostic[] {
   const diagnostics: Diagnostic[] = []
   const envKeys = [...readFileSync(join(root, 'app/env.blood'), 'utf8').matchAll(/^\s+pub (\w+):/gm)].map((m) => m[1])
@@ -988,8 +1013,10 @@ async function main(args: string[]) {
   generate()
   if (command === 'check') {
     const sqlDiags = checkProjectSql(root)
+    const envDiags = checkProjectEnv(false)
+    const cronDiags = checkProjectCrons()
     const sepDiags = verifyEnvSeparation(false)
-    const preDiags = [...sqlDiags, ...sepDiags]
+    const preDiags = [...sqlDiags, ...envDiags, ...cronDiags, ...sepDiags]
     const result = await runBloodCheck(false)
     const allDiags = [...preDiags, ...result.diagnostics]
     const ok = result.ok && preDiags.length === 0
@@ -1003,11 +1030,11 @@ async function main(args: string[]) {
     }
     if (!ok) process.exit(1)
   } else if (command === 'build') {
-    const sqlDiags = checkProjectSql(root)
-    if (sqlDiags.length > 0) {
-      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'build', diagnostics: sqlDiags }))
+    const preDiags = [...checkProjectSql(root), ...checkProjectEnv(false), ...checkProjectCrons()]
+    if (preDiags.length > 0) {
+      if (jsonMode) console.log(JSON.stringify({ ok: false, stage: 'build', diagnostics: preDiags }))
       else {
-        for (const d of sqlDiags) {
+        for (const d of preDiags) {
           const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
           console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
         }
@@ -1086,9 +1113,9 @@ async function main(args: string[]) {
     const deployed = await runDeploy(args, jsonMode)
     if (!deployed.ok) process.exit(1)
   } else if (command === 'test') {
-    const sqlDiags = checkProjectSql(root)
-    if (sqlDiags.length > 0) {
-      for (const d of sqlDiags) {
+    const preDiags = [...checkProjectSql(root), ...checkProjectEnv(false), ...checkProjectCrons()]
+    if (preDiags.length > 0) {
+      for (const d of preDiags) {
         const loc = d.file ? `${d.file}${d.line ? `:${d.line}${d.column ? `:${d.column}` : ''}` : ''}: ` : ''
         console.error(`[${d.source}:${d.code}] ${loc}${d.message}`)
       }

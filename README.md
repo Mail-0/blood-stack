@@ -1,6 +1,6 @@
 # blood-stack
 
-Full-stack framework for Bloodlang: BloodUI on web (responsive DPR canvas, IME, accessibility tree) and native, Rivet actors running Blood compiled to wasm, Convex-style reactive queries over `/api/sync`, atomic state + SQLite commits, dynamic `[param]` routes, session/user/role auth with secret store & env separation checks, Cloudflare Containers/Workers + Rivet Cloud deploy, file-watching dev mode, and structured JSON diagnostics.
+Full-stack framework for Bloodlang: BloodUI on web (responsive DPR canvas, IME, accessibility tree) and native, Rivet actors running Blood compiled to wasm, Convex-style reactive queries over `/api/sync`, atomic state + SQL commits (default per-actor SQLite or optional external Postgres/PlanetScale via `STACK_DATABASE_URL`), signed direct-upload/download blob storage (local & S3/R2), interval and 5-field cron schedules, dynamic `[param]` routes, session/user/role/OAuth2 auth with typed `app/env.blood` validation & env separation checks, Cloudflare Containers/Workers + Rivet Cloud deploy, file-watching dev mode with `/_stack` dashboard, and structured JSON diagnostics.
 
 ## Run it
 

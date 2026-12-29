@@ -128,6 +128,17 @@ pub fn query_badge(mut ctx: stack.QueryContext<State>) -> Result<str, stack.Yiel
     .Ok(ctx.state.badge_url.clone())
 }
 
+pub fn query_signed_badge(mut ctx: stack.QueryContext<State>) -> Result<Option<stack.SignedUrl>, stack.Yield> {
+    if ctx.state.badge_url == "" {
+        return .Ok(.None)
+    }
+    ctx.storage.get_signed_url(ctx.state.badge_url.clone(), 300)
+}
+
+pub fn action_create_badge_upload_url(mut ctx: stack.ActionContext) -> Result<stack.SignedUrl, stack.Yield> {
+    ctx.storage.generate_upload_url("image/png", 300)
+}
+
 pub fn action_fetch_and_add(mut ctx: stack.ActionContext, args: FetchAddArgs) -> Result<FetchAddResult, stack.Yield> {
     let resp = ctx.http.get(args.url.clone())?
     if !resp.ok {
