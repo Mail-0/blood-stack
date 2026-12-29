@@ -128,7 +128,7 @@ pub fn query_badge(mut ctx: stack.QueryContext<State>) -> Result<str, stack.Yiel
     .Ok(ctx.state.badge_url.clone())
 }
 
-priv fn extract_blob_id(url: str) -> str {
+priv fn extract_blob_id(url: str) -> Option<str> {
     let bytes = std.bytes.of_str(url)
     let end = bytes.len()
     for i in 0..bytes.len() {
@@ -143,19 +143,21 @@ priv fn extract_blob_id(url: str) -> str {
             start = i + 1
         }
     }
+    if start >= end {
+        return .None
+    }
     let out: Vec<u8> = []
     for i in start..end {
         out.push(bytes[i])
     }
-    std.bytes.to_str(out)
+    try { std.bytes.to_str(out)? }
 }
 
 pub fn query_signed_badge(mut ctx: stack.QueryContext<State>) -> Result<Option<stack.SignedUrl>, stack.Yield> {
     if ctx.state.badge_url == "" {
         return .Ok(.None)
     }
-    let blob_id = extract_blob_id(ctx.state.badge_url)
-    if blob_id == "" {
+    let .Some(blob_id) = extract_blob_id(ctx.state.badge_url) else {
         return .Ok(.None)
     }
     ctx.storage.get_signed_url(blob_id, 300)
